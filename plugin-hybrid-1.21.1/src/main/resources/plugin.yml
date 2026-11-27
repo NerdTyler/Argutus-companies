@@ -1,0 +1,24 @@
+name: ArgutusCompanies
+version: 1.0.0-hybrid1
+main: com.argutus.companies.ArgutusCompanies
+api-version: '1.21'
+author: Gord (for Argutus Gaming)
+description: House companies plugin - CEO/board/employees, chunk claims, tenancy inside faction land, contracts with escrow, government climate, strikes, takeovers and corporate espionage. A parallel layer to ArgutusFactions.
+depend: [Vault]
+softdepend: [ArgutusFactions, ArgutusCore, BlueMap]
+commands:
+  company:
+    description: ArgutusCompanies - all company commands
+    usage: /company help
+    permission: argutuscompanies.use
+  co:
+    description: Alias for /company
+    usage: /co help
+    permission: argutuscompanies.use
+permissions:
+  argutuscompanies.use:
+    description: Use /company commands
+    default: true
+  argutuscompanies.admin:
+    description: Admin commands (/company admin reload, disband, setceo)
+    default: op

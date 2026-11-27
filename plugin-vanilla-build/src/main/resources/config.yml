@@ -1,0 +1,138 @@
+# ArgutusCompanies - every number from SPEC.md lives here.
+timezone: "America/Detroit"
+upkeep-time: "04:00"          # daily upkeep + payday check (local time)
+
+company:
+  founding-cost: 250
+  board-cap: 5
+  name-max-length: 24
+
+land:
+  claim-base-cap: 10          # tier 1 claim cap (before tier bonuses)
+  claim-cost: 25              # one-off cost per claim, paid from treasury
+  upkeep-per-chunk: 2         # per day, paid from treasury at upkeep-time
+
+tenancy:
+  grace-days: 7               # eviction notice period (SPEC section 3)
+
+pushout:
+  vote-hours: 24
+  cooldown-days: 7
+
+industry:
+  bonus-percent: 10           # skill-XP bonus for industry work on company land
+  change-cooldown-days: 7
+
+crew:
+  bonus-percent: 10           # extra skill-XP when a company-mate is near
+  radius: 16                  # blocks
+
+payday:
+  interval-hours: 24
+
+perks:
+  home-cooldown-seconds: 60
+  death-cover-faction-fee: 25     # mirrors ArgutusFactions respawn.faction-home-fee
+  death-cover-factionless-fee: 50 # mirrors ArgutusFactions respawn.factionless-fee
+  storage-rows: 3
+
+market:
+  rate-percent: 5             # company exchange pays base price + this % on industry goods
+  # Base prices for the company exchange (/company sell). Mirrors the role
+  # DivinityEconomy's market plays; the +rate-percent is the company perk.
+  prices:
+    IRON_ORE: 4
+    DEEPSLATE_IRON_ORE: 5
+    GOLD_ORE: 8
+    DEEPSLATE_GOLD_ORE: 9
+    DIAMOND_ORE: 40
+    DEEPSLATE_DIAMOND_ORE: 45
+    COAL_ORE: 2
+    DEEPSLATE_COAL_ORE: 2
+    COPPER_ORE: 3
+    DEEPSLATE_COPPER_ORE: 3
+    OAK_LOG: 2
+    SPRUCE_LOG: 2
+    BIRCH_LOG: 2
+    JUNGLE_LOG: 2
+    ACACIA_LOG: 2
+    DARK_OAK_LOG: 2
+    MANGROVE_LOG: 2
+    CHERRY_LOG: 2
+    WHEAT: 2
+    CARROT: 2
+    POTATO: 2
+    BEETROOT: 2
+    MELON_SLICE: 1
+    PUMPKIN: 3
+    SUGAR_CANE: 2
+    COD: 3
+    SALMON: 4
+    ROTTEN_FLESH: 1
+    BONE: 2
+    STRING: 2
+    GUNPOWDER: 4
+    SPIDER_EYE: 3
+    ENDER_PEARL: 12
+
+tiers:
+  # Tier 2 / 3 unlock at EITHER threshold. Bonus points add to industry+crew XP %.
+  tier2-claims: 10
+  tier2-treasury: 5000
+  tier2-claim-cap-bonus: 10
+  tier2-bonus-points: 5
+  tier3-claims: 25
+  tier3-treasury: 25000
+  tier3-claim-cap-bonus: 25
+  tier3-bonus-points: 10
+
+contracts:
+  escrow-fee-percent: 0
+  default-expiry-hours: 72
+  fascist-first-window-minutes: 30
+  monarchy-first-window-minutes: 15
+
+espionage:
+  intel-cost: 100
+  siphon-cost: 250
+  siphon-percent: 10
+  base-chance: 60             # percent, before government modifiers
+  mole-intel-paydays: true    # moles leak a treasury snapshot to their home CEO each payday
+
+strike:
+  duration-hours: 48
+  rejoin-cooldown-days: 7
+  settlement-wages: 3         # settlement = wage x members x this many paydays
+
+government-actions:
+  nationalize-cooldown-days: 30
+  requisition-cooldown-days: 7
+  requisition-claims: 1       # claims seized per requisition
+  collectivize-vote-hours: 24
+  audit-interval-days: 3      # Technocracy certification cycle
+  monopoly-days: 14           # Monarchy monopoly grants expire (balance note)
+
+# Government climate defaults (SPEC section 7). Every value can be tuned
+# per government: climate.<govId>.<key>.
+#   charter-required   HQ claims in this government's land need its charter
+#   tax-rate           fraction of company contract/exchange income taken by the state
+#   upkeep-subsidy     fraction of claim upkeep the state forgives (Fascist)
+#   contract-rate      state-contract payout factor for the poster government (Fascist 0.8 = cheaper pay)
+#   first-window-min   chartered/patron companies get first accept on state contracts
+#   tribute-per-claim  flat daily amount per claim instead of % tax (Warband)
+#   claim-cost-factor  multiplier on claim cost inside this government's land (Feudal grants)
+#   faith-premium      extra exchange % for blessed companies (Theocracy)
+#   crew-amp           crew-bonus multiplier for companies HQ'd here (Collective)
+#   seizures-allowed   nationalize / requisition / collectivize may target companies here
+climate:
+  fascist:     { charter-required: true,  tax-rate: 0.10, upkeep-subsidy: 0.5,  contract-rate: 0.8,  first-window-min: 30 }
+  monarchy:    { charter-required: true,  tax-rate: 0.05, upkeep-subsidy: 0,    contract-rate: 1.0,  first-window-min: 15 }
+  junta:       { charter-required: false, tax-rate: 0.05, upkeep-subsidy: 0,    contract-rate: 1.25, first-window-min: 0 }
+  theocracy:   { charter-required: false, tax-rate: 0.05, upkeep-subsidy: 0,    contract-rate: 1.0,  first-window-min: 0, faith-premium: 0.10 }
+  feudal:      { charter-required: false, tax-rate: 0.05, upkeep-subsidy: 0.25, contract-rate: 1.0,  first-window-min: 0, claim-cost-factor: 0.5 }
+  warband:     { charter-required: false, tax-rate: 0,    upkeep-subsidy: 0,    contract-rate: 1.0,  first-window-min: 0, tribute-per-claim: 1 }
+  technocracy: { charter-required: false, tax-rate: 0.05, upkeep-subsidy: 0,    contract-rate: 1.0,  first-window-min: 0 }
+  republic:    { charter-required: false, tax-rate: 0.05, upkeep-subsidy: 0,    contract-rate: 1.0,  first-window-min: 0, seizures-allowed: false }
+  collective:  { charter-required: false, tax-rate: 0.05, upkeep-subsidy: 0,    contract-rate: 1.0,  first-window-min: 0, crew-amp: 1.5 }
+  oligarchy:   { charter-required: false, tax-rate: 0.01, upkeep-subsidy: 0,    contract-rate: 1.0,  first-window-min: 0 }
+  anarchist:   { charter-required: false, tax-rate: 0,    upkeep-subsidy: 0,    contract-rate: 1.0,  first-window-min: 0, seizures-allowed: false }

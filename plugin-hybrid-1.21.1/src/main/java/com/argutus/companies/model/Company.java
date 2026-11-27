@@ -1,0 +1,250 @@
+package com.argutus.companies.model;
+
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+/**
+ * Mutable company state. Persistence lives in CompanyStore; rules live in
+ * CompanyManager and the pure logic classes. Mirrors the shape of
+ * ArgutusFactions' Faction model.
+ */
+public final class Company {
+
+    private final UUID id;
+    private String name;
+    private UUID ceo;
+    private final Set<UUID> board = new HashSet<>();
+    /** employee uuid -> joinedAt epoch ms. CEO and board are NOT in this map. */
+    private final Map<UUID, Long> employees = new HashMap<>();
+    private double treasury;
+    private String industry; // ArgutusCore job id, or null
+    private long industryChangedAt;
+    private final long createdAt;
+
+    // Land: chunk keys "world:x:z" (same format as ArgutusFactions).
+    private final Set<String> claims = new HashSet<>();
+    /** chunk key -> landlord faction id (absent = wilderness claim). */
+    private final Map<String, UUID> claimLandlords = new HashMap<>();
+    /** chunk key -> epoch ms when the claim lapses (eviction grace running). */
+    private final Map<String, Long> evictionDeadlines = new HashMap<>();
+    private String hqKey;
+    private boolean hasHome;
+    private String homeWorld;
+    private double homeX, homeY, homeZ;
+    private float homeYaw, homePitch;
+
+    // Government layer: statuses granted by factions.
+    /** Faction ids that granted this company tenancy permission. */
+    private final Set<UUID> tenancyGrants = new HashSet<>();
+    /** Faction ids that granted this company a charter. */
+    private final Set<UUID> charters = new HashSet<>();
+    private UUID monopolyFaction;
+    private String monopolyIndustry;
+    private long monopolyExpiresAt;
+    private UUID blessedBy;      // Theocracy blessing (faction id)
+    private UUID vassalOf;       // Feudal lord (faction id)
+    private long certifiedUntil; // Technocracy certification expiry
+    private boolean expansionFrozen; // failed Technocracy audit
+    private long lastAuditAt;
+    private boolean tradeSuspended;  // Theocracy declared the industry unholy here
+    private UUID suspendedBy;
+
+    // Money trouble.
+    private double wage; // per-member payday wage set by the CEO
+    private long lastPaydayAt;
+    private boolean unpaidWages;
+    private double debt;
+    private long debtSince;
+
+    // Pushout vote.
+    private UUID pushoutCandidate;
+    private final Set<UUID> pushoutVotes = new HashSet<>();
+    private long pushoutEndsAt;
+    private long lastPushoutAt;
+
+    // Strike.
+    private boolean striking;
+    private final Set<UUID> strikeVotes = new HashSet<>();
+    private final Set<UUID> strikers = new HashSet<>();
+    private long strikeEndsAt;
+
+    /** uuid -> epoch ms until which they may not rejoin (fired strikers). */
+    private final Map<UUID, Long> rejoinCooldowns = new HashMap<>();
+
+    // Takeover bookkeeping.
+    private UUID parentCompany;
+    private UUID ownerFaction;
+
+    // Shared HQ storage, Base64 Bukkit-serialized inventory contents.
+    private String storageData;
+
+    public Company(UUID id, String name, UUID ceo, long createdAt) {
+        this.id = id;
+        this.name = name;
+        this.ceo = ceo;
+        this.createdAt = createdAt;
+    }
+
+    public UUID id() { return id; }
+    public String name() { return name; }
+    public void setName(String name) { this.name = name; }
+    public UUID ceo() { return ceo; }
+    public void setCeo(UUID ceo) { this.ceo = ceo; }
+    public Set<UUID> board() { return board; }
+    public Map<UUID, Long> employees() { return employees; }
+    public long createdAt() { return createdAt; }
+
+    public Role roleOf(UUID player) {
+        if (player == null) {
+            return null;
+        }
+        if (player.equals(ceo)) {
+            return Role.CEO;
+        }
+        if (board.contains(player)) {
+            return Role.BOARD;
+        }
+        if (employees.containsKey(player)) {
+            return Role.EMPLOYEE;
+        }
+        return null;
+    }
+
+    public boolean isMember(UUID player) {
+        return roleOf(player) != null;
+    }
+
+    /** All members: CEO + board + employees. */
+    public Set<UUID> allMembers() {
+        Set<UUID> all = new HashSet<>(employees.keySet());
+        all.addAll(board);
+        all.add(ceo);
+        return all;
+    }
+
+    public int memberCount() {
+        return allMembers().size();
+    }
+
+    // Treasury (TreasuryLedger semantics, as in ArgutusFactions).
+    public double treasury() { return treasury; }
+    public void setTreasury(double v) { this.treasury = Math.max(0, v); }
+    public boolean treasuryDeposit(double amount) {
+        if (amount <= 0) {
+            return false;
+        }
+        treasury += amount;
+        return true;
+    }
+    public boolean treasuryWithdraw(double amount) {
+        if (amount <= 0 || treasury < amount) {
+            return false;
+        }
+        treasury -= amount;
+        return true;
+    }
+    public boolean treasuryCanAfford(double amount) {
+        return treasury >= amount;
+    }
+
+    public String industry() { return industry; }
+    public void setIndustry(String industry) { this.industry = industry; }
+    public long industryChangedAt() { return industryChangedAt; }
+    public void setIndustryChangedAt(long v) { this.industryChangedAt = v; }
+
+    public Set<String> claims() { return claims; }
+    public Map<String, UUID> claimLandlords() { return claimLandlords; }
+    public Map<String, Long> evictionDeadlines() { return evictionDeadlines; }
+    public String hqKey() { return hqKey; }
+    public void setHqKey(String hqKey) { this.hqKey = hqKey; }
+
+    public boolean hasHome() { return hasHome; }
+    public String homeWorld() { return homeWorld; }
+    public double homeX() { return homeX; }
+    public double homeY() { return homeY; }
+    public double homeZ() { return homeZ; }
+    public float homeYaw() { return homeYaw; }
+    public float homePitch() { return homePitch; }
+    public void setHome(String world, double x, double y, double z, float yaw, float pitch) {
+        this.hasHome = true;
+        this.homeWorld = world;
+        this.homeX = x;
+        this.homeY = y;
+        this.homeZ = z;
+        this.homeYaw = yaw;
+        this.homePitch = pitch;
+    }
+    public void clearHome() { this.hasHome = false; }
+
+    public Set<UUID> tenancyGrants() { return tenancyGrants; }
+    public Set<UUID> charters() { return charters; }
+    public UUID monopolyFaction() { return monopolyFaction; }
+    public String monopolyIndustry() { return monopolyIndustry; }
+    public long monopolyExpiresAt() { return monopolyExpiresAt; }
+    public void setMonopoly(UUID faction, String industry, long expiresAt) {
+        this.monopolyFaction = faction;
+        this.monopolyIndustry = industry;
+        this.monopolyExpiresAt = expiresAt;
+    }
+    public void clearMonopoly() {
+        this.monopolyFaction = null;
+        this.monopolyIndustry = null;
+        this.monopolyExpiresAt = 0;
+    }
+    public UUID blessedBy() { return blessedBy; }
+    public void setBlessedBy(UUID f) { this.blessedBy = f; }
+    public UUID vassalOf() { return vassalOf; }
+    public void setVassalOf(UUID f) { this.vassalOf = f; }
+    public long certifiedUntil() { return certifiedUntil; }
+    public void setCertifiedUntil(long v) { this.certifiedUntil = v; }
+    public boolean certified(long now) { return certifiedUntil > now; }
+    public boolean expansionFrozen() { return expansionFrozen; }
+    public void setExpansionFrozen(boolean v) { this.expansionFrozen = v; }
+    public long lastAuditAt() { return lastAuditAt; }
+    public void setLastAuditAt(long v) { this.lastAuditAt = v; }
+    public boolean tradeSuspended() { return tradeSuspended; }
+    public void setTradeSuspended(boolean v) { this.tradeSuspended = v; }
+    public UUID suspendedBy() { return suspendedBy; }
+    public void setSuspendedBy(UUID f) { this.suspendedBy = f; }
+
+    public double wage() { return wage; }
+    public void setWage(double wage) { this.wage = Math.max(0, wage); }
+    public long lastPaydayAt() { return lastPaydayAt; }
+    public void setLastPaydayAt(long v) { this.lastPaydayAt = v; }
+    public boolean unpaidWages() { return unpaidWages; }
+    public void setUnpaidWages(boolean v) { this.unpaidWages = v; }
+    public double debt() { return debt; }
+    public void setDebt(double debt) { this.debt = Math.max(0, debt); }
+    public long debtSince() { return debtSince; }
+    public void setDebtSince(long v) { this.debtSince = v; }
+    public boolean inDebt() { return debt > 0; }
+
+    public UUID pushoutCandidate() { return pushoutCandidate; }
+    public void setPushoutCandidate(UUID c) { this.pushoutCandidate = c; }
+    public Set<UUID> pushoutVotes() { return pushoutVotes; }
+    public long pushoutEndsAt() { return pushoutEndsAt; }
+    public void setPushoutEndsAt(long v) { this.pushoutEndsAt = v; }
+    public long lastPushoutAt() { return lastPushoutAt; }
+    public void setLastPushoutAt(long v) { this.lastPushoutAt = v; }
+    public boolean pushoutActive() { return pushoutCandidate != null; }
+
+    public boolean striking() { return striking; }
+    public void setStriking(boolean v) { this.striking = v; }
+    public Set<UUID> strikeVotes() { return strikeVotes; }
+    public Set<UUID> strikers() { return strikers; }
+    public long strikeEndsAt() { return strikeEndsAt; }
+    public void setStrikeEndsAt(long v) { this.strikeEndsAt = v; }
+
+    public Map<UUID, Long> rejoinCooldowns() { return rejoinCooldowns; }
+
+    public UUID parentCompany() { return parentCompany; }
+    public void setParentCompany(UUID c) { this.parentCompany = c; }
+    public UUID ownerFaction() { return ownerFaction; }
+    public void setOwnerFaction(UUID f) { this.ownerFaction = f; }
+
+    public String storageData() { return storageData; }
+    public void setStorageData(String s) { this.storageData = s; }
+}

@@ -1,0 +1,41 @@
+package com.argutus.companies.logic;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class IndustriesTest {
+
+    @Test
+    void sixIndustriesMappedToSkills() {
+        assertEquals(6, Industries.ALL.size());
+        assertEquals("MINING", Industries.byId("miner").skillName());
+        assertEquals("WOODCUTTING", Industries.byId("woodcutter").skillName());
+        assertEquals("EXCAVATION", Industries.byId("digger").skillName());
+        assertEquals("FARMING", Industries.byId("farmer").skillName());
+        assertEquals("FISHING", Industries.byId("fisher").skillName());
+        assertEquals("COMBAT", Industries.byId("hunter").skillName());
+        assertNull(Industries.byId("banker"));
+        assertFalse(Industries.valid("banker"));
+        assertTrue(Industries.valid("MINER"));
+    }
+
+    @Test
+    void workBlockDetection() {
+        assertTrue(Industries.isWorkBlock("miner", "IRON_ORE"));
+        assertTrue(Industries.isWorkBlock("miner", "DEEPSLATE_DIAMOND_ORE"));
+        assertTrue(Industries.isWorkBlock("miner", "ANCIENT_DEBRIS"));
+        assertFalse(Industries.isWorkBlock("miner", "STONE"));
+        assertTrue(Industries.isWorkBlock("woodcutter", "OAK_LOG"));
+        assertTrue(Industries.isWorkBlock("woodcutter", "CRIMSON_STEM"));
+        assertFalse(Industries.isWorkBlock("woodcutter", "OAK_PLANKS"));
+        assertTrue(Industries.isWorkBlock("digger", "GRAVEL"));
+        assertFalse(Industries.isWorkBlock("digger", "STONE"));
+        assertTrue(Industries.isWorkBlock("farmer", "WHEAT"));
+        assertFalse(Industries.isWorkBlock("farmer", "DIRT"));
+        assertFalse(Industries.isWorkBlock("fisher", "COD")); // event-based, not blocks
+    }
+}
