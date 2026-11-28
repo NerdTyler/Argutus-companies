@@ -1543,15 +1543,20 @@ public final class CompanyManager {
      * delivered through this counter at Divinity-style base prices.
      * Income is taxed by the government of the chunk the seller stands in.
      *
-     * Audit A-1: the exchange is a PRICE perk, not a second economy.
-     * The sale's gross is routed through ArgutusCore's shared Jobs
-     * daily counter (same per-player counter, same 1,000/day cap)
-     * BEFORE anything is paid or consumed: only the money the counter
-     * allows is paid, the overflow flips to banked skill XP on Core's
-     * side exactly as Jobs earnings do, and the state tax slice is
-     * taken out of the allowed money - capped by the same counter,
-     * never minted beside it. If the counter is unreachable the sale
-     * is refused whole (fail-closed): no items taken, no money paid.
+     * Audit A-1, as REDIRECTED by Tyler's realism directive
+     * (2026-11-27 23:37 EST: "fix the bugs, keep it as realistic as
+     * possible"): the exchange is a real purchase, funded by the
+     * COMPANY's own treasury - the 1.3.1 Jobs-counter routing is
+     * removed. No money is created: the seller's gain is the
+     * company's expense, and the state tax slice is taken out of
+     * the funded gross (seller gets gross - tax, the faction
+     * treasury gets the tax), so the sale is transfers only and
+     * conserves money to the cent. When the treasury cannot cover
+     * the full sale the fill is PARTIAL - only as many items as
+     * the treasury covers are bought, and the result says so
+     * explicitly (partial fills are reported, never silent). When
+     * the treasury covers nothing, the sale fails cleanly and
+     * consumes nothing.
      */
     public String sellIndustryGoods(Player player, Company co) {
         if (co.industry() == null) {
@@ -1571,11 +1576,12 @@ public final class CompanyManager {
         if (co.blessedBy() != null) {
             rate += climateOf("theocracy").faithPremium();
         }
-        // Price the sale WITHOUT consuming anything yet: the counter
-        // decides what this sale may pay before a single item moves.
-        double gross = 0;
+        // Price the sale WITHOUT consuming anything yet: the
+        // treasury decides how much of it can be bought before a
+        // single item moves.
         int items = 0;
         java.util.List<ItemStack> stacks = new java.util.ArrayList<>();
+        java.util.List<Double> unitPrices = new java.util.ArrayList<>();
         for (ItemStack stack : player.getInventory().getContents()) {
             if (stack == null) {
                 continue;
@@ -1589,42 +1595,59 @@ public final class CompanyManager {
                     && !("hunter".equals(co.industry()) && Set.of("ROTTEN_FLESH", "BONE", "STRING", "GUNPOWDER", "SPIDER_EYE", "ENDER_PEARL").contains(mat))) {
                 continue;
             }
-            gross += prices.getDouble(mat) * stack.getAmount() * rate;
+            double unit = prices.getDouble(mat) * rate;
+            for (int i = 0; i < stack.getAmount(); i++) {
+                unitPrices.add(unit);
+            }
             items += stack.getAmount();
             stacks.add(stack);
         }
         if (items == 0) {
             return "You carry no " + Industries.byId(co.industry()).display() + " goods the exchange buys.";
         }
-        gross = Math.round(gross * 100.0) / 100.0;
-        CoreHook.CounterResult routed = core == null
-                ? null : core.routeThroughCounter(player, gross);
-        if (routed == null || !routed.reachable()) {
-            return "The exchange is closed right now: sale income must pass through the shared "
-                    + "Jobs daily ledger (ArgutusCore), and that ledger is unreachable - "
-                    + "nothing was sold and nothing was paid.";
-        }
         String govHere = governmentAt(chunkKey(player.getLocation()), player.getUniqueId());
-        com.argutus.companies.logic.ExchangeMath.Split split =
-                com.argutus.companies.logic.ExchangeMath.splitCapped(
-                        gross, climateOf(govHere).taxRate(), routed.money());
+        com.argutus.companies.logic.ExchangeMath.FundedFill fill =
+                com.argutus.companies.logic.ExchangeMath.fundedFill(
+                        unitPrices, co.treasury(), climateOf(govHere).taxRate());
+        if (fill.itemsFilled() <= 0 || !co.treasuryCanAfford(fill.treasurySpent())) {
+            return co.name() + "'s treasury cannot buy any of your goods right now - "
+                    + "the exchange buys with the company's own money and the treasury is empty. "
+                    + "Nothing was sold.";
+        }
+        if (!co.treasuryWithdraw(fill.treasurySpent())) {
+            return "The exchange payment could not be drawn from " + co.name()
+                    + "'s treasury - nothing was sold.";
+        }
+        // Consume exactly the filled items, in inventory order.
+        int remaining = fill.itemsFilled();
         for (ItemStack stack : stacks) {
-            stack.setAmount(0);
+            if (remaining <= 0) {
+                break;
+            }
+            int take = Math.min(stack.getAmount(), remaining);
+            stack.setAmount(stack.getAmount() - take);
+            remaining -= take;
         }
-        if (split.playerNet() > 0) {
-            deposit(player.getUniqueId(), split.playerNet());
+        if (fill.playerNet() > 0) {
+            deposit(player.getUniqueId(), fill.playerNet());
         }
-        if (split.stateTax() > 0 && factions != null) {
+        if (fill.stateTax() > 0 && factions != null) {
             FactionsHook.FactionInfo owner = factions.claimOwnerAt(player.getLocation(), player.getUniqueId());
             if (owner != null) {
-                factions.treasuryDeposit(owner.id(), split.stateTax());
+                factions.treasuryDeposit(owner.id(), fill.stateTax());
             }
         }
         save();
-        return "Sold " + items + " item(s) for " + money(split.playerNet())
-                + (split.stateTax() > 0 ? " (" + money(split.stateTax()) + " taken in state tax/tithe)" : "")
-                + (routed.xp() > 0 ? " - your Jobs daily money cap is reached, so the rest of the "
-                        + "sale's value banked as skill XP instead." : "") + ".";
+        if (fill.itemsFilled() < items) {
+            return "PARTIAL SALE: " + co.name() + "'s treasury could only fund part of the sale - sold "
+                    + fill.itemsFilled() + " of " + items + " item(s) for " + money(fill.playerNet())
+                    + (fill.stateTax() > 0 ? " (" + money(fill.stateTax()) + " taken in state tax/tithe)" : "")
+                    + ", paid from the company treasury. The remaining " + (items - fill.itemsFilled())
+                    + " item(s) stay in your inventory.";
+        }
+        return "Sold " + items + " item(s) for " + money(fill.playerNet())
+                + (fill.stateTax() > 0 ? " (" + money(fill.stateTax()) + " taken in state tax/tithe)" : "")
+                + ", paid from " + co.name() + "'s treasury.";
     }
 
     // ---------- government actions (SPEC section 7) ----------

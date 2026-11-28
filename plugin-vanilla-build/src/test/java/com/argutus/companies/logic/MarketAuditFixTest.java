@@ -78,7 +78,9 @@ class MarketAuditFixTest {
         assertEquals(0.70, MarketMath.squeezePrice(List.of(0.70), 0.70), 0.001);
     }
 
-    // ---------- C-2: pledge clamp (draw order untouched) ----------
+    // ---------- C-2: pledge percent/float clamp (kept in 1.3.2; the
+    // draw order itself is pledgor-first since Tyler's realism
+    // directive - covered in RealismDirectiveTest) ----------
 
     @Test
     void escrowWantedClampsPercentAndFloat() {

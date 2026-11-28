@@ -95,6 +95,73 @@ public final class MarketManager {
         for (MarketListing l : store.loadAll()) {
             listings.put(l.companyId(), l);
         }
+        migrateProRataEscrows();
+    }
+
+    /**
+     * Migration (Tyler's realism directive, 2026-11-27 23:37 EST):
+     * escrows recorded under the old F2 PRO-RATA draw are rewritten
+     * pledgor-first on load, from the recorded per-holder source
+     * split - minorities get their drawn shares back and the same
+     * count is re-drawn from the pledgor side (the borrowing
+     * company's CEO, then its self-holding). Listings whose company
+     * record is gone keep their recorded split untouched.
+     */
+    private void migrateProRataEscrows() {
+        boolean changed = false;
+        for (MarketListing l : listings.values()) {
+            if (l.escrows().isEmpty()) {
+                continue;
+            }
+            Company co = manager.byId(l.companyId());
+            if (co == null) {
+                continue;
+            }
+            List<String> pledgor = pledgorKeys(co);
+            for (UUID loanId : new ArrayList<>(l.escrows().keySet())) {
+                if (l.migrateEscrowToPledgor(loanId, pledgor)) {
+                    changed = true;
+                    plugin.getLogger().info("ArgutusCompanies: migrated a pro-rata pledge escrow on "
+                            + co.name() + " to pledgor-first (realism directive 2026-11-27).");
+                }
+            }
+        }
+        if (changed) {
+            save();
+        }
+    }
+
+    /**
+     * The pledgor side of a company equity pledge, in draw order:
+     * the CEO personally (the controller who pledges on the
+     * company's behalf - the 1.2.0 single source), then the
+     * company's own self-holding. No other holder is ever on it.
+     */
+    private List<String> pledgorKeys(Company co) {
+        return List.of(
+                new MarketMath.Holder(MarketMath.HolderType.PLAYER, co.ceo()).key(),
+                selfKey(co));
+    }
+
+    /**
+     * Court-ordered garnishment at the moment investment income
+     * LANDS (section 18.6, scope resolved by Tyler's realism
+     * directive, 2026-11-27): dividends, share-sale proceeds and
+     * squeeze-out payouts paid to a PLAYER holder are garnished
+     * through the SAME BankManager.applyGarnishment machinery as
+     * wages - same proportion, same server-wide floor, same
+     * Republic carve-out (the carve-out lives in the share recorded
+     * on the loan at court order, so a Republic holder's zero share
+     * means nothing is drawn). Citizens, companies and factions are
+     * not wage-garnishment subjects and are never routed here.
+     */
+    private void garnishPlayerLanding(MarketMath.Holder h, double amount) {
+        if (h == null || h.type() != MarketMath.HolderType.PLAYER || amount <= 0) {
+            return;
+        }
+        if (plugin.bank() != null) {
+            plugin.bank().applyGarnishment(h.id(), amount);
+        }
     }
 
     public void save() {
@@ -460,6 +527,9 @@ public final class MarketManager {
                 MarketMath.Holder h = MarketMath.Holder.parse(e.getKey());
                 if (h != null) {
                     pay(h, e.getValue());
+                    // Squeeze-out payouts are garnishable investment
+                    // income (18.6, realism directive 2026-11-27).
+                    garnishPlayerLanding(h, e.getValue());
                 }
             }
             l.applySqueezeOut(ceoKey);
@@ -720,6 +790,10 @@ public final class MarketManager {
         // The treasury pays out the full value; the seller receives value
         // minus the spread, and the spread is destroyed (19.6).
         pay(seller, q.sellerReceives());
+        // Share-sale proceeds are garnishable investment income
+        // (18.6, realism directive 2026-11-27): the court's share is
+        // drawn the moment the proceeds land.
+        garnishPlayerLanding(seller, q.sellerReceives());
         noteCapitalFlow(target.id(), -q.value());
         if (seller.type() == MarketMath.HolderType.COMPANY) {
             // Divesting is not operating revenue. For a self-redemption both
@@ -822,13 +896,16 @@ public final class MarketManager {
 
     /**
      * Escrow a listed borrower company's equity pledge as real shares.
-     * Drawn PRO-RATA across ALL free holders (19.8, F2 - Rulings Pass
-     * 2): the pledge is the company's act, so every stake
-     * collateralizes it in proportion. The listing records the
-     * per-holder source split, and a release restores each holder
-     * exactly. A pledge larger than the free float escrows the whole
-     * float; the section 18 percent record remains the backstop for
-     * any shortfall. Returns the shares escrowed.
+     * Drawn PLEDGOR-FIRST (19.8, as RESOLVED by Tyler's realism
+     * directive, 2026-11-27 23:37 EST - superseding the F2 pro-rata
+     * draw): the shares come from the pledgor's free holding first
+     * (the borrowing company's CEO, then the company's own
+     * self-holding - the 1.2.0 single-source behaviour); minorities'
+     * shares are NEVER drawn. The listing records the per-holder
+     * source split, and a release restores each holder exactly. If
+     * the pledgor's holding is short of the pledge, the escrow is
+     * partial and the section 18 percent record remains the
+     * backstop for the shortfall. Returns the shares escrowed.
      */
     public int escrowForLoan(Loan loan) {
         if (loan == null || loan.collateralType() != Loan.CollateralType.EQUITY
@@ -846,9 +923,10 @@ public final class MarketManager {
         if (co == null) {
             return 0;
         }
-        // Audit C-2 (clamp half): the percent is clamped to [0,100]
-        // and the wanted count to the available free float. The DRAW
-        // ORDER is unchanged - pro-rata across all free holders.
+        // Audit C-2: the percent is clamped to [0,100] (kept from
+        // 1.3.1) and the wanted count to the available free float.
+        // The DRAW is pledgor-first (realism directive): only the
+        // pledgor side's shares can ever be taken.
         int freeFloat = 0;
         for (int n : l.holdings().values()) {
             freeFloat += Math.max(0, n);
@@ -857,23 +935,23 @@ public final class MarketManager {
         if (wanted <= 0) {
             return 0;
         }
-        Map<String, Integer> draw = MarketMath.proRataDraw(l.holdings(), wanted);
+        Map<String, Integer> draw = MarketMath.pledgorFirstDraw(l.holdings(), wanted, pledgorKeys(co));
         int take = l.applyEscrowDraw(loan.id(), draw);
         if (take <= 0) {
             plugin.getLogger().warning("ArgutusCompanies: equity pledge on listed " + co.name()
-                    + " could not escrow shares (no free float); the percent record stands.");
+                    + " could not escrow shares (the pledgor holds no free shares); the percent record stands.");
             return 0;
         }
         if (take < wanted) {
             plugin.getLogger().warning("ArgutusCompanies: equity pledge on listed " + co.name()
-                    + " escrowed " + take + " of " + wanted + " shares (the whole free float); "
+                    + " escrowed " + take + " of " + wanted + " shares (the pledgor's whole free holding); "
                     + "percent record stands for the rest.");
         }
         save();
         return take;
     }
 
-    /** Cure/completion: the escrow dissolves back to its source holders, exactly (19.8, F2). */
+    /** Cure/completion: the escrow dissolves back to its source holders, exactly (19.8). */
     public void releaseEscrow(Loan loan) {
         if (loan == null) {
             return;
@@ -935,30 +1013,59 @@ public final class MarketManager {
     public void runClose() {
         MarketMath.Config cfg = cfg();
         int window = cfg.earningsWindowDays();
-        // (0) Estate settlement (audit C-6): shares of citizens the
-        // NPCs registry reports dead or departed return to the
-        // company's own pool (self-holding) at this close. This is a
-        // periodic RECONCILIATION against the citizen registry (the
+        // (0) Estate settlement (audit C-6, refined by Tyler's
+        // realism directive, 2026-11-27: inheritance BEFORE
+        // escheat): shares of citizens the NPCs registry reports
+        // dead or departed go FIRST to the citizen's heir, resolved
+        // through the NPCs household/succession system (the
+        // citizenHeir probe - NPCs' own first-heir rule: a living
+        // child of the deceased), where they count normally from
+        // then on; only shares with NO heir return to the company's
+        // own pool (self-holding). This is a periodic
+        // RECONCILIATION against the citizen registry (the
         // citizenReceivable seam), not an event hook: NPCs owns the
         // death/departure state, Companies polls it once per close.
-        // When the rail is down, nothing is reclaimed - death cannot
-        // be verified, so no citizen's shares move on a guess.
+        // When the rail is down, nothing is settled - death cannot
+        // be verified, so no citizen's shares move on a guess; an
+        // unreadable heir probe reads as "no heir" (pool), never
+        // as a confiscation beyond the verified death itself.
         if (citizenRailAvailable()) {
             for (Company co : listedCompanies()) {
                 MarketListing l = listings.get(co.id());
-                Set<String> orphans = new HashSet<>();
+                Map<String, String> settlement = new HashMap<>();
                 for (String key : l.holdings().keySet()) {
                     MarketMath.Holder h = MarketMath.Holder.parse(key);
                     if (h != null && h.type() == MarketMath.HolderType.CITIZEN
                             && !npcs.citizenReceivable(h.id())) {
-                        orphans.add(key);
+                        UUID heir = npcs.citizenHeir(h.id());
+                        String heirKey = heir == null ? null
+                                : new MarketMath.Holder(MarketMath.HolderType.CITIZEN, heir).key();
+                        settlement.put(key, heirKey);
                     }
                 }
-                Map<String, Integer> moved = l.reclaimOrphanShares(selfKey(co), orphans);
+                Map<String, Integer> moved = l.settleOrphanShares(selfKey(co), settlement);
                 if (!moved.isEmpty()) {
-                    int total = moved.values().stream().mapToInt(Integer::intValue).sum();
-                    manager.announce(co, "Estate settlement: " + total
-                            + " share(s) of departed citizens returned to the company pool.");
+                    int inherited = 0;
+                    int pooled = 0;
+                    for (Map.Entry<String, Integer> e : moved.entrySet()) {
+                        if (settlement.get(e.getKey()) != null) {
+                            inherited += e.getValue();
+                        } else {
+                            pooled += e.getValue();
+                        }
+                    }
+                    StringBuilder note = new StringBuilder("Estate settlement: ");
+                    if (inherited > 0) {
+                        note.append(inherited).append(" share(s) of departed citizens passed to their heirs");
+                    }
+                    if (pooled > 0) {
+                        if (inherited > 0) {
+                            note.append("; ");
+                        }
+                        note.append(pooled).append(" share(s) with no heir returned to the company pool");
+                    }
+                    note.append(".");
+                    manager.announce(co, note.toString());
                 }
             }
         }
@@ -1049,7 +1156,7 @@ public final class MarketManager {
         }
         Map<String, Integer> splitBase = new HashMap<>(l.holdings());
         // Escrowed shares pay the holders they were drawn FROM, in the
-        // same pro-rata split, while the loans perform (18.4/19.7/F2).
+        // same split, while the loans perform (18.4/19.7).
         for (Map.Entry<String, Integer> e : l.escrowDividendBase().entrySet()) {
             splitBase.merge(e.getKey(), e.getValue(), Integer::sum);
         }
@@ -1076,6 +1183,10 @@ public final class MarketManager {
             }
             if (co.treasuryWithdraw(e.getValue())) {
                 pay(h, e.getValue());
+                // Dividends are garnishable investment income (18.6,
+                // realism directive 2026-11-27): the court's share is
+                // drawn the moment the dividend lands.
+                garnishPlayerLanding(h, e.getValue());
                 // No capital note for the receiver: dividend income IS
                 // operating for a holding company (19.7), so it flows into
                 // the receiver's next operating result un-noted.

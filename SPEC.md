@@ -249,7 +249,19 @@ provides almost none of them. Perks are earned, not free.
   earn a small job-XP boost (stacks with, and is separate from, the
   industry bonus in §5). Rewards playing together over solo grinding.
 - **Market rate:** selling goods of the company's industry through
-  the market earns a small % more.
+  the market earns a small % more. **The exchange is a real
+  purchase (audit A-1, as redirected by Tyler's realism directive,
+  2026-11-27 23:37 EST — "fix the bugs, keep it as realistic as
+  possible"): the company buys the goods with its OWN treasury
+  money at the listed prices; no money is created — the seller's
+  gain is the company's expense, and the state tax slice is taken
+  out of the funded gross (transfers only, conserved to the
+  cent). A treasury that cannot cover the full sale fills
+  PARTIALLY — only as many items as it covers are bought, and the
+  result reports the partial fill explicitly; a treasury that
+  covers nothing buys nothing and the sale fails cleanly.** (This
+  replaces the 1.3.1 routing of exchange income through the Jobs
+  daily counter, which is removed.)
 - **Death cover:** the company treasury pays members' faction
   respawn fee automatically (if funds allow).
 - **Company tiers:** treasury/claims milestones level the company up:
@@ -1031,6 +1043,18 @@ missed payment
   20:54, both Tyler.) Bad decisions carry real consequences on
   every square of the map — in a Republic, they land as the
   record and the lockout, not the wage.
+- **Garnishment scope (RESOLVED by Tyler's realism directive,
+  2026-11-27 23:37 EST): investment income is garnishable.** The
+  same court-ordered garnishment — same proportion, same
+  server-wide floor, same Republic carve-out, drawn through the
+  one `BankManager.applyGarnishment` machinery — also applies at
+  the moment investment income LANDS for a player: **dividend
+  payments (§19.7), share-sale proceeds (§19.6 redemption), and
+  squeeze-out payouts (§19.3)**. It is an income garnishment, not
+  a wage-only one; the carve-out and floor are unchanged, so a
+  Republic holder whose law forbids garnishment is not garnished
+  on a dividend either. (This closes audit item C-15's
+  garnishment flag.)
 
 ### 18.7 Deposits — yes, with a reserve and a freeze, not a promise
 
@@ -1390,6 +1414,16 @@ single-source draw. **F3** — citizen investors are IN (§19.15):
 NPC citizens hold shares on the NPCs plugin's own purse rails.
 Built as Companies 1.3.0.
 
+**REALISM DIRECTIVE (Tyler, 2026-11-27 23:37 EST): "fix the
+bugs, keep it as realistic as possible."** This directive
+REVISITS F2: a pledge collateralizes the pledgor's own stake,
+not everyone's — §19.8 pledge escrows now draw PLEDGOR-FIRST
+(the 1.2.0 single-source behaviour), and minorities' shares are
+never drawn. The same directive resolves the garnishment scope
+(investment income is garnishable — §18.6) and refines estate
+settlement (inheritance before escheat — §19.15). Built as
+Companies 1.3.2.
+
 ### 19.1 The pool — the company is the counterparty
 
 - **Buy** = primary issuance: new shares leave the company's
@@ -1409,7 +1443,7 @@ outstanding shares, the holder ledger (holder type PLAYER /
 COMPANY / FACTION / CITIZEN + id → share count; CITIZEN keys a
 citizen of ArgutusNPCs by record id, §19.15), pledge escrows
 (loan id → shares locked, with the per-holder source split the
-pro-rata draw took them from, §19.8), the earnings ring (§19.5),
+pledgor-first draw took them from, §19.8), the earnings ring (§19.5),
 treasury-close history,
 the last close price, the dividend payout ratio, and control
 bookkeeping (§19.8). **This registry is the equity registry of
@@ -1526,6 +1560,11 @@ operatingResult = (treasuryClose - treasuryAtLastClose)
   payout; partial fills to the affordable whole shares, with the
   shortfall stated plainly. A company cannot be drained to zero
   by its own shareholders.
+- **A player seller's proceeds are garnishable investment income
+  (§18.6, realism directive 2026-11-27): court-ordered
+  garnishment draws its share the moment the proceeds land.**
+  Squeeze-out payouts (§19.3) are garnished the same way when
+  they land.
 - **Circuit breaker:** per holder per company per day, buys +
   sells together may not exceed `stock-market.max-trade-
   percent-per-day` (default 10) of outstanding shares.
@@ -1546,6 +1585,13 @@ pool = payoutRatio x max(0, avgDailyEarnings)
 - The pool is clamped so the treasury keeps `stock-market.
   dividend.reserve` (default 1000) after payment, and a company
   in §8 debt pays NO dividend (creditors before shareholders).
+  **Only §8 debt blocks: a company carrying a PERFORMING §18
+  loan still pays dividends (Tyler confirmed, realism directive
+  2026-11-27 — no change from the 1.3.1 build).**
+- **A player holder's dividend is garnishable investment income
+  (§18.6, realism directive): court-ordered garnishment draws its
+  share the moment the dividend lands, in the same proportion as
+  wages, Republic carve-out preserved.**
 - Paid pro-rata per share to every holder of record — players
   to Vault, companies to treasuries, factions to faction
   treasuries, citizens to their NPCs purse (§19.15). Escrowed
@@ -1576,26 +1622,31 @@ pool = payoutRatio x max(0, avgDailyEarnings)
   faction holder names a player).
 - **Pledge composition (ONE model):** an §18 EQUITY pledge on a
   LISTED company escrows real shares at loan confirmation —
-  pledged percent x outstanding, drawn **PRO-RATA across ALL
-  free holders** (F2, Rulings Pass 2 — replacing 1.2.0's
-  single-source draw from the controlling holder: a pledge is
-  the company's act, so every holder's stake collateralizes it
-  in proportion, and no CEO can pledge only other people's
-  shares or shield his own). The draw is exact: each holder
-  contributes floor(their pro-rata share), the rounding units
-  go to the largest remainders, the escrowed total equals the
-  pledge amount to the share, and no holder is ever drawn below
-  zero. If the pledge exceeds the free float, the draw takes
-  the whole float proportionally (partial) and the §18 percent
-  record remains the backstop for the shortfall, exactly as
-  before. The registry records the per-holder source split:
-  cure or completion restores EACH holder exactly what was
-  drawn from them. Default + Justice court order + `bank
+  pledged percent x outstanding (the percent clamped to
+  [0, 100]), drawn **PLEDGOR-FIRST from the pledgor's free
+  holding** — the borrowing company's CEO first, then the
+  company's own self-holding (the 1.2.0 single-source
+  behaviour). **Minorities' shares are NEVER drawn.** (History:
+  F2, Rulings Pass 2, drew PRO-RATA across all holders; Tyler's
+  realism directive, 2026-11-27 23:37 EST — "keep it as
+  realistic as possible" — REVISITED F2 and restored
+  pledgor-first: a borrower collateralizes his own stake, not
+  his shareholders'.) If the pledgor's holding is short of the
+  pledge, the escrow is partial and the §18 percent record
+  remains the backstop for the shortfall, exactly as before.
+  The registry records the per-holder source split: cure or
+  completion restores EACH holder exactly what was drawn from
+  them. Default + Justice court order + `bank
   execute` TRANSFERS the whole escrow pool to the creditor in
   this registry, and the existing R11 effect then applies:
   the creditor installs the CEO. If the transfer itself crosses
   the control threshold, the creditor's position is an ordinary
   majority with §19.8 rights — one model, no special case.
+  **Migration:** escrows recorded under the pro-rata draw are
+  rewritten pledgor-first on load from the recorded per-holder
+  source split — minorities are restored and the same count is
+  re-drawn from the pledgor; shares the pledgor cannot re-draw
+  today keep their recorded source (shares are never invented).
 - Escrowed shares count for NO ONE's control position while
   escrowed. Control is counted on free holdings only.
 
@@ -1741,7 +1792,9 @@ CITIZEN holders on the NPCs plugin's rails (§19.15), squeeze-
 out delisting (§19.3) and the pro-rata pledge draw (§19.8) —
 the escrow bookkeeping moved onto MarketListing as a per-loan
 source split so the draw/restore arithmetic is unit-testable
-without Bukkit.
+without Bukkit. The realism directive (1.3.2) supersedes the
+pro-rata draw with the pledgor-first draw (§19.8) on the same
+per-loan source-split bookkeeping.
 
 ### 19.15 Citizen investors (F3, Rulings Pass 2)
 
@@ -1784,6 +1837,19 @@ id). The seam is drawn so each plugin keeps its own money:
   inheritance on the NPCs side), and never invest a purse
   they need — the threshold is the whole strategy, stated
   plainly so the audit can attack it.
+- **Estate settlement — inheritance before escheat (audit C-6,
+  refined by Tyler's realism directive, 2026-11-27):** at the
+  close, the shares of a citizen the NPCs registry reports dead
+  or departed are settled: FIRST to the citizen's heir, looked
+  up through the NPCs household/succession system (NPCs' own
+  first-heir rule — a living child of the deceased, §28.1's
+  DeathPurse order), where they count normally for
+  board/control/dividends from then on; only a citizen with NO
+  heir escheats to the company pool (the 1.3.1 behaviour).
+  Death is verified against the citizen registry
+  (`citizenReceivable`) before anything moves, and an unreadable
+  heir probe reads as "no heir" — shares are never moved on a
+  guess beyond the verified death.
 
 ## Provenance
 Designed in chat 2026-11-26/27 from the Armada #general-chat riffing

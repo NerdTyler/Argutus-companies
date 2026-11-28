@@ -332,10 +332,14 @@ public final class MarketMath {
                 && shares * 100.0 > cfg.controlPercent() * outstanding + 1e-9;
     }
 
-    // ---------- pledge escrow draw (19.8, F2: pro-rata across ALL holders) ----------
+    // ---------- pledge escrow draw (19.8) ----------
 
     /**
-     * The pro-rata escrow draw: {@code wanted} shares taken from the
+     * The pro-rata escrow draw (F2, Rulings Pass 2 - SUPERSEDED for
+     * live escrows by the pledgor-first draw under Tyler's realism
+     * directive, 2026-11-27 23:37 EST; retained as arithmetic the
+     * migration and the historical record are expressed in):
+     * {@code wanted} shares taken from the
      * free holdings in exact proportion to what each holder holds.
      * Exact integer arithmetic - every holder contributes
      * floor(take x held / total), the leftover units go one each to
@@ -392,6 +396,109 @@ public final class MarketMath {
                 out.put(e.getKey(), e.getValue().intValue());
             }
         }
+        return out;
+    }
+
+    /**
+     * The PLEDGOR-FIRST escrow draw (19.8, as RESOLVED by Tyler's
+     * realism directive, 2026-11-27 23:37 EST - superseding the F2
+     * pro-rata draw): the shares come from the pledgor side's free
+     * holdings, in the given order (the pledging controller first,
+     * then the company's own self-holding - the 1.2.0 single-source
+     * behaviour). Minorities' shares are NEVER drawn. If the
+     * pledgor side is short of {@code wanted}, the draw is partial
+     * and the section 18 percent record backstops the shortfall.
+     * Guarantees: the draw sums to exactly min(wanted, pledgor-side
+     * free), and no key outside {@code pledgorKeysInOrder} appears.
+     */
+    public static Map<String, Integer> pledgorFirstDraw(Map<String, Integer> holdings, int wanted,
+                                                        List<String> pledgorKeysInOrder) {
+        Map<String, Integer> out = new LinkedHashMap<>();
+        if (holdings == null || wanted <= 0 || pledgorKeysInOrder == null) {
+            return out;
+        }
+        int remaining = wanted;
+        for (String key : pledgorKeysInOrder) {
+            if (remaining <= 0) {
+                break;
+            }
+            if (key == null || out.containsKey(key)) {
+                continue;
+            }
+            int held = Math.max(0, holdings.getOrDefault(key, 0));
+            int take = Math.min(held, remaining);
+            if (take > 0) {
+                out.put(key, take);
+                remaining -= take;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Migration of a pre-directive PRO-RATA escrow to pledgor-first
+     * (19.8): restore the shares drawn from NON-pledgor holders and
+     * re-draw the same count from the pledgor side's CURRENT free
+     * holdings (in order), so the escrow total is unchanged and the
+     * source split names the pledgor side alone for every share
+     * that could be re-drawn. Shares that cannot be re-drawn (the
+     * pledgor side's free holding is too small today) keep their
+     * recorded source - shares are never invented. Deterministic:
+     * minorities are restored largest-draw-first, ties by key.
+     *
+     * @return the new source split (holder key -> shares)
+     */
+    public static Map<String, Integer> migrateEscrowSources(Map<String, Integer> sources,
+                                                            Map<String, Integer> freeHoldings,
+                                                            List<String> pledgorKeysInOrder) {
+        Map<String, Integer> out = new LinkedHashMap<>();
+        if (sources == null) {
+            return out;
+        }
+        java.util.Set<String> pledgor = pledgorKeysInOrder == null
+                ? java.util.Set.of() : new java.util.HashSet<>(pledgorKeysInOrder);
+        int minorityDrawn = 0;
+        for (Map.Entry<String, Integer> e : sources.entrySet()) {
+            int n = Math.max(0, e.getValue());
+            if (n <= 0) {
+                continue;
+            }
+            if (pledgor.contains(e.getKey())) {
+                out.merge(e.getKey(), n, Integer::sum);
+            } else {
+                minorityDrawn += n;
+            }
+        }
+        if (minorityDrawn <= 0) {
+            return out;
+        }
+        // How much can the pledgor side re-draw from its free holdings?
+        Map<String, Integer> redraw = pledgorFirstDraw(freeHoldings, minorityDrawn, pledgorKeysInOrder);
+        int redrawn = 0;
+        for (int n : redraw.values()) {
+            redrawn += n;
+        }
+        int unreplaced = minorityDrawn - redrawn;
+        // Restore minorities largest-draw-first; the LAST shares that
+        // cannot be replaced stay sourced to their holders.
+        List<Map.Entry<String, Integer>> minorities = new ArrayList<>();
+        for (Map.Entry<String, Integer> e : sources.entrySet()) {
+            if (Math.max(0, e.getValue()) > 0 && !pledgor.contains(e.getKey())) {
+                minorities.add(e);
+            }
+        }
+        minorities.sort(Comparator.<Map.Entry<String, Integer>>comparingInt(e -> Math.max(0, e.getValue()))
+                .reversed().thenComparing(Map.Entry::getKey));
+        int keepBudget = unreplaced;
+        for (Map.Entry<String, Integer> e : minorities) {
+            int n = Math.max(0, e.getValue());
+            int keep = Math.min(n, keepBudget);
+            keepBudget -= keep;
+            if (keep > 0) {
+                out.merge(e.getKey(), keep, Integer::sum);
+            }
+        }
+        redraw.forEach((k, v) -> out.merge(k, v, Integer::sum));
         return out;
     }
 
@@ -459,11 +566,11 @@ public final class MarketMath {
     }
 
     /**
-     * Shares an equity pledge escrows (audit C-2, clamp half): the
-     * percent is clamped to [0,100] and the wanted count to the
-     * available FREE FLOAT - a pledge can never escrow shares that
-     * do not exist as free holdings. (The escrow DRAW ORDER is
-     * unchanged: pro-rata, per the standing F2 fork.)
+     * Shares an equity pledge escrows (audit C-2): the percent is
+     * clamped to [0,100] (kept from the 1.3.1 pass) and the wanted
+     * count to the available FREE FLOAT - a pledge can never escrow
+     * shares that do not exist as free holdings. The DRAW is
+     * pledgor-first (realism directive, 2026-11-27 23:37 EST).
      */
     public static int escrowWanted(double equityPercent, int outstanding, int freeFloat) {
         double pct = Math.max(0, Math.min(100, equityPercent));

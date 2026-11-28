@@ -682,7 +682,18 @@ public final class BankManager {
         return null;
     }
 
-    /** Payday hook (called by CompanyManager.runPayday): draw the court's share of a wage to the creditor. */
+    /**
+     * Garnishment draw (SPEC 18.6, R10): draw the court's share of
+     * an amount that just LANDED for a defaulted player borrower,
+     * to the creditor. Called by CompanyManager.runPayday for wages
+     * and by MarketManager for investment income - dividends,
+     * share-sale proceeds and squeeze-out payouts (scope resolved
+     * by Tyler's realism directive, 2026-11-27: investment income
+     * is garnishable). One machinery for every landing: the share
+     * recorded on the loan at court order already carries the
+     * server-wide floor and the Republic carve-out, so a carved-out
+     * holder's share is 0 and nothing is drawn.
+     */
     public void applyGarnishment(UUID playerId, double wage) {
         for (Loan loan : loans.values()) {
             if (loan.borrowerType() == Loan.PartyType.PLAYER && loan.borrowerId().equals(playerId)

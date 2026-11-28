@@ -1,5 +1,72 @@
 # BUILD_LOG — ArgutusCompanies
 
+## Realism-directive pass — 1.3.2, 2026-11-27
+
+Version **1.3.2** (vanilla) / **1.3.2-hybrid1** (hybrid), built + tested +
+staged ONLY — not deployed. Tyler's realism directive (2026-11-27
+23:37 EST: "fix the bugs, keep it as realistic as possible")
+redirects three 1.3.1 items and refines a fourth. **96 tests per
+variant, 0 failures** (84 baseline of 1.3.1, with the 6 counter-routing
+tests replaced by 7 treasury-funded tests and 11 new directive tests).
+
+- **A-1 REDIRECTED — treasury-funded exchange:** `sellIndustryGoods`
+  now buys goods with the COMPANY's own treasury money at the listed
+  prices (price table + rate incl. blessed premium unchanged); the
+  1.3.1 Jobs-counter routing is REMOVED from the sell path. No money
+  is created: seller's gain = company's expense, the state tax slice
+  is taken out of the funded gross (net + tax = treasury spend,
+  conserved to the cent). Short treasury = PARTIAL FILL (only as
+  many items as the treasury covers; the result message reports the
+  partial fill explicitly); treasury covering nothing = clean
+  failure, nothing consumed. Fill math in `ExchangeMath.fundedFill`
+  (the funded gross is spent in full; whole items are consumed in
+  inventory order; the sub-item remainder settles as lot rounding in
+  the seller's favour — goods taken never exceed value paid).
+- **C-2 RESOLVED — pledgor-first escrow (supersedes F2 pro-rata):**
+  §18 EQUITY pledges on listed companies escrow from the PLEDGOR's
+  free holding first (CEO, then the company self-holding — the
+  1.2.0 single-source behaviour), falling back to the §18 percent
+  record when the pledgor is short; minorities' shares are NEVER
+  drawn. The 1.3.1 percent clamp ([0,100] + float clamp) is kept.
+  Pro-rata escrows in existing data migrate on load from the
+  recorded per-holder source split (restore minorities, re-draw
+  from the pledgor; unre-drawable shares keep their source). Live
+  check at build time: NEITHER server's market.yml contains any
+  escrow records — nothing to migrate live; the path is covered by
+  a synthetic-data test. The audit's loot-and-default scenario now
+  fails: execution takes only the pledgor's shares, minorities
+  byte-identical.
+- **Garnishment scope RESOLVED — investment income is garnishable:**
+  `BankManager.applyGarnishment` (unchanged machinery: same
+  proportion/floor, Republic carve-out in the recorded share) now
+  also fires at landing for (a) dividend payments, (b) share-sale
+  proceeds, (c) squeeze-out payouts — player holders only.
+- **Dividends under performing §18 debt — NO CHANGE (Tyler
+  confirmed):** only §8 debt blocks dividends, as built.
+- **C-6 refined — inheritance before escheat:** close
+  reconciliation first looks up an heir through the NPCs
+  household/succession system (`NpcsHook.citizenHeir`: reflective
+  scan of NPCs' public `records()` for a living child of the
+  deceased — NPCs' own first-heir rule, SPEC §28.1/DeathPurse;
+  NPCs 1.3.2 exposes no citizen-keyed heir method, and its
+  `designatedHeirOf` is player-keyed). Heir → shares transfer to
+  the heir's citizen holding (count normally from then on). No
+  heir → company pool exactly as 1.3.1. Unreadable probe ⇒ no
+  heir ⇒ pool; death itself is still verified via
+  `citizenReceivable` before anything moves.
+- SPEC amended: §12 (exchange), §18.6 (garnishment scope), §19
+  header (realism directive revisits F2), §19.2, §19.6, §19.7
+  (garnishment + performing-debt confirmation), §19.8
+  (pledgor-first + migration), §19.14, §19.15 (estate settlement).
+- No new config keys: the 1.3.1 config backfills staged at
+  ~/auditfix-stage/<server>/ArgutusCompanies/config.yml remain
+  valid (the bundled config.yml changes only a comment on
+  `market.rate-percent`).
+- Staged on the ThinkPad as `ArgutusCompanies-1.3.2.jar.new`
+  (vanilla dir) and `ArgutusCompanies-1.3.2-hybrid1.jar.new`
+  (hybrid dir), sha256-verified; these SUPERSEDE the staged
+  1.3.1 .new jars. Not deployed, no restarts.
+
 ## Balance-audit fix pass — 1.3.1, 2026-11-27
 
 Version **1.3.1** (vanilla) / **1.3.1-hybrid1** (hybrid), built + tested +

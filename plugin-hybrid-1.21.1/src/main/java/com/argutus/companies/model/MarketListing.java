@@ -17,10 +17,12 @@ import java.util.UUID;
  * NOT in the ledger - they sit in the escrow map keyed by loan id,
  * untradable and counted for no one's control position until a
  * court-ordered execution transfers them (section 19.8). Since
- * Rulings Pass 2 (F2) the escrow draw is pro-rata across ALL
- * holders, so each escrow also records its per-holder SOURCE
- * split: a release restores every holder exactly what was drawn
- * from them. Outstanding = free holdings + escrowed shares.
+ * Tyler's realism directive (2026-11-27 23:37 EST, superseding
+ * Rulings Pass 2's F2) the escrow draw is PLEDGOR-FIRST: shares
+ * come from the pledgor side's free holding alone, and each
+ * escrow records its per-holder SOURCE split so a release
+ * restores every holder exactly what was drawn from them.
+ * Outstanding = free holdings + escrowed shares.
  */
 public final class MarketListing {
 
@@ -202,6 +204,75 @@ public final class MarketListing {
     /** Unissued shares still in the authorized pool (19.1). */
     public int poolShares() {
         return Math.max(0, authorized - outstanding());
+    }
+
+    /**
+     * Migration (realism directive, 2026-11-27): rewrite ONE loan's
+     * escrow source split from the old pro-rata draw to pledgor-
+     * first, using the recorded per-holder split: shares drawn from
+     * non-pledgor holders return to their free holdings and the
+     * same count is re-drawn from the pledgor side's free holdings
+     * (in order). The escrow total never changes and outstanding is
+     * conserved. Returns true when the book actually changed.
+     */
+    public boolean migrateEscrowToPledgor(UUID loanId, List<String> pledgorKeysInOrder) {
+        Map<String, Integer> sources = escrowSources.get(loanId);
+        Integer total = escrows.get(loanId);
+        if (sources == null || total == null || total <= 0) {
+            return false;
+        }
+        Map<String, Integer> migrated = com.argutus.companies.logic.MarketMath.migrateEscrowSources(
+                sources, holdings, pledgorKeysInOrder);
+        if (migrated.equals(sources)) {
+            return false;
+        }
+        // Apply the delta: holdings move by (old source - new source)
+        // per holder; the escrow keeps the shares either way.
+        java.util.Set<String> keys = new java.util.HashSet<>();
+        keys.addAll(sources.keySet());
+        keys.addAll(migrated.keySet());
+        for (String key : keys) {
+            int delta = sources.getOrDefault(key, 0) - migrated.getOrDefault(key, 0);
+            if (delta != 0) {
+                addShares(key, delta);
+            }
+        }
+        escrowSources.put(loanId, new HashMap<>(migrated));
+        return true;
+    }
+
+    /**
+     * Estate settlement (audit C-6, refined by Tyler's realism
+     * directive, 2026-11-27: inheritance BEFORE escheat): the
+     * shares of citizens who are dead or departed (keys supplied by
+     * the manager after checking the NPCs citizen registry) go
+     * FIRST to the citizen's heir (heir key supplied per orphan,
+     * resolved through the NPCs household/succession system), where
+     * they count normally for board/control/dividends; only shares
+     * with NO heir return to the company's OWN pool - the
+     * self-holding - where they count for no one's board seat,
+     * control position or dividend. Orphan shares can therefore
+     * never brick a delisting or dilute the registry forever.
+     * Returns the settled split (citizen key -> shares).
+     */
+    public Map<String, Integer> settleOrphanShares(String selfKey, Map<String, String> heirByOrphanKey) {
+        Map<String, Integer> moved = new HashMap<>();
+        if (selfKey == null || heirByOrphanKey == null || heirByOrphanKey.isEmpty()) {
+            return moved;
+        }
+        for (Map.Entry<String, String> e : heirByOrphanKey.entrySet()) {
+            String orphan = e.getKey();
+            int n = sharesOf(orphan);
+            if (n <= 0 || orphan.equals(selfKey)) {
+                continue;
+            }
+            String dest = e.getValue() != null && !e.getValue().equals(orphan) ? e.getValue() : selfKey;
+            addShares(orphan, -n);
+            addShares(dest, n);
+            controlSince.remove(orphan);
+            moved.put(orphan, n);
+        }
+        return moved;
     }
 
     /**

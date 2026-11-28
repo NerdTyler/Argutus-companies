@@ -27,6 +27,20 @@ import java.util.logging.Logger;
  * buys fail cleanly at the draw, and the close skips citizen
  * dividends (the money stays in the paying treasury - a missing
  * or refusing rail never destroys money).
+ *
+ * Heir read (audit C-6 refinement, Tyler's realism directive
+ * 2026-11-27: inheritance before escheat): NPCs 1.3.2 exposes no
+ * citizen-keyed heir method - its succession reads are
+ * designatedHeirOf(UUID player) (player-keyed) and the public
+ * records() collection of NpcRecord (id / parentA / parentB /
+ * partnerId / state). The best available read mirrors NPCs' OWN
+ * first-heir rule (its DeathPurse waterfall, SPEC 28.1: living
+ * children are the FIRST heirs): scan records() for a living
+ * citizen whose parentA or parentB is the deceased. The probe is
+ * defensive: any reflection failure, an absent plugin, or an
+ * unreadable record set returns null - "no heir readable" - and
+ * the caller falls back to the company pool. Shares are never
+ * moved on a guess.
  */
 public final class NpcsHook {
 
@@ -35,6 +49,8 @@ public final class NpcsHook {
     private boolean ok;
     private Object manager;
     private Method balanceM, withdrawM, depositM, receivableM, nameM;
+    private boolean heirResolved;
+    private Method recordsM, recIdM, recParentAM, recParentBM, recStateM;
 
     public NpcsHook(Logger logger) {
         this.logger = logger;
@@ -118,6 +134,83 @@ public final class NpcsHook {
             return Boolean.TRUE.equals(receivableM.invoke(manager, citizenId));
         } catch (ReflectiveOperationException e) {
             return false;
+        }
+    }
+
+    private boolean resolveHeir() {
+        if (heirResolved) {
+            return recordsM != null;
+        }
+        heirResolved = true;
+        if (!resolve()) {
+            return false;
+        }
+        try {
+            recordsM = manager.getClass().getMethod("records");
+            return true;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            recordsM = null;
+            return false;
+        }
+    }
+
+    /** Resolve the NpcRecord accessors off the first live record seen. */
+    private boolean resolveRecordAccessors(Object rec) {
+        if (recIdM != null) {
+            return true;
+        }
+        try {
+            Class<?> rc = rec.getClass();
+            recIdM = rc.getMethod("id");
+            recParentAM = rc.getMethod("parentA");
+            recParentBM = rc.getMethod("parentB");
+            recStateM = rc.getMethod("state");
+            return true;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
+     * The heir of a dead/departed citizen: the first LIVING citizen
+     * (deterministic, lowest record id) whose parentA or parentB is
+     * the deceased - NPCs' own first-heir rule (SPEC 28.1). Returns
+     * null when no heir exists OR none can be read; the caller
+     * treats both as "no heir" and settles to the company pool.
+     */
+    public UUID citizenHeir(UUID citizenId) {
+        if (citizenId == null || !resolveHeir()) {
+            return null;
+        }
+        try {
+            Object all = recordsM.invoke(manager);
+            if (!(all instanceof Iterable<?> iterable)) {
+                return null;
+            }
+            UUID best = null;
+            for (Object rec : iterable) {
+                if (rec == null || !resolveRecordAccessors(rec)) {
+                    continue;
+                }
+                Object state = recStateM.invoke(rec);
+                String stateName = state == null ? "" : state.toString();
+                if ("DEAD".equals(stateName) || "QUIT".equals(stateName)) {
+                    continue;
+                }
+                String pa = String.valueOf(recParentAM.invoke(rec));
+                String pb = String.valueOf(recParentBM.invoke(rec));
+                if (!citizenId.toString().equals(pa) && !citizenId.toString().equals(pb)) {
+                    continue;
+                }
+                Object id = recIdM.invoke(rec);
+                if (id instanceof UUID uuid && !uuid.equals(citizenId)
+                        && (best == null || uuid.toString().compareTo(best.toString()) < 0)) {
+                    best = uuid;
+                }
+            }
+            return best;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return null;
         }
     }
 

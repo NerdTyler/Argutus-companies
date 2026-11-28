@@ -37,7 +37,7 @@ perks:
   storage-rows: 3
 
 market:
-  rate-percent: 5             # company exchange pays base price + this % on industry goods
+  rate-percent: 5             # company exchange buys at base price + this %, paid from the company's own treasury (A-1, realism directive 2026-11-27)
   # Base prices for the company exchange (/company sell). Mirrors the role
   # DivinityEconomy's market plays; the +rate-percent is the company perk.
   prices:
