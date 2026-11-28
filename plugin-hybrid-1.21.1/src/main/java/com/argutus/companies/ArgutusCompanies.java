@@ -12,6 +12,7 @@ import com.argutus.companies.listener.WorkListener;
 import com.argutus.companies.model.Company;
 import com.argutus.companies.store.BankStore;
 import com.argutus.companies.store.CompanyStore;
+import com.argutus.companies.store.MarketStore;
 import net.milkbowl.vault.economy.Economy;
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.RegisteredServiceProvider;
@@ -28,6 +29,7 @@ public final class ArgutusCompanies extends JavaPlugin {
 
     private CompanyManager manager;
     private BankManager bankManager;
+    private MarketManager marketManager;
     private BlueMapHook blueMapHook;
     private Menus menus;
     private Prompts prompts;
@@ -59,6 +61,9 @@ public final class ArgutusCompanies extends JavaPlugin {
         manager.setBank(bankManager);
         getLogger().info("Banking ledger loaded: " + bankManager.loans().size() + " loan(s), "
                 + bankManager.applications().size() + " open application(s).");
+        marketManager = new MarketManager(this, manager, new MarketStore(getDataFolder(), getLogger()));
+        marketManager.load();
+        getLogger().info("Stock market registry loaded: " + marketManager.listings().size() + " listing record(s).");
         blueMapHook = new BlueMapHook(getLogger());
         getLogger().info("Loaded " + manager.companies().size() + " compan(ies), "
                 + manager.contracts().size() + " open contract(s).");
@@ -109,6 +114,9 @@ public final class ArgutusCompanies extends JavaPlugin {
         if (bankManager != null) {
             bankManager.save();
         }
+        if (marketManager != null) {
+            marketManager.save();
+        }
     }
 
     public CompanyManager manager() {
@@ -117,6 +125,10 @@ public final class ArgutusCompanies extends JavaPlugin {
 
     public BankManager bank() {
         return bankManager;
+    }
+
+    public MarketManager market() {
+        return marketManager;
     }
 
     public Menus menus() {
@@ -133,6 +145,11 @@ public final class ArgutusCompanies extends JavaPlugin {
         // (SPEC 18.5: a loan never starves a payroll into a strike).
         if (bankManager != null) {
             bankManager.dailyTick();
+        }
+        // The market close rides last (SPEC 19.10): sample, dividends,
+        // reprice, machine step - after wages and loan servicing.
+        if (marketManager != null) {
+            marketManager.dailyTick();
         }
         manager.landTick();
         manager.strikeTick();

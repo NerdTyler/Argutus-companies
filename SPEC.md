@@ -1364,6 +1364,328 @@ remains open.
    DEFAULT) so the credit record has meaning from day one
    (§18.14 amended).
 
+## 19. The stock market (Tyler, 2026-11-27)
+
+Tyler's order (main chat, 2026-11-27 22:09 EST): "Add it to the
+program" — companies get tradable shares. The shape is Tyler's:
+**valuation-priced, NOT an order book.** There is no bid/ask
+matching anywhere in this chapter. A listed company's shares trade
+at ONE published price derived from its fundamentals (§19.4), the
+company itself is the counterparty (§19.1), and the spread is a
+money sink (§19.6). Dividends pay from measured profits (§19.7).
+NPC companies and faction Directors trade on the same rails at the
+same price (§19.9), so the market has liquidity at any hour.
+Ownership has teeth through the EXISTING governance machinery —
+there is exactly ONE equity registry (§19.2) and ONE ownership
+model: the registry §18.4(c) pledges against is this one.
+
+### 19.1 The pool — the company is the counterparty
+
+- **Buy** = primary issuance: new shares leave the company's
+  authorized pool, the trade value enters the company treasury.
+- **Sell** = redemption: shares return to the pool, the trade
+  value leaves the company treasury.
+- Issuance/redemption at the published price is value-neutral by
+  construction (cash and share count move together), so the pool
+  needs no counterparty and never sleeps. The binding constraints
+  are real ones: the authorized cap on buys, treasury liquidity
+  on sells (§19.6).
+
+### 19.2 The registry — one book of ownership
+
+`market.yml` holds, per listed company: authorized shares,
+outstanding shares, the holder ledger (holder type PLAYER /
+COMPANY / FACTION + id → share count), pledge escrows (loan id →
+shares locked), the earnings ring (§19.5), treasury-close history,
+the last close price, the dividend payout ratio, and control
+bookkeeping (§19.8). **This registry is the equity registry of
+the whole stack.** §17.5(b)'s stake language and §18.4(c)'s
+equity pledges read and write HERE when the company is listed
+(§19.8); an unlisted company has no registry and its §18 pledges
+stay percent records, exactly as §18 built them.
+
+### 19.3 Listing
+
+- The CEO lists the company (`/company market list` / GUI). At
+  listing, `stock-market.founder-shares` (default 1000) are
+  issued to the CEO personally — the founder allocation; the
+  pre-listing company was the CEO's whole property in governance
+  terms, and the registry starts honest about that.
+- Authorized shares: `stock-market.shares-authorized` (default
+  10000) per company, founder shares included.
+- **Pledge conversion:** any ACTIVE §18 EQUITY pledge against
+  the company converts at listing — the pledged percent of the
+  founder allocation moves into that loan's escrow (§19.8). No
+  pledge is ever silently dropped by a listing.
+- **Delisting** requires the CEO to hold every non-escrow share
+  (a company that was never really floated can unlist; a floated
+  one cannot strand its holders). Escrows survive delisting —
+  the loan book is untouched.
+
+### 19.4 The price — fundamentals, repriced at the close only
+
+The price is recomputed ONCE per daily cycle (the market close,
+§19.10) and never moves intraday:
+
+```
+bookBase      = avgTreasury + HQ claim x 250 + operations claims x 100
+              + company tier x 100                       (section 17.4 lines)
+earningsValue = max(0, avgDailyEarnings) x stock-market.earnings-multiple (30)
+marketCap     = max(0, bookBase + earningsValue - outstandingDebt)
+price         = max(stock-market.min-price, marketCap / sharesOutstanding)
+```
+
+- **avgTreasury** = mean of the last `stock-market.earnings-
+  window-days` (7) daily treasury CLOSES — never the live
+  balance. A deposit must sit through closes to count.
+- **avgDailyEarnings** = mean of the window's daily operating
+  results (§19.5); negative averages contribute zero (a losing
+  company is worth its book, not less than its book).
+- **outstandingDebt** = the §18.14 read (BankStore), face value,
+  all creditors.
+- The claim/tier book lines are §17.4's own config values, cited
+  not forked — nationalization and the market price the same
+  company off the same book, plus the earnings term the market
+  adds.
+
+### 19.5 Earnings — operating result, honestly measured
+
+Per listed company, per day:
+
+```
+operatingResult = (treasuryClose - treasuryAtLastClose)
+                - netCapitalFlows - relatedPartyFlows
+```
+
+- **Capital flows are not earnings.** Noted at the choke points
+  as they happen: member treasury deposits/withdrawals (§1
+  treasury commands), loan principal received or repaid by the
+  company (§18 servicing splits principal from interest —
+  interest paid is an operating COST, interest received is
+  operating revenue), share issuance/redemption/dividend flows
+  (§19 itself). Everything else the stack books — contract
+  payouts net of tax, wages, upkeep, deposit interest — is
+  operating, because it is.
+- **Related-party flows are not earnings.** A contract payout
+  whose poster and acceptor share a controller (same majority
+  holder, same CEO, same owner faction) is excluded from the
+  acceptor's operating result. Colluding companies can move real
+  money between themselves; they cannot make it COUNT.
+- The ring keeps the full window; the average is the price's
+  earnings memory. A one-day spike enters at 1/window strength
+  and decays out day by day.
+
+### 19.6 Trades — at the close price, spread burned
+
+- Every trade executes at the last close price. Buyer types:
+  players (personal Vault), companies (treasury; CEO/board of
+  the buying company authorize), factions (treasury via the
+  Factions rails; the faction leader authorizes in person, the
+  Director by §19.9's step).
+- **Spread** (`stock-market.spread-percent`, default 5): on a
+  buy the buyer pays value x (1 + spread); the value enters the
+  treasury and the spread is DESTROYED. On a sell the treasury
+  pays out the full value; the seller receives value x
+  (1 - spread) and the spread is DESTROYED. Both directions the
+  spread leaves the money supply — the stack's sink discipline
+  (§18.2's burned fees, generalized).
+- **Redemption liquidity:** a sell fills only while the treasury
+  keeps `stock-market.redemption-floor` (default 500) after
+  payout; partial fills to the affordable whole shares, with the
+  shortfall stated plainly. A company cannot be drained to zero
+  by its own shareholders.
+- **Circuit breaker:** per holder per company per day, buys +
+  sells together may not exceed `stock-market.max-trade-
+  percent-per-day` (default 10) of outstanding shares.
+- Pledged shares sit in escrow (§19.8) and are simply not in the
+  holder's tradable balance. There is no separate lock flag to
+  forget.
+
+### 19.7 Dividends — from profits, to every holder, pro-rata
+
+At the close, before repricing:
+
+```
+pool = payoutRatio x max(0, avgDailyEarnings)
+```
+
+- `payoutRatio` is per-company, set by the CEO within [0, 1]
+  (`stock-market.dividend.default-payout-ratio` 0.5 at listing).
+- The pool is clamped so the treasury keeps `stock-market.
+  dividend.reserve` (default 1000) after payment, and a company
+  in §8 debt pays NO dividend (creditors before shareholders).
+- Paid pro-rata per share to every holder of record — players
+  to Vault, companies to treasuries, factions to faction
+  treasuries. Escrowed shares' dividends pay to the PLEDGOR
+  while the loan performs (the pledge is collateral, not a
+  transfer — §18.4). Rounding dust stays in the treasury; the
+  sum paid never exceeds the pool. Dividends are distributions
+  (capital flows in §19.5's bookkeeping), never minted, never
+  counted as the payer's operating loss or the receiver's
+  contract revenue — a receiving company's dividend income IS
+  operating for the receiver (a holding company's business is
+  holding).
+
+### 19.8 Control — the registry meets the board
+
+- **Board seat:** a holder at `stock-market.board-seat-percent`
+  (default 20) of outstanding may claim a board seat for
+  themselves or a nominee (existing board cap applies).
+- **Control:** a holder above `stock-market.control-percent`
+  (default 50, strictly greater) of outstanding, held
+  continuously through `stock-market.control-holding-days`
+  (default 1) closes, may EXERCISE control: install an
+  appointee as CEO — the §4 pushout effect, executed by the
+  majority owner instead of a board vote. The deposed CEO drops
+  to employee (the §4 rule). Control exercise shares the §4
+  pushout cooldown thereafter. A player must be the appointee
+  (a company holder acts through its CEO or a named officer; a
+  faction holder names a player).
+- **Pledge composition (ONE model):** an §18 EQUITY pledge on a
+  LISTED company escrows real shares at loan confirmation —
+  pledged percent x outstanding, taken from the borrower's
+  controlling holder (the CEO's founder allocation pre-float;
+  the borrowing company's recorded pledgor thereafter). Cure or
+  completion releases the escrow back. Default + Justice court
+  order + `bank execute` TRANSFERS the escrow to the creditor
+  in this registry, and the existing R11 effect then applies:
+  the creditor installs the CEO. If the transfer itself crosses
+  the control threshold, the creditor's position is an ordinary
+  majority with §19.8 rights — one model, no special case.
+- Escrowed shares count for NO ONE's control position while
+  escrowed. Control is counted on free holdings only.
+
+### 19.9 NPC & Director traders — liquidity with a mandate
+
+At each close, after repricing, the exchange runs the machine
+step (all trades at the close price, same spread, same caps):
+
+- **NPC companies** (flagged `market admin npctrader`; banking
+  NPCs under §18.11 are flagged automatically) invest spare
+  treasury toward a diversified target: no more than
+  `stock-market.npc.max-stake-percent` (default 25) of any one
+  company's outstanding, spending at most `stock-market.npc.
+  cycle-budget-percent` (default 5) of their treasury per close,
+  selling down positions that exceed the stake cap.
+- **Faction Directors** do the same from faction treasuries at
+  tighter budget (`stock-market.director.cycle-budget-percent`
+  default 2), under the §18.9 mandate discipline: the NEVER
+  list binds (no overspend — the per-faction ceiling store,
+  `market admin ceiling`, mirrors §18.9's pattern; ceiling zero
+  = no Director trading for that faction), and a Director NEVER
+  exercises control over a player-led company and never holds
+  more than `stock-market.director.max-stake-percent` (default
+  25) of one.
+- **Machines price on settled earnings:** the machine step
+  values a company with the window EXCLUDING the latest day.
+  It will not buy above settled value at all. A pump that has
+  not survived a full close in the average cannot be sold into
+  machine liquidity at the pumped price.
+- No machine trade ever moves the price: the price is the close
+  formula, and machines trade after it is set.
+
+### 19.10 The close — daily order
+
+The market close rides the 04:00 cycle, AFTER §18 servicing
+(§18.5's order stands: wages, then loans, then the market):
+(1) sample treasury closes + operating results for every listed
+company; (2) pay dividends (§19.7); (3) reprice (§19.4);
+(4) run the machine step (§19.9); (5) persist. No player chore
+exists anywhere in this chapter — the no-maintenance law holds.
+
+### 19.11 Manipulation resistance — the attack brief
+
+The balance audit is ordered to attack this formula; the
+defenses are structural, and each named attack meets one:
+
+- **Wash trading** (alts/partners cycling shares): intraday the
+  price cannot move (close-only repricing), and every round
+  trip pays the spread twice. A wash cycle's net is <= 0 BY
+  CONSTRUCTION — proven in the unit tests, not argued.
+- **Earnings pumping** (related-party contract churn): commonly-
+  controlled flows are excluded from operating results (§19.5);
+  what remains enters as a window average (a spike is divided
+  by the window and decays), and machine buyers price on
+  settled earnings only (§19.9). The pump's capital is locked
+  in the pumped company the whole time.
+- **Treasury round-trips** (deposit, sell into the rise,
+  withdraw): the price reads averaged treasury CLOSES, deposits
+  are capital flows (never earnings), the redemption floor and
+  the daily trade cap throttle the exit, and the withdrawal
+  reverses the average over the following window.
+- **Dividend stripping:** dividends are pro-rata to ALL holders
+  from measured average profits, reserve-clamped, and suspended
+  in §8 debt — a controller cannot route the treasury to
+  themselves without paying every minority holder their share.
+- **Pledge games:** escrowed shares are untradable and count
+  for no one's control (§19.8); execution moves real shares
+  through a court order (§18.4), never by self-help.
+
+Residual surface, stated honestly: a patient attacker with real
+capital can hold a genuine position in a genuinely pumped
+company for a full window and sell to PLAYER buyers at a formula
+price the fundamentals only partly justify. The formula prices
+book + measured earnings; it cannot price intent. The caps,
+averages and the settled-value machine rule bound the blast
+radius; the audit's job is to measure what remains.
+
+### 19.12 Interface (Interface Law — GUI + text parity)
+
+- **GUI:** the `/company` hub gains a Stock Market page —
+  listings (every listed company, price, day change, your
+  holding), portfolio (your holdings across companies), and a
+  per-company market screen: buy/sell with amount prompts and
+  confirm screens, and for officers the listing desk (list /
+  delist, dividend ratio, pledge & control state). Controller-
+  navigable like every hub page.
+- **Text:** `/company market list|info|portfolio|buy|sell|
+  listcompany|delist|dividend|control|boardclaim` with full
+  tab completion (listed companies, amounts). Console/RCON
+  admin: `market admin close|npctrader|ceiling|audit` — the
+  house admin pattern (§18.12).
+- Theater: listings, control exercises and pledge executions
+  post as `COMPANY_EVENT`s on the existing rails (§11).
+
+### 19.13 Config (ALL values are DESIGN DEFAULTS — not Tyler-locked)
+
+```
+stock-market.shares-authorized: 10000    stock-market.spread-percent: 5
+stock-market.founder-shares: 1000       stock-market.earnings-window-days: 7
+stock-market.earnings-multiple: 30      stock-market.min-price: 0.01
+stock-market.claim-book-hq: 250         stock-market.claim-book-ops: 100
+stock-market.tier-standing-per-tier: 100
+stock-market.dividend.default-payout-ratio: 0.5
+stock-market.dividend.reserve: 1000     stock-market.redemption-floor: 500
+stock-market.max-trade-percent-per-day: 10
+stock-market.board-seat-percent: 20     stock-market.control-percent: 50
+stock-market.control-holding-days: 1
+stock-market.npc.enabled: true
+stock-market.npc.cycle-budget-percent: 5
+stock-market.npc.max-stake-percent: 25
+stock-market.director.cycle-budget-percent: 2
+stock-market.director.max-stake-percent: 25
+```
+
+(`stock-market:`, not `market:` — the §12 company exchange owns
+the `market:` key and keeps it.)
+
+### 19.14 Implementation note
+
+New pure math: `MarketMath` (price formula, spread split,
+dividend split, redemption fill, control tests, settled-value
+variant) — unit-tested standalone, including the §19.11 attack
+simulations as tests. Registry + earnings rings in a new
+`MarketStore` (`market.yml`, BankStore's pattern). Trading,
+close, dividends, machine step and control in a new
+`MarketManager`, riding the existing minute tick after
+BankManager. §18 integration is three hooks, no surgery: equity
+pledges escrow/transfer in the registry when the borrower is
+listed; loan principal flows are noted as capital; contract
+completions note related-party flows. Holders in v1 are players,
+companies and factions — the money rails that exist in this
+plugin; citizen (NPC-person) holdings ride the NPCs plugin's
+rails and are out of scope here.
+
 ## Provenance
 Designed in chat 2026-11-26/27 from the Armada #general-chat riffing
 (all4mario's "Ecological Logging and Forestry Guild / E.L.F.", Mr.Finch's

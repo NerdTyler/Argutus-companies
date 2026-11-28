@@ -3,13 +3,16 @@ package com.argutus.companies.command;
 import com.argutus.companies.ArgutusCompanies;
 import com.argutus.companies.BankManager;
 import com.argutus.companies.CompanyManager;
+import com.argutus.companies.MarketManager;
 import com.argutus.companies.logic.BankMath;
+import com.argutus.companies.logic.MarketMath;
 import com.argutus.companies.model.Company;
 import com.argutus.companies.model.Contract;
 import com.argutus.companies.model.CreditEntry;
 import com.argutus.companies.model.DepositAccount;
 import com.argutus.companies.model.Loan;
 import com.argutus.companies.model.LoanApplication;
+import com.argutus.companies.model.MarketListing;
 import com.argutus.companies.model.Role;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
@@ -121,6 +124,10 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 }
             } else if (sub.equals("bank") && args.length >= 2 && args[1].equalsIgnoreCase("admin")) {
                 bankAdmin(sender, Arrays.copyOfRange(args, 2, args.length));
+            } else if (sub.equals("market") && args.length >= 2 && args[1].equalsIgnoreCase("admin")) {
+                marketAdmin(sender, Arrays.copyOfRange(args, 2, args.length));
+            } else if (sub.equals("market")) {
+                tell(sender, "Stock market views need a player. Console: /company market admin close|npctrader|ceiling|audit");
             } else if (sub.equals("bank")) {
                 tell(sender, "Banking views need a player. Console: /company bank admin audit|freeze|thaw|courtorder|forcestate ...");
             } else if (sub.equals("info") && args.length >= 2) {
@@ -406,6 +413,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             case "contract" -> contract(sender, player, args);
             case "spy" -> spy(sender, player, args);
             case "bank" -> bank(sender, player, args);
+            case "market" -> market(sender, player, args);
             default -> help(sender);
         }
         return true;
@@ -600,6 +608,266 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 }
             }
             default -> tell(sender, "Usage: /company spy intel|siphon <company> | mole <company> | mole end");
+        }
+    }
+
+    // ---------- stock market (SPEC section 19.12: full text parity with the Market GUI) ----------
+
+    private MarketManager market() {
+        return plugin.market();
+    }
+
+    private void market(CommandSender sender, Player player, String[] args) {
+        if (args.length < 2) {
+            tell(sender, "Usage: /company market list|info|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim|admin");
+            return;
+        }
+        switch (args[1].toLowerCase()) {
+            case "list" -> {
+                List<Company> listed = market().listedCompanies();
+                if (listed.isEmpty()) {
+                    tell(sender, "No companies are listed on the stock market yet.");
+                }
+                for (Company co : listed) {
+                    MarketListing l = market().listing(co);
+                    double chg = l.prevPrice() > 0 ? (l.lastPrice() - l.prevPrice()) / l.prevPrice() * 100.0 : 0;
+                    tell(sender, " - " + co.name() + " · " + CompanyManager.money(l.lastPrice()) + "/share ("
+                            + String.format("%+.1f", chg) + "% at the close) · " + l.outstanding()
+                            + " shares out · treasury " + CompanyManager.money(co.treasury()));
+                }
+            }
+            case "info" -> {
+                Company co = args.length >= 3 ? named(sender, joinFrom(args, 2)) : null;
+                if (co != null) {
+                    marketInfo(sender, co);
+                }
+            }
+            case "portfolio" -> {
+                String mode = args.length >= 3 ? args[2] : "self";
+                MarketMath.Holder h = market().resolveHolder(player, mode);
+                if (h == null) {
+                    tell(sender, "&cYou have no " + mode + " to hold shares for.");
+                    return;
+                }
+                tell(sender, "Portfolio of " + market().holderName(h) + ":");
+                boolean any = false;
+                for (Company co : market().listedCompanies()) {
+                    MarketListing l = market().listing(co);
+                    int shares = l.sharesOf(h.key());
+                    if (shares > 0) {
+                        any = true;
+                        tell(sender, " - " + co.name() + ": " + shares + " shares · worth "
+                                + CompanyManager.money(shares * l.lastPrice()) + " at the close price");
+                    }
+                }
+                if (!any) {
+                    tell(sender, " (no holdings)");
+                }
+            }
+            case "buy", "sell" -> marketTrade(sender, player, args, args[1].equalsIgnoreCase("buy"));
+            case "listcompany" -> {
+                Company co = manager().companyOf(player.getUniqueId());
+                if (co == null) {
+                    tell(sender, "&cYou have no company to list.");
+                } else {
+                    err(sender, market().listCompany(player, co));
+                    if (market().listing(co) != null && market().listing(co).listed()) {
+                        tell(sender, co.name() + " is listed. The market page is in the /company hub.");
+                    }
+                }
+            }
+            case "delist" -> {
+                Company co = manager().companyOf(player.getUniqueId());
+                if (co == null) {
+                    tell(sender, "&cYou have no company to delist.");
+                } else {
+                    err(sender, market().delistCompany(player, co));
+                }
+            }
+            case "dividend" -> {
+                Company co = manager().companyOf(player.getUniqueId());
+                if (co == null || args.length < 3) {
+                    tell(sender, "Usage: /company market dividend <ratio 0..1> (your company, CEO only)");
+                    return;
+                }
+                if (co.roleOf(player.getUniqueId()) != Role.CEO) {
+                    tell(sender, "&cOnly the CEO sets the dividend policy.");
+                    return;
+                }
+                MarketListing l = market().listing(co);
+                if (l == null || !l.listed()) {
+                    tell(sender, "&c" + co.name() + " is not listed.");
+                    return;
+                }
+                try {
+                    double ratio = Double.parseDouble(args[2]);
+                    l.setPayoutRatio(ratio);
+                    market().save();
+                    tell(sender, co.name() + " dividend payout ratio set to " + l.payoutRatio()
+                            + " of measured average daily profit.");
+                } catch (NumberFormatException e) {
+                    tell(sender, "&cRatio must be a number between 0 and 1.");
+                }
+            }
+            case "control", "boardclaim" -> marketControl(sender, player, args, args[1].equalsIgnoreCase("control"));
+            case "admin" -> marketAdmin(sender, Arrays.copyOfRange(args, 2, args.length));
+            default -> tell(sender, "Usage: /company market list|info|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim|admin");
+        }
+    }
+
+    private void marketInfo(CommandSender sender, Company co) {
+        MarketListing l = market().listing(co);
+        if (l == null || !l.listed()) {
+            tell(sender, co.name() + " is not listed on the stock market.");
+            return;
+        }
+        double avgE = MarketMath.average(l.earningsRing());
+        double avgT = l.treasuryCloses().isEmpty() ? co.treasury() : MarketMath.average(l.treasuryCloses());
+        tell(sender, "=== " + co.name() + " (listed) ===");
+        tell(sender, "Price " + CompanyManager.money(l.lastPrice()) + "/share · outstanding " + l.outstanding()
+                + " of " + l.authorized() + " authorized · escrowed (pledges) " + l.escrowedShares());
+        tell(sender, "Treasury " + CompanyManager.money(co.treasury()) + " · window-avg treasury "
+                + CompanyManager.money(avgT) + " · avg daily earnings " + CompanyManager.money(avgE)
+                + " over " + l.earningsRing().size() + " close(s)");
+        tell(sender, "Outstanding debt " + CompanyManager.money(market().debtOf(co))
+                + " · dividend payout ratio " + l.payoutRatio() + " · controller: "
+                + market().holderName(MarketMath.Holder.parse(market().controllerKey(co))));
+        String majority = MarketMath.majorityHolder(l.holdings());
+        if (majority != null) {
+            MarketMath.Holder h = MarketMath.Holder.parse(majority);
+            tell(sender, "Majority holder: " + (h == null ? majority : market().holderName(h))
+                    + " (" + l.sharesOf(majority) + " shares)");
+        }
+    }
+
+    /** buy/sell grammar: market buy|sell <company...> <shares> [self|company|faction] - parsed from the end. */
+    private void marketTrade(CommandSender sender, Player player, String[] args, boolean buy) {
+        String verb = buy ? "buy" : "sell";
+        if (args.length < 4) {
+            tell(sender, "Usage: /company market " + verb + " <company> <shares> [self|company|faction]");
+            return;
+        }
+        int end = args.length;
+        String mode = "self";
+        String last = args[end - 1].toLowerCase();
+        if (last.equals("self") || last.equals("company") || last.equals("faction")) {
+            mode = last;
+            end--;
+        }
+        int shares;
+        try {
+            shares = Integer.parseInt(args[end - 1]);
+        } catch (NumberFormatException e) {
+            tell(sender, "&cShare count must be a whole number: /company market " + verb + " <company> <shares> [mode]");
+            return;
+        }
+        Company co = named(sender, joinRange(args, 2, end - 1));
+        if (co == null) {
+            return;
+        }
+        MarketMath.Holder h = market().resolveHolder(player, mode);
+        if (h == null) {
+            tell(sender, "&cYou have no " + mode + " to trade for.");
+            return;
+        }
+        MarketManager.TradeResult r = buy ? market().buy(player, h, co, shares) : market().sell(player, h, co, shares);
+        if (r.error() != null) {
+            tell(sender, "&c" + r.error());
+            return;
+        }
+        if (buy) {
+            tell(sender, "Bought " + r.filled() + " shares of " + co.name() + " for "
+                    + CompanyManager.money(r.moved()) + " (" + CompanyManager.money(r.spreadBurned())
+                    + " spread burned) as " + market().holderName(h) + ".");
+        } else {
+            tell(sender, "Sold " + r.filled() + " shares of " + co.name() + " for "
+                    + CompanyManager.money(r.moved()) + " (" + CompanyManager.money(r.spreadBurned())
+                    + " spread burned) as " + market().holderName(h) + "."
+                    + (r.filled() < shares ? " Partial fill: the treasury could not redeem the rest." : ""));
+        }
+    }
+
+    /** control/boardclaim grammar: market control|boardclaim <company...> <player> [mode] - parsed from the end. */
+    private void marketControl(CommandSender sender, Player player, String[] args, boolean control) {
+        String verb = control ? "control" : "boardclaim";
+        if (args.length < 4) {
+            tell(sender, "Usage: /company market " + verb + " <company> <player> [self|company|faction]");
+            return;
+        }
+        int end = args.length;
+        String mode = "self";
+        String last = args[end - 1].toLowerCase();
+        if (last.equals("self") || last.equals("company") || last.equals("faction")) {
+            mode = last;
+            end--;
+        }
+        Player nominee = online(sender, args[end - 1]);
+        Company co = named(sender, joinRange(args, 2, end - 1));
+        if (co == null || nominee == null) {
+            return;
+        }
+        MarketMath.Holder h = market().resolveHolder(player, mode);
+        if (h == null) {
+            tell(sender, "&cYou have no " + mode + " to act for.");
+            return;
+        }
+        err(sender, control ? market().exerciseControl(player, h, co, nominee)
+                : market().claimBoardSeat(player, h, co, nominee));
+    }
+
+    private void marketAdmin(CommandSender sender, String[] args) {
+        if (!sender.hasPermission("argutuscompanies.admin")) {
+            tell(sender, "&cAdmin permission required.");
+            return;
+        }
+        if (args.length == 0) {
+            tell(sender, "Usage: /company market admin close | npctrader <company> on|off | ceiling <faction> <maxPosition> | audit");
+            return;
+        }
+        switch (args[0].toLowerCase()) {
+            case "close" -> {
+                market().runClose();
+                market().save();
+                tell(sender, "Market close run: closes sampled, dividends paid, prices recomputed, machine step done.");
+            }
+            case "npctrader" -> {
+                Company co = args.length >= 3 ? named(sender, joinRange(args, 1, args.length - 1)) : null;
+                if (co != null) {
+                    boolean on = args[args.length - 1].equalsIgnoreCase("on");
+                    market().setNpcTrader(co, on);
+                    tell(sender, co.name() + " NPC market trader = " + on);
+                } else {
+                    tell(sender, "Usage: /company market admin npctrader <company> on|off");
+                }
+            }
+            case "ceiling" -> {
+                var f = (args.length >= 3 && manager().factions() != null)
+                        ? manager().factions().byName(args[1], null) : null;
+                if (f != null) {
+                    try {
+                        double cap = Double.parseDouble(args[2]);
+                        market().store().directorCeilings().put(f.id(), cap);
+                        market().save();
+                        tell(sender, "Director market ceiling for " + f.name() + " = "
+                                + CompanyManager.money(cap) + " total position (0 = Director does not trade).");
+                    } catch (NumberFormatException e) {
+                        tell(sender, "&cCeiling must be a number.");
+                    }
+                } else {
+                    tell(sender, "Usage: /company market admin ceiling <faction> <maxPosition>");
+                }
+            }
+            case "audit" -> {
+                tell(sender, "Stock market audit: " + market().listedCompanies().size() + " listed compan(ies).");
+                for (Company co : market().listedCompanies()) {
+                    MarketListing l = market().listing(co);
+                    tell(sender, " - " + co.name() + " · price " + CompanyManager.money(l.lastPrice())
+                            + " · outstanding " + l.outstanding() + " · escrowed " + l.escrowedShares()
+                            + " · avg daily earnings " + CompanyManager.money(MarketMath.average(l.earningsRing()))
+                            + " · closes recorded " + l.treasuryCloses().size());
+                }
+            }
+            default -> tell(sender, "Usage: /company market admin close | npctrader <company> on|off | ceiling <faction> <maxPosition> | audit");
         }
     }
 
@@ -1189,6 +1457,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         tell(sender, "contract list|post|accept|deliver|done|confirm|cancel");
         tell(sender, "spy intel|siphon <company> · spy mole <company>|end");
         tell(sender, "bank open|vault|book|applications|apply|approve|counter|decline|confirmapp|loans|loan|prepay|cure|deposit|withdraw|sellloan|credit|execute|waivecapital|setrate|guarantee|microloans (SPEC 18)");
+        tell(sender, "market list|info|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim [self|company|faction] (SPEC 19 - valuation-priced shares, spread burned)");
     }
 
     @Override
@@ -1199,7 +1468,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                     "fire", "board", "deposit", "withdraw", "balance", "wage", "claim", "unclaim", "sethq", "sethome",
                     "home", "industry", "storage", "sell", "tenancy", "charter", "monopoly", "bless", "unholy",
                     "vassal", "requisition", "nationalize", "collectivize", "pushout", "strike", "debt", "contract",
-                    "spy", "bank", "admin")) {
+                    "spy", "bank", "market", "admin")) {
                 if (s.startsWith(args[0].toLowerCase())) {
                     out.add(s);
                 }
@@ -1220,6 +1489,17 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 case "bank" -> out.addAll(List.of("open", "vault", "book", "applications", "apply", "approve", "counter",
                         "decline", "confirmapp", "loans", "loan", "prepay", "cure", "deposit", "withdraw", "sellloan",
                         "credit", "execute", "waivecapital", "setrate", "guarantee", "microloans", "admin"));
+                case "market" -> out.addAll(List.of("list", "info", "portfolio", "buy", "sell", "listcompany",
+                        "delist", "dividend", "control", "boardclaim", "admin"));
+                default -> {
+                }
+            }
+        } else if (args.length == 3 && args[0].equalsIgnoreCase("market")) {
+            switch (args[1].toLowerCase()) {
+                case "info", "buy", "sell", "control", "boardclaim" ->
+                        market().listedCompanies().forEach(c -> out.add(c.name()));
+                case "portfolio" -> out.addAll(List.of("self", "company", "faction"));
+                case "admin" -> out.addAll(List.of("close", "npctrader", "ceiling", "audit"));
                 default -> {
                 }
             }

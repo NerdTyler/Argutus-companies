@@ -103,3 +103,110 @@ Industries banking assertions). Vanilla: **38 run, 0 failures**.
 - Deposit accounts are personal (Vault-railed) in this build; company /
   faction depositors route through their treasuries' own panels in the
   text layer design but are not separately accounted here.
+
+## Phase 10 — Stock market (SPEC §19), 2026-11-27
+
+Tyler's order (main chat, 2026-11-27 22:09 EST): "Add it to the
+program." Companies 1.2.0 / 1.2.0-hybrid1. SPEC §19 written first
+(§§19.1–19.14, house style), then built to it. Valuation-priced
+shares — NOT an order book; the company is the counterparty.
+
+### Built, per §19 subsection
+- **§19.1 Pool model:** buys are primary issuance (trade value into
+  the treasury, shares out of the authorized pool); sells are
+  redemptions (treasury pays full value, seller receives value minus
+  spread). The spread is BURNED on both sides — a sink, paid to no
+  one. Issuance/redemption is value-neutral by construction.
+- **§19.2 ONE registry:** `market.yml` (MarketStore) is the single
+  book of ownership — free holdings per holder (PLAYER / COMPANY /
+  FACTION money-rail identities), pledge escrows keyed by loan id.
+  Escrowed shares are in NO ONE's free holding while escrowed.
+- **§19.3 Listing:** CEO-only; founder allocation at listing; every
+  live §18 EQUITY pledge on the company converts into escrowed
+  registry shares at listing. Delist gate: the CEO must hold every
+  non-escrow share (no squeeze-out in v1 — fork F1 in the report).
+- **§19.4 Price:** recomputed ONLY at the daily close.
+  marketCap = window-averaged treasury closes + §17.4 book lines
+  (HQ 250 / ops claim 100 / tier 100) + max(0, avgDailyEarnings)
+  × 30 − outstanding debt (§18.14 read); price = max(min-price,
+  cap / outstanding). The live treasury balance never enters it.
+- **§19.5 Earnings:** operatingResult(day) = treasury delta −
+  noted capital flows − related-party inflows. Capital choke points
+  noted: member treasury deposits/withdrawals (CompanyManager),
+  loan principal both directions incl. the pro-rata principal share
+  of installments and prepays (BankManager), founding loans, share
+  issuance/redemption/dividend flows. Related party = shared
+  controller key (registry majority, else CEO, plus ownerFaction)
+  between contract poster and acceptor, checked at completion.
+- **§19.6 Trades:** fixed intraday close price; per-holder daily
+  cap (10% of outstanding, buys+sells together); buys bounded by
+  the authorized pool, sells by treasury liquidity above the
+  redemption floor (partial fills reported, never silent).
+- **§19.7 Dividends:** at the close, after §18 servicing. Pool =
+  payout ratio × max(0, avgDailyEarnings), clamped to treasury −
+  reserve; suspended while the company is in §8 debt. Pro-rata to
+  all holders; escrowed shares pay the PLEDGOR; the company's own
+  self-holding is excluded; per-holder floor-to-cent split (sum
+  ≤ pool, dust stays). Distributions are capital flows for the
+  payer, operating income for a receiving company.
+- **§19.8 Control & pledges — ONE ownership model:** board seat at
+  ≥20% (claim installs a nominee through the existing board);
+  control at strictly >50% held through `control-holding-days`
+  closes, exercised through the §4 pushout effect + shared pushout
+  cooldown (deposed CEO drops to employee). §18 EQUITY pledges on
+  LISTED companies escrow real registry shares at signing; cure /
+  close releases; default + court order + `bank execute` TRANSFERS
+  the escrow to the creditor, then the existing R11 CEO install
+  runs unchanged. Unlisted companies keep §18 percent pledges
+  exactly as built. The market registry IS the §18 equity registry
+  for listed companies — unified, not parallel.
+- **§19.9 Machines:** NPC companies (bank NPCs automatically; any
+  company via `market admin npctrader`) and faction Directors trade
+  at the close, at the same published price, bounded by per-cycle
+  budgets (5% / 2% of treasury), 25% stake caps, and the daily cap.
+  Machines buy only at or below SETTLED value (window excluding the
+  latest day) and never deal in their own shares; Directors respect
+  the ceiling store (0 = does not trade) and never call control —
+  the machine step has no control path at all (structural, like the
+  Director NEVER list).
+- **§19.10 Close order:** market dailyTick rides the 04:00 Detroit
+  cycle AFTER wages/upkeep and AFTER §18 servicing: sample closes →
+  dividends → reprice → machine step.
+- **§19.12 Interface:** /company hub gains a Stock market button
+  (member + no-company views) → listings, per-company trading page
+  (buy/sell with quote + confirm, actor mode self/company/faction,
+  board-seat claim, control exercise, CEO listing desk: list /
+  delist / dividend policy), portfolio page. Full text parity:
+  `/company market list|info|portfolio|buy|sell|listcompany|delist|
+  dividend|control|boardclaim` with tab completion (subcommands,
+  listed companies, actor modes); console/RCON admin:
+  `market admin close|npctrader|ceiling|audit`. Controller-navigable
+  (all flows are hub buttons + chat prompts, no typing-only paths).
+- **§19.13 Config:** the whole `stock-market:` block added to
+  config.yml — every value a DESIGN DEFAULT (the §12 `market:`
+  exchange block is a different feature; no key collision).
+
+### Tests
+JUnit, house style. Vanilla: **54 run, 0 failures** (16 new
+MarketMathTest). Hybrid: **54 run, 0 failures**. The new suite
+includes the §19.11 attacks as simulations over the pure math:
+wash-trade cycles between cooperating accounts burn exactly the
+spread on every leg and can never net positive (the treasury comes
+back whole, the pair does not); related-party inflows subtract
+whole from the operating result (a pumped 900 measures 0) and
+capital round-trips measure 0 on both days; dividend pool comes
+only from measured profit, keeps the reserve, and the split
+conserves the pool to the cent (sum ≤ pool, dust stays).
+
+### Known scope notes (flagged, never silent)
+- Holders in v1 are players / companies / factions — the money
+  rails this plugin owns. Citizen (NPC-person) shareholding would
+  need NPCs-plugin rails; deferred as fork F3, not silently dropped.
+- Pledge escrow draws from ONE source (CEO's free holding first,
+  then the company's self-holding), partial if short, with the §18
+  percent record as backstop — fork F2.
+- Deploy state at build time: jars staged hash-verified on the
+  ThinkPad as `.new` files for BOTH servers; neither deployed
+  (vanilla had players online; hybrid was mid-restart by another
+  coordinator's deploy). Gated deploy chains land them at verified
+  empty windows.

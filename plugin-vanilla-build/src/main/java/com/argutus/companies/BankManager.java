@@ -432,6 +432,13 @@ public final class BankManager {
                 BankMath.totalOwed(app.amount(), rate, app.termDays()), app.collateralType(), app.collateralRef(),
                 app.equityPercent(), app.capitalWaiver(), app.purpose(), System.currentTimeMillis());
         loans.put(loan.id(), loan);
+        // Section 19.5 bookkeeping: principal is a capital flow on both
+        // balance sheets, never earnings. Section 19.8: an equity pledge on
+        // a LISTED borrower escrows real shares in the one registry.
+        noteLoanPrincipal(loan, -app.amount());
+        if (plugin.market() != null) {
+            plugin.market().escrowForLoan(loan);
+        }
         app.setState(LoanApplication.State.SIGNED);
         applications.remove(app.id());
         save();
@@ -494,6 +501,9 @@ public final class BankManager {
             return "The chartering faction's treasury cannot fund the founding loan.";
         }
         company.treasuryDeposit(principal);
+        if (plugin.market() != null) {
+            plugin.market().noteCapitalFlow(company.id(), principal); // seed principal is capital (19.5)
+        }
         Loan loan = new Loan(UUID.randomUUID(), Loan.PartyType.FACTION, factionId, nameOf(Loan.PartyType.FACTION, factionId),
                 Loan.PartyType.COMPANY, company.id(), company.name(), principal,
                 cfg.foundingLoanRatePerDay(), cfg.foundingLoanTermDays(),
@@ -525,6 +535,9 @@ public final class BankManager {
             return "The borrower cannot cover " + CompanyManager.money(payAmt) + ".";
         }
         pay(loan.creditorType(), loan.creditorId(), payAmt);
+        if (loan.totalOwedLocked() > 0) {
+            noteLoanPrincipal(loan, payAmt * loan.principal() / loan.totalOwedLocked());
+        }
         loan.addPaid(payAmt);
         if (loan.paidTotal() >= BankMath.proRataTotal(loan.principal(), loan.ratePerDay(), loan.daysElapsed()) - 1e-9
                 || loan.remaining() <= 0) {
@@ -623,6 +636,12 @@ public final class BankManager {
         Company other = manager.companyOf(newCeo.getUniqueId());
         if (other != null && other != target) {
             return newCeo.getName() + " already belongs to another company.";
+        }
+        // ONE ownership model (19.8): the pledged shares TRANSFER to the
+        // creditor in the equity registry first; the CEO install below is
+        // the existing R11 effect on top of that real transfer.
+        if (plugin.market() != null) {
+            plugin.market().transferEscrowToCreditor(loan);
         }
         UUID oldCeo = target.ceo();
         target.employees().remove(newCeo.getUniqueId());
@@ -815,6 +834,12 @@ public final class BankManager {
             pay(loan.creditorType(), loan.creditorId(), drawn - split[1]); // penalty burn share is destroyed
             loan.addPaid(drawn - penaltyPart);
             loan.setPenaltyAccrued(loan.penaltyAccrued() - penaltyPart);
+            // Principal portion of the installment (pro-rata convention) is a
+            // capital flow for both companies; the interest portion is the
+            // borrower's operating cost and the creditor's operating revenue.
+            if (loan.totalOwedLocked() > 0) {
+                noteLoanPrincipal(loan, (drawn - penaltyPart) * loan.principal() / loan.totalOwedLocked());
+            }
         } else {
             drawn = 0;
         }
@@ -889,7 +914,28 @@ public final class BankManager {
                 + "Credit lockout applies server-wide until cured or settled. No imprisonment for debt - ever.");
     }
 
+    /**
+     * Section 19.5 bookkeeping: loan principal is a CAPITAL flow, never
+     * earnings. Positive part = principal repaid (borrower out, creditor
+     * in); negative = principal disbursed at signing (creditor out,
+     * borrower in). Only company balance sheets carry earnings rings.
+     */
+    private void noteLoanPrincipal(Loan loan, double principalPart) {
+        if (plugin.market() == null || principalPart == 0) {
+            return;
+        }
+        if (loan.borrowerType() == Loan.PartyType.COMPANY) {
+            plugin.market().noteCapitalFlow(loan.borrowerId(), -principalPart);
+        }
+        if (loan.creditorType() == Loan.PartyType.COMPANY) {
+            plugin.market().noteCapitalFlow(loan.creditorId(), principalPart);
+        }
+    }
+
     private void closeLoan(Loan loan, CreditEntry.Kind kind, String detail) {
+        if (plugin.market() != null) {
+            plugin.market().releaseEscrow(loan); // collateral released (18.5): escrowed shares return (19.8)
+        }
         loan.setState(Loan.State.CLOSED);
         loan.setMissedAmount(0);
         loan.setPenaltyAccrued(0);

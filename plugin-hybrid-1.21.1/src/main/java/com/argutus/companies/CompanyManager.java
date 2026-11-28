@@ -361,6 +361,9 @@ public final class CompanyManager {
         store.moles().values().removeIf(v -> v.equals(co.id()));
         store.moles().keySet().removeIf(k -> co.isMember(k));
         openStorages.remove(co.id());
+        if (plugin.market() != null) {
+            plugin.market().handleDisband(co); // the equity registry entry dies with the company (19.2)
+        }
         companies.remove(co.id());
         save();
         CompanyEvents.dissolved(plugin, co, actorName, how);
@@ -494,6 +497,9 @@ public final class CompanyManager {
             return "You cannot afford " + money(amount) + ".";
         }
         co.treasuryDeposit(amount);
+        if (plugin.market() != null) {
+            plugin.market().noteCapitalFlow(co.id(), amount); // owner cash in is capital, not earnings (19.5)
+        }
         save();
         return null;
     }
@@ -507,6 +513,9 @@ public final class CompanyManager {
             return "The treasury cannot cover " + money(amount) + ".";
         }
         deposit(player.getUniqueId(), amount);
+        if (plugin.market() != null) {
+            plugin.market().noteCapitalFlow(co.id(), -amount); // owner cash out is capital, not an operating loss (19.5)
+        }
         save();
         return null;
     }
@@ -1474,6 +1483,18 @@ public final class CompanyManager {
                 double tax = ContractMath.taxOn(total, climateOf(hqGov).taxRate());
                 double net = total - tax;
                 co.treasuryDeposit(net);
+                if (plugin.market() != null) {
+                    // Related-party exclusion (19.5): a commonly-controlled
+                    // poster's money never counts as the acceptor's earnings.
+                    com.argutus.companies.model.Loan.PartyType pt = switch (ct.posterType()) {
+                        case PLAYER -> com.argutus.companies.model.Loan.PartyType.PLAYER;
+                        case COMPANY -> com.argutus.companies.model.Loan.PartyType.COMPANY;
+                        case FACTION -> com.argutus.companies.model.Loan.PartyType.FACTION;
+                    };
+                    if (plugin.market().relatedParties(pt, ct.posterId(), co)) {
+                        plugin.market().noteRelatedPartyInflow(co.id(), net);
+                    }
+                }
                 if (tax > 0) {
                     FactionsHook.FactionInfo hq = hqFaction(co);
                     if (hq != null && factions != null) {

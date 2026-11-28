@@ -3,15 +3,18 @@ package com.argutus.companies.gui;
 import com.argutus.companies.ArgutusCompanies;
 import com.argutus.companies.BankManager;
 import com.argutus.companies.CompanyManager;
+import com.argutus.companies.MarketManager;
 import com.argutus.companies.hook.FactionsHook;
 import com.argutus.companies.logic.BankMath;
 import com.argutus.companies.logic.Industries;
+import com.argutus.companies.logic.MarketMath;
 import com.argutus.companies.model.Company;
 import com.argutus.companies.model.Contract;
 import com.argutus.companies.model.CreditEntry;
 import com.argutus.companies.model.DepositAccount;
 import com.argutus.companies.model.Loan;
 import com.argutus.companies.model.LoanApplication;
+import com.argutus.companies.model.MarketListing;
 import com.argutus.companies.model.Role;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
@@ -68,6 +71,10 @@ public final class Menus implements Listener {
 
     private BankManager bank() {
         return plugin.bank();
+    }
+
+    private MarketManager market() {
+        return plugin.market();
     }
 
     public void openBank(Player player) {
@@ -205,6 +212,9 @@ public final class Menus implements Listener {
             case "bank-apps" -> screenBankApps(player, holder);
             case "bank-book" -> screenBankBook(player, holder);
             case "bank-ledger" -> screenBankLedger(player, holder);
+            case "market" -> screenMarket(player, holder);
+            case "market-portfolio" -> screenMarketPortfolio(player, holder);
+            case "market-company" -> screenMarketCompany(player, holder);
             case "borrower" -> screenBorrower(player, holder);
             case "bank-apply" -> screenBankApply(player, holder);
             case "bank-loan" -> screenBankLoan(player, holder);
@@ -238,6 +248,133 @@ public final class Menus implements Listener {
             }
         }
         return own(player);
+    }
+
+    // ---------- stock market screens (SPEC 19.12) ----------
+
+    private void screenMarket(Player player, Holder holder) {
+        Inventory inv = build(player, holder, "&e📈 Stock market", 54);
+        List<Company> listed = market().listedCompanies();
+        int slot = 0;
+        for (Company co : pageSlice(listed, holder)) {
+            MarketListing l = market().listing(co);
+            double chg = l.prevPrice() > 0 ? (l.lastPrice() - l.prevPrice()) / l.prevPrice() * 100.0 : 0;
+            int mine = l.sharesOf(new MarketMath.Holder(MarketMath.HolderType.PLAYER, player.getUniqueId()).key());
+            inv.setItem(slot++, item(Material.SUNFLOWER, "&f" + co.name(),
+                    List.of(CompanyManager.money(l.lastPrice()) + "/share (" + String.format("%+.1f", chg) + "% at the close)",
+                            l.outstanding() + " shares out · " + l.poolShares() + " in the pool · escrowed " + l.escrowedShares(),
+                            "Treasury " + CompanyManager.money(co.treasury()),
+                            mine > 0 ? "You hold " + mine + " shares" : "You hold none",
+                            "Click to open the trading page"), "mk-open:" + co.id()));
+        }
+        if (listed.isEmpty()) {
+            inv.setItem(4, item(Material.PAPER, "&fNo companies are listed yet",
+                    List.of("A CEO lists their company from its page in this hub,",
+                            "or with /company market listcompany."), null));
+        }
+        Company ownCo = own(player);
+        if (ownCo != null) {
+            inv.setItem(48, item(Material.NAME_TAG, "&eMy company: " + ownCo.name(),
+                    List.of("Open its market page (listing desk for the CEO)"), "mk-open:" + ownCo.id()));
+        }
+        inv.setItem(50, item(Material.CHEST, "&eMy portfolio", List.of("Holdings for the selected actor"), "open:market-portfolio"));
+        footer(holder, inv, "open:hub");
+        player.openInventory(inv);
+    }
+
+    private void screenMarketPortfolio(Player player, Holder holder) {
+        Inventory inv = build(player, holder, "&e📈 Portfolio", 54);
+        MarketMath.Holder mh = marketHolder(player, holder);
+        String mode = holder.purpose == null ? "self" : holder.purpose;
+        inv.setItem(4, item(Material.PAPER, "&fActing as: " + market().holderName(mh),
+                List.of("Mode: " + mode + " - the button below cycles self / company / faction"), null));
+        int slot = 9;
+        boolean any = false;
+        double total = 0;
+        for (Company co : market().listedCompanies()) {
+            MarketListing l = market().listing(co);
+            int shares = l.sharesOf(mh.key());
+            if (shares <= 0) {
+                continue;
+            }
+            any = true;
+            double value = shares * l.lastPrice();
+            total += value;
+            String controlNote = MarketMath.isControl(shares, l.outstanding(), market().cfg()) ? " · &cCONTROL stake"
+                    : MarketMath.isBoardSeat(shares, l.outstanding(), market().cfg()) ? " · board-seat stake" : "";
+            if (slot < 45) {
+                inv.setItem(slot++, item(Material.SUNFLOWER, "&f" + co.name(),
+                        List.of(shares + " shares · worth " + CompanyManager.money(value) + controlNote,
+                                "Click to open the trading page"), "mk-open:" + co.id()));
+            }
+        }
+        if (!any) {
+            inv.setItem(22, item(Material.PAPER, "&fNo holdings", List.of("Buy shares from the listings page."), null));
+        } else {
+            inv.setItem(5, item(Material.GOLD_INGOT, "&eTotal value " + CompanyManager.money(total), null, null));
+        }
+        inv.setItem(48, item(Material.COMPASS, "&eActor: " + mode, List.of("Cycle self / company / faction"), "mk-mode"));
+        footer(holder, inv, "open:market");
+        player.openInventory(inv);
+    }
+
+    private void screenMarketCompany(Player player, Holder holder) {
+        Company co = subject(holder, player);
+        Inventory inv = build(player, holder, "&e📈 " + (co == null ? "Company" : co.name()), 54);
+        if (co == null) {
+            footer(holder, inv, "open:market");
+            player.openInventory(inv);
+            return;
+        }
+        MarketListing l = market().listing(co);
+        MarketMath.Holder mh = marketHolder(player, holder);
+        String mode = holder.purpose == null ? "self" : holder.purpose;
+        boolean listed = l != null && l.listed();
+        List<String> head = new ArrayList<>();
+        if (listed) {
+            double chg = l.prevPrice() > 0 ? (l.lastPrice() - l.prevPrice()) / l.prevPrice() * 100.0 : 0;
+            double avgE = MarketMath.average(l.earningsRing());
+            head.add("Price " + CompanyManager.money(l.lastPrice()) + "/share (" + String.format("%+.1f", chg) + "% at the close)");
+            head.add("Outstanding " + l.outstanding() + " of " + l.authorized() + " · escrowed (pledges) " + l.escrowedShares());
+            head.add("Treasury " + CompanyManager.money(co.treasury()) + " · avg daily earnings " + CompanyManager.money(avgE));
+            head.add("Debt " + CompanyManager.money(market().debtOf(co)) + " · dividend payout ratio " + l.payoutRatio());
+            head.add("Controller: " + market().holderName(MarketMath.Holder.parse(market().controllerKey(co))));
+            int mine = l.sharesOf(mh.key());
+            head.add("As " + market().holderName(mh) + " you hold " + mine + " shares"
+                    + (MarketMath.isControl(mine, l.outstanding(), market().cfg()) ? " (CONTROL)" : ""));
+        } else {
+            head.add("Not listed on the stock market.");
+            head.add("Treasury " + CompanyManager.money(co.treasury()));
+        }
+        inv.setItem(4, item(Material.PAPER, "&f" + co.name(), head, null));
+        if (listed) {
+            inv.setItem(20, item(Material.EMERALD, "&aBuy shares",
+                    List.of("New shares issue into the treasury at the close price + spread"), "mk-buy"));
+            inv.setItem(22, item(Material.REDSTONE, "&cSell shares",
+                    List.of("The treasury redeems at the close price - spread"), "mk-sell"));
+            inv.setItem(24, item(Material.COMPASS, "&eActor: " + mode,
+                    List.of("Trading as " + market().holderName(mh), "Click to cycle self / company / faction"), "mk-mode"));
+            inv.setItem(29, item(Material.OAK_SIGN, "&eClaim a board seat",
+                    List.of("Needs a " + market().cfg().boardSeatPercent() + "% stake held by the actor"), "mk-board"));
+            inv.setItem(31, item(Material.NETHERITE_SWORD, "&cExercise control (takeover)",
+                    List.of("Needs >50% held through a full close; installs your CEO",
+                            "Runs through the board pushout machinery (SPEC 19.8)"), "mk-control"));
+            inv.setItem(33, item(Material.CHEST, "&ePortfolio", null, "open:market-portfolio"));
+        }
+        Company ownCo = own(player);
+        if (ownCo != null && ownCo.id().equals(co.id()) && co.roleOf(player.getUniqueId()) == Role.CEO) {
+            if (!listed) {
+                inv.setItem(40, item(Material.WRITABLE_BOOK, "&aList this company",
+                        List.of("Founder allocation + pledge conversion (SPEC 19.3)"), "mk-list"));
+            } else {
+                inv.setItem(40, item(Material.BARRIER, "&cDelist this company",
+                        List.of("You must hold every non-escrowed share"), "mk-delist"));
+                inv.setItem(42, item(Material.GOLD_NUGGET, "&eDividend policy",
+                        List.of("Payout ratio now " + l.payoutRatio() + " of measured average daily profit"), "mk-dividend"));
+            }
+        }
+        footer(holder, inv, "open:market");
+        player.openInventory(inv);
     }
 
     // ---------- confirmation ----------
@@ -349,6 +486,9 @@ public final class Menus implements Listener {
             inv.setItem(24, item(Material.BOOK, "&eBrowse companies", null, "open:picker-browse"));
             inv.setItem(26, item(Material.GOLD_BLOCK, "&eBanking & loans",
                     List.of("My loans, apply, deposit accounts"), "openbank"));
+            inv.setItem(28, item(Material.SUNFLOWER, "&eStock market",
+                    List.of("Trade shares in listed companies (SPEC 19)",
+                            "You do not need to belong to a company to invest"), "openmarket"));
         } else {
             Role role = co.roleOf(player.getUniqueId());
             inv.setItem(4, item(Material.PAPER, "&f" + co.name(),
@@ -366,6 +506,10 @@ public final class Menus implements Listener {
             inv.setItem(24, item(Material.GOLDEN_HELMET, "&eGovernance", List.of("Pushout, strikes, disband"), "open:governance"));
             inv.setItem(34, item(Material.GOLD_BLOCK, co.isBank() ? "&eBank" : "&eBanking & loans",
                     List.of(co.isBank() ? "Vault, loan book, applications, deposits" : "My loans, apply, deposit accounts"), "openbank"));
+            inv.setItem(26, item(Material.SUNFLOWER, "&eStock market",
+                    List.of("Valuation-priced shares in every listed company (SPEC 19)",
+                            "Buys issue into the treasury; sells redeem from it",
+                            "The spread is burned - dividends pay at the daily close"), "openmarket"));
             inv.setItem(25, item(Material.SPYGLASS, "&eEspionage", null, "open:espionage"));
             inv.setItem(28, item(Material.CHEST, "&eCompany storage", null, "storage"));
             inv.setItem(29, item(Material.EMERALD, "&eSell industry goods", List.of("The company exchange (market rate)"), "sell"));
@@ -1173,6 +1317,28 @@ public final class Menus implements Listener {
 
     // ---------- action dispatch (all remaining button actions) ----------
 
+    /** The holder a market screen acts for, from the holder's actor-mode word (self/company/faction). */
+    private MarketMath.Holder marketHolder(Player player, Holder holder) {
+        String mode = holder.purpose == null ? "self" : holder.purpose;
+        MarketMath.Holder h = market().resolveHolder(player, mode);
+        return h != null ? h : new MarketMath.Holder(MarketMath.HolderType.PLAYER, player.getUniqueId());
+    }
+
+    private void promptShares(Player player, String question, java.util.function.IntConsumer callback) {
+        prompts.ask(player, question, text -> {
+            try {
+                int v = Integer.parseInt(text.trim());
+                if (v <= 0) {
+                    manager().msg(player, "&cShare count must be positive.");
+                    return;
+                }
+                callback.accept(v);
+            } catch (NumberFormatException e) {
+                manager().msg(player, "&cThat is not a whole number.");
+            }
+        });
+    }
+
     private void promptAmount(Player player, String question, java.util.function.DoubleConsumer callback) {
         prompts.ask(player, question, text -> {
             try {
@@ -1200,6 +1366,142 @@ public final class Menus implements Listener {
         Company co = subject(holder, player);
         switch (cmd) {
             case "openbank" -> openBank(player);
+            case "openmarket" -> {
+                Holder h = new Holder("market");
+                h.purpose = "self";
+                open(player, h);
+            }
+            case "mk-open" -> {
+                try {
+                    Holder h = new Holder("market-company");
+                    h.companyId = UUID.fromString(arg);
+                    h.purpose = holder.purpose == null ? "self" : holder.purpose;
+                    open(player, h);
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
+            case "mk-mode" -> {
+                String cur = holder.purpose == null ? "self" : holder.purpose;
+                holder.purpose = cur.equals("self") ? "company" : cur.equals("company") ? "faction" : "self";
+                open(player, holder);
+            }
+            case "mk-buy", "mk-sell" -> {
+                boolean buy = cmd.equals("mk-buy");
+                if (co == null) {
+                    return;
+                }
+                MarketMath.Holder mh = marketHolder(player, holder);
+                promptShares(player, "How many shares of " + co.name() + " to " + (buy ? "buy" : "sell")
+                        + " (as " + market().holderName(mh) + ")? Type a whole number.", shares -> {
+                    MarketListing l = market().listing(co);
+                    double price = l == null ? 0 : l.lastPrice();
+                    List<String> lines = new ArrayList<>();
+                    lines.add((buy ? "Buy " : "Sell ") + shares + " shares of " + co.name());
+                    lines.add("At the close price " + CompanyManager.money(price) + "/share");
+                    if (buy) {
+                        var quote = MarketMath.buyQuote(price, shares, market().cfg());
+                        lines.add("You pay " + CompanyManager.money(quote.totalCost()));
+                        lines.add(CompanyManager.money(quote.spreadBurned()) + " spread is burned (a sink, paid to no one)");
+                    } else {
+                        var quote = MarketMath.sellQuote(price, shares, market().cfg());
+                        lines.add("You receive " + CompanyManager.money(quote.sellerReceives()));
+                        lines.add(CompanyManager.money(quote.spreadBurned()) + " spread is burned (a sink, paid to no one)");
+                    }
+                    lines.add("Acting as: " + market().holderName(mh));
+                    if (!buy) {
+                        lines.add("Partial fills happen if the treasury cannot redeem in full.");
+                    }
+                    Holder backTo = new Holder("market-company");
+                    backTo.companyId = co.id();
+                    backTo.purpose = holder.purpose;
+                    confirm(player, buy ? "Confirm purchase" : "Confirm sale", lines, () -> {
+                        MarketManager.TradeResult r = buy ? market().buy(player, mh, co, shares)
+                                : market().sell(player, mh, co, shares);
+                        if (r.error() != null) {
+                            result(player, r.error(), backTo);
+                        } else {
+                            manager().msg(player, "&aFilled " + r.filled() + " shares for "
+                                    + CompanyManager.money(r.moved()) + " (" + CompanyManager.money(r.spreadBurned())
+                                    + " spread burned).");
+                            open(player, backTo);
+                        }
+                    }, backTo);
+                });
+            }
+            case "mk-list" -> {
+                if (co != null) {
+                    Holder backTo = new Holder("market-company");
+                    backTo.companyId = co.id();
+                    backTo.purpose = holder.purpose;
+                    confirm(player, "List " + co.name() + " on the stock market?",
+                            List.of("You receive the founder allocation of shares.",
+                                    "Any live equity pledge converts into escrowed shares.",
+                                    "The price is set by the formula at each daily close - no one sets it by hand."),
+                            () -> {
+                                String err = market().listCompany(player, co);
+                                result(player, err, backTo);
+                            }, backTo);
+                }
+            }
+            case "mk-delist" -> {
+                if (co != null) {
+                    Holder backTo = new Holder("market-company");
+                    backTo.companyId = co.id();
+                    backTo.purpose = holder.purpose;
+                    confirm(player, "Delist " + co.name() + "?",
+                            List.of("You must hold every non-escrowed share yourself.",
+                                    "Escrowed pledge shares are unaffected."),
+                            () -> {
+                                String err = market().delistCompany(player, co);
+                                result(player, err, backTo);
+                            }, backTo);
+                }
+            }
+            case "mk-dividend" -> {
+                if (co != null) {
+                    prompts.ask(player, "Dividend payout ratio for " + co.name()
+                            + " (0 to 1 - the share of measured average daily profit paid out at each close):", text -> {
+                        try {
+                            double ratio = Double.parseDouble(text.trim());
+                            MarketListing l = market().listing(co);
+                            if (l == null || !l.listed()) {
+                                manager().msg(player, "&c" + co.name() + " is not listed.");
+                                return;
+                            }
+                            l.setPayoutRatio(ratio);
+                            market().save();
+                            manager().msg(player, "&aPayout ratio set to " + l.payoutRatio() + ".");
+                        } catch (NumberFormatException e) {
+                            manager().msg(player, "&cThat is not a number.");
+                        }
+                        Holder back = new Holder("market-company");
+                        back.companyId = co.id();
+                        back.purpose = holder.purpose;
+                        open(player, back);
+                    });
+                }
+            }
+            case "mk-control", "mk-board" -> {
+                boolean control = cmd.equals("mk-control");
+                if (co != null) {
+                    MarketMath.Holder mh = marketHolder(player, holder);
+                    prompts.ask(player, "Name the online player to "
+                            + (control ? "install as CEO of " : "seat on the board of ") + co.name()
+                            + " (your stake as " + market().holderName(mh) + " must qualify):", text -> {
+                        Player nominee = Bukkit.getPlayerExact(text.trim());
+                        if (nominee == null) {
+                            manager().msg(player, "&cNo online player with that name.");
+                            return;
+                        }
+                        String err = control ? market().exerciseControl(player, mh, co, nominee)
+                                : market().claimBoardSeat(player, mh, co, nominee);
+                        Holder backTo = new Holder("market-company");
+                        backTo.companyId = co.id();
+                        backTo.purpose = holder.purpose;
+                        result(player, err, backTo);
+                    });
+                }
+            }
             case "bk-app" -> {
                 LoanApplication app = bank().applications().get(UUID.fromString(arg));
                 if (app != null && co != null) {

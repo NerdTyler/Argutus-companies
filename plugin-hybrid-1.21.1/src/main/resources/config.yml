@@ -184,3 +184,33 @@ banking:
     technocracy: 0.005
   # A faction law code may set garnishment HARSHER than the floor, never softer.
   gov-garnishment-share: {}
+
+# Stock market (SPEC section 19). ALL values below are DESIGN DEFAULTS
+# (Gord, 2026-11-27), tunable - none are Tyler-locked numbers.
+# NOTE: the "market:" block above is the section-12 company exchange
+# (sell-goods prices); the stock market lives under "stock-market:".
+stock-market:
+  shares-authorized: 10000        # shares authorized per listed company
+  founder-shares: 1000            # allocation to the CEO at listing
+  spread-percent: 5               # burned on every buy and every sell (a sink)
+  earnings-window-days: 7         # closes in the averaging window
+  earnings-multiple: 30           # market cap += max(0, avg daily earnings) * this
+  min-price: 0.01                 # price floor per share
+  claim-book-hq: 250              # HQ claim book line in the cap (SPEC 17.4)
+  claim-book-ops: 100             # per non-HQ claim
+  tier-standing-per-tier: 100     # per company tier
+  redemption-floor: 500           # treasury redemptions never breach this
+  max-trade-percent-per-day: 10   # of outstanding, per holder per company per day
+  board-seat-percent: 20          # stake that earns a board seat
+  control-percent: 50             # control needs strictly MORE than this
+  control-holding-days: 1         # closes a control stake must survive first
+  dividend:
+    default-payout-ratio: 0.5     # share of avg daily profit paid out per close
+    reserve: 1000                 # treasury that must remain after a dividend
+  npc:
+    enabled: true
+    cycle-budget-percent: 5       # of an NPC company's treasury per close
+    max-stake-percent: 25         # max stake a machine trader may hold
+  director:
+    cycle-budget-percent: 2       # of a faction treasury per close
+    max-stake-percent: 25
