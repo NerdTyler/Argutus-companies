@@ -30,11 +30,12 @@ public final class MarketMath {
                          double maxTradePercentPerDay, double boardSeatPercent, double controlPercent,
                          int controlHoldingDays, boolean npcEnabled, double npcCycleBudgetPercent,
                          double npcMaxStakePercent, double directorCycleBudgetPercent,
-                         double directorMaxStakePercent) {
+                         double directorMaxStakePercent, double citizenMaxPriceMultiple,
+                         double redemptionMaxPriceMultiple) {
 
         public static Config defaults() {
             return new Config(10000, 1000, 5, 7, 30, 0.01, 250, 100, 100,
-                    0.5, 1000, 500, 10, 20, 50, 1, true, 5, 25, 2, 25);
+                    0.5, 1000, 500, 10, 20, 50, 1, true, 5, 25, 2, 25, 1.0, 1.5);
         }
     }
 
@@ -127,16 +128,85 @@ public final class MarketMath {
         return Math.max(cfg.minPrice(), round2(marketCap / sharesOutstanding));
     }
 
-    /** The machine-step valuation (19.9): same formula, settled inputs only. */
-    public static double settledPrice(List<Double> treasuryCloses, List<Double> earnings,
-                                      boolean hasHq, int totalClaims, int tier,
-                                      double outstandingDebt, int sharesOutstanding, Config cfg) {
-        if (treasuryCloses == null || treasuryCloses.size() < 2) {
+    /**
+     * Book capitalisation on a NET treasury figure (treasury minus
+     * outstanding debt, sampled in the same instant - audit C-1):
+     * the section 17.4 book lines only, NO earnings term, NO separate
+     * debt subtraction (the debt is already inside the net figure, so
+     * loan principal and its debt cancel in the same sample and a
+     * loan taken around a close cannot depress the price).
+     */
+    public static double bookCap(double netTreasury, boolean hasHq, int totalClaims, int tier, Config cfg) {
+        int opsClaims = Math.max(0, totalClaims - (hasHq ? 1 : 0));
+        double book = netTreasury
+                + (hasHq ? cfg.claimBookHq() : 0)
+                + opsClaims * cfg.claimBookOps()
+                + Math.max(0, tier) * cfg.tierStandingPerTier();
+        return round2(Math.max(0, book));
+    }
+
+    /** Market cap priced off a NET averaged treasury (audit C-1): book lines + earnings term. */
+    public static double marketCapNet(double avgNetTreasury, boolean hasHq, int totalClaims, int tier,
+                                      double avgDailyEarnings, Config cfg) {
+        double earningsValue = Math.max(0, avgDailyEarnings) * cfg.earningsMultiple();
+        return round2(Math.max(0, bookCap(avgNetTreasury, hasHq, totalClaims, tier, cfg) + earningsValue));
+    }
+
+    /**
+     * The machine-step valuation (19.9, audit C-8): BOOK ONLY, on
+     * settled NET closes. The settled-earnings term is GONE from
+     * machine decisions - a cross-controller earnings pump has no
+     * machine exit, because machines never capitalise earnings at
+     * all. Fewer than two samples settle to 0 (no history, no trade).
+     */
+    public static double settledBookPrice(List<Double> netCloses, boolean hasHq, int totalClaims,
+                                          int tier, int sharesOutstanding, Config cfg) {
+        if (netCloses == null || netCloses.size() < 2) {
             return 0; // no settled history: machines do not trade this listing
         }
-        double cap = marketCap(settledAverage(treasuryCloses), hasHq, totalClaims, tier,
-                settledAverage(earnings), outstandingDebt, cfg);
+        double cap = bookCap(settledAverage(netCloses), hasHq, totalClaims, tier, cfg);
         return price(cap, sharesOutstanding, cfg);
+    }
+
+    /**
+     * Redemption/machine price sanity (audit C-7): the fundamental
+     * value per share at LIVE inputs - live net treasury + book lines
+     * + capitalised average earnings, divided by the CURRENT share
+     * count. Numerator and denominator are consistent (both live),
+     * so a redemption wave cannot leave a lagged numerator standing
+     * over a shrunken denominator.
+     */
+    public static double fundamentalPrice(double liveNetTreasury, boolean hasHq, int totalClaims,
+                                          int tier, double avgDailyEarnings, int sharesOutstanding,
+                                          Config cfg) {
+        if (sharesOutstanding <= 0) {
+            return cfg.minPrice();
+        }
+        double cap = marketCapNet(liveNetTreasury, hasHq, totalClaims, tier, avgDailyEarnings, cfg);
+        return Math.max(cfg.minPrice(), round2(cap / sharesOutstanding));
+    }
+
+    /**
+     * Clamp a formula price to the redemption sanity bound: never
+     * more than {@code cfg.redemptionMaxPriceMultiple} x the live
+     * fundamental price (audit C-7). The floor still applies.
+     */
+    public static double cappedPrice(double formulaPrice, double fundamentalPrice, Config cfg) {
+        double cap = Math.max(cfg.minPrice(), cfg.redemptionMaxPriceMultiple() * Math.max(0, fundamentalPrice));
+        return Math.max(cfg.minPrice(), Math.min(Math.max(0, formulaPrice), cap));
+    }
+
+    /**
+     * Citizen value check (audit C-4): a citizen may buy only when
+     * the close price is at or below {@code multiple} x the settled
+     * BOOK value - citizens are never the forced buyer of a pumped
+     * or empty shell. A non-positive reference refuses the buy.
+     */
+    public static boolean citizenValueOk(double lastPrice, double settledBookPrice, double multiple) {
+        if (settledBookPrice <= 0 || lastPrice <= 0) {
+            return false;
+        }
+        return lastPrice <= Math.max(0, multiple) * settledBookPrice + 1e-9;
     }
 
     // ---------- earnings (19.5) ----------
@@ -341,13 +411,25 @@ public final class MarketMath {
     }
 
     public static SqueezeQuote squeezeQuote(Map<String, Integer> holdings, String ceoKey, double price) {
+        return squeezeQuote(holdings, ceoKey, price, java.util.Set.of());
+    }
+
+    /**
+     * Squeeze quote with exempt keys: the company's OWN self-holding
+     * (treasury stock, incl. reclaimed citizen estates, audit C-6)
+     * is never "bought out" - it is already the company's, and on
+     * delist it simply consolidates to the CEO with the rest.
+     */
+    public static SqueezeQuote squeezeQuote(Map<String, Integer> holdings, String ceoKey, double price,
+                                            java.util.Set<String> exemptKeys) {
         Map<String, Double> payouts = new LinkedHashMap<>();
         int shares = 0;
         double total = 0;
         if (holdings != null) {
             for (Map.Entry<String, Integer> e : holdings.entrySet()) {
                 int n = Math.max(0, e.getValue());
-                if (n == 0 || e.getKey().equals(ceoKey)) {
+                if (n == 0 || e.getKey().equals(ceoKey)
+                        || (exemptKeys != null && exemptKeys.contains(e.getKey()))) {
                     continue;
                 }
                 double pay = round2(Math.max(0, price) * n);
@@ -357,6 +439,62 @@ public final class MarketMath {
             }
         }
         return new SqueezeQuote(price, shares, payouts.size(), payouts, round2(total));
+    }
+
+    /**
+     * The squeeze-out price (audit C-1): the MAXIMUM published close
+     * over the recorded window, never just the latest close. A CEO
+     * who depresses one close (or grinds the average down over the
+     * window) squeezes at the best price the minorities saw in the
+     * window, so depress-then-squeeze pays fair value anyway.
+     */
+    public static double squeezePrice(List<Double> closePriceHistory, double lastPrice) {
+        double best = Math.max(0, lastPrice);
+        if (closePriceHistory != null) {
+            for (double p : closePriceHistory) {
+                best = Math.max(best, Math.max(0, p));
+            }
+        }
+        return round2(best);
+    }
+
+    /**
+     * Shares an equity pledge escrows (audit C-2, clamp half): the
+     * percent is clamped to [0,100] and the wanted count to the
+     * available FREE FLOAT - a pledge can never escrow shares that
+     * do not exist as free holdings. (The escrow DRAW ORDER is
+     * unchanged: pro-rata, per the standing F2 fork.)
+     */
+    public static int escrowWanted(double equityPercent, int outstanding, int freeFloat) {
+        double pct = Math.max(0, Math.min(100, equityPercent));
+        int wanted = (int) Math.round(pct / 100.0 * Math.max(0, outstanding));
+        return Math.max(0, Math.min(wanted, Math.max(0, freeFloat)));
+    }
+
+    /** True when a holder key names a citizen (CITIZEN namespace). */
+    public static boolean isCitizenKey(String holderKey) {
+        Holder h = Holder.parse(holderKey);
+        return h != null && h.type() == HolderType.CITIZEN;
+    }
+
+    /**
+     * The controller key SET for related-party purposes (audit C-5):
+     * the CEO's player key is ALWAYS in the set, and a registry
+     * majority holder joins it ONLY when they are a player, company
+     * or faction. Citizens are NEVER a controller for related-party
+     * purposes - an autonomous citizen majority must not switch off
+     * the section 19.5 exclusion that keys off the real controller.
+     */
+    public static java.util.Set<String> controllerKeys(Map<String, Integer> holdings, String ceoKey) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        if (ceoKey != null) {
+            out.add(ceoKey);
+        }
+        String majority = majorityHolder(holdings);
+        if (majority != null && !isCitizenKey(majority)) {
+            out.add(majority);
+        }
+        return out;
     }
 
     /** Largest free holder's key, or null when the registry is empty. */

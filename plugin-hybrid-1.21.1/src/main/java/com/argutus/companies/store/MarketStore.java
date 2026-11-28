@@ -124,6 +124,18 @@ public final class MarketStore {
                 for (double v : c.getDoubleList("treasury-closes")) {
                     l.treasuryCloses().add(v);
                 }
+                for (double v : c.getDoubleList("net-closes")) {
+                    l.netCloses().add(v);
+                }
+                if (l.netCloses().isEmpty() && !l.treasuryCloses().isEmpty()) {
+                    // Pre-C-1 records have no net series: seed it from the
+                    // gross closes (historical debt is unknowable; the
+                    // series is exact from the first new close onward).
+                    l.netCloses().addAll(l.treasuryCloses());
+                }
+                for (double v : c.getDoubleList("price-history")) {
+                    l.priceHistory().add(v);
+                }
                 ConfigurationSection cs = c.getConfigurationSection("control-since");
                 if (cs != null) {
                     for (String hk : cs.getKeys(false)) {
@@ -168,6 +180,8 @@ public final class MarketStore {
             }
             yml.set(p + "earnings-ring", new ArrayList<>(l.earningsRing()));
             yml.set(p + "treasury-closes", new ArrayList<>(l.treasuryCloses()));
+            yml.set(p + "net-closes", new ArrayList<>(l.netCloses()));
+            yml.set(p + "price-history", new ArrayList<>(l.priceHistory()));
             for (Map.Entry<String, Long> e : l.controlSince().entrySet()) {
                 yml.set(p + "control-since." + e.getKey(), e.getValue());
             }

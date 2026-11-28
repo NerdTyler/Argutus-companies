@@ -1,5 +1,7 @@
 package com.argutus.companies.model;
 
+import com.argutus.companies.logic.BankMath;
+
 import java.util.UUID;
 
 /**
@@ -41,7 +43,7 @@ public final class LoanApplication {
         this.termDays = termDays;
         this.collateralType = collateralType == null ? Loan.CollateralType.NONE : collateralType;
         this.collateralRef = collateralRef;
-        this.equityPercent = equityPercent;
+        this.equityPercent = BankMath.clampEquityPercent(equityPercent);
         this.purpose = purpose == null ? "" : purpose;
         this.createdAt = createdAt;
     }

@@ -1,5 +1,7 @@
 package com.argutus.companies.model;
 
+import com.argutus.companies.logic.BankMath;
+
 import java.util.UUID;
 
 /**
@@ -61,7 +63,9 @@ public final class Loan {
         this.totalOwedLocked = totalOwedLocked;
         this.collateralType = collateralType == null ? CollateralType.NONE : collateralType;
         this.collateralRef = collateralRef;
-        this.equityPercent = equityPercent;
+        // Audit C-3: the pledge percent is clamped to [0,100] wherever
+        // it is recorded - including legacy records loaded from disk.
+        this.equityPercent = BankMath.clampEquityPercent(equityPercent);
         this.capitalWaiver = capitalWaiver;
         this.purpose = purpose == null ? "" : purpose;
         this.signedAt = signedAt;

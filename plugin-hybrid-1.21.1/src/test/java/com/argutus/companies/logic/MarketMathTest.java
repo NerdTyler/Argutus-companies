@@ -45,6 +45,9 @@ class MarketMathTest {
         assertEquals(25, cfg.npcMaxStakePercent());
         assertEquals(2, cfg.directorCycleBudgetPercent());
         assertEquals(25, cfg.directorMaxStakePercent());
+        // Audit-fix defaults (C-4 / C-7): citizen value multiple, redemption sanity multiple.
+        assertEquals(1.0, cfg.citizenMaxPriceMultiple());
+        assertEquals(1.5, cfg.redemptionMaxPriceMultiple());
     }
 
     // ---------- the price (19.4) ----------
@@ -89,8 +92,8 @@ class MarketMathTest {
         assertEquals(100, MarketMath.settledAverage(List.of(100.0, 900.0)), 0.001);
         assertEquals(200, MarketMath.settledAverage(List.of(100.0, 300.0, 9999.0)), 0.001);
         // Machines refuse listings with no settled history at all.
-        assertEquals(0, MarketMath.settledPrice(List.of(1000.0), List.of(50.0),
-                false, 0, 0, 0, 1000, cfg), 0.001);
+        assertEquals(0, MarketMath.settledBookPrice(List.of(1000.0),
+                false, 0, 0, 1000, cfg), 0.001);
     }
 
     // ---------- ATTACK 1: wash trading (19.11) ----------

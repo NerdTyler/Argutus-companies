@@ -44,6 +44,26 @@ public final class ContractMath {
         return gross * Math.max(0, Math.min(1, taxRate));
     }
 
+    /**
+     * The total a completion may actually PAY (audit A-2): exactly
+     * what funds it. A premium-rate state contract pays its GROSS
+     * (escrow R + the premium slice) ONLY when the premium slice was
+     * really withdrawn from the poster treasury - the withdraw funds
+     * the above-escrow part of the gross, it is not paid on top of
+     * it. When the premium cannot be funded, the funded total is the
+     * escrowed base reward R exactly ("base pay stands"). Discount
+     * states are untouched: gross is the discounted payout and the
+     * kept-back share refunds from the same escrow.
+     */
+    public static double fundedTotal(double reward, boolean stateContract, double contractRate,
+                                     boolean premiumFunded) {
+        double gross = grossPayout(reward, stateContract, contractRate);
+        if (premiumOwed(reward, stateContract, contractRate) <= 0) {
+            return gross;
+        }
+        return premiumFunded ? gross : Math.max(0, reward);
+    }
+
     /** Escrow taken at post time (fee is kept by the house; default 0 per SPEC). */
     public static double escrowFee(double reward, double feePercent) {
         return reward * Math.max(0, feePercent) / 100.0;

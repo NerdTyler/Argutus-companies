@@ -114,6 +114,19 @@ public final class BankMath {
         return Math.max(0, Math.min(Math.max(0, proposedRate), Math.max(0, cap)));
     }
 
+    /**
+     * An equity-pledge percent is a percent (audit C-2/C-3): clamped
+     * to [0, 100] at application, signing and escrow. An unclamped
+     * 250% pledge record "backstopping" a whole-float draw was a
+     * total taking wearing a percent's clothes.
+     */
+    public static double clampEquityPercent(double equityPercent) {
+        if (Double.isNaN(equityPercent)) {
+            return 0;
+        }
+        return Math.max(0, Math.min(100, equityPercent));
+    }
+
     // ---------- bank balance sheet (18.1, 18.7) ----------
 
     /** Equity = treasury minus deposit liabilities. Loan principal is an asset, never subtracted. */

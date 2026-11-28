@@ -85,7 +85,9 @@ public final class MarketManager {
                 c.getDouble("stock-market.npc.cycle-budget-percent", d.npcCycleBudgetPercent()),
                 c.getDouble("stock-market.npc.max-stake-percent", d.npcMaxStakePercent()),
                 c.getDouble("stock-market.director.cycle-budget-percent", d.directorCycleBudgetPercent()),
-                c.getDouble("stock-market.director.max-stake-percent", d.directorMaxStakePercent()));
+                c.getDouble("stock-market.director.max-stake-percent", d.directorMaxStakePercent()),
+                c.getDouble("stock-market.citizen.max-price-multiple", d.citizenMaxPriceMultiple()),
+                c.getDouble("stock-market.redemption.max-price-multiple", d.redemptionMaxPriceMultiple()));
     }
 
     public void load() {
@@ -140,12 +142,18 @@ public final class MarketManager {
         }
     }
 
-    /** The controlling holder key of a company: registry majority if listed, else the CEO. */
+    /**
+     * The controlling holder key of a company: registry majority if
+     * listed, else the CEO. Audit C-5: a CITIZEN majority is never
+     * the controller - citizens are autonomous purse-holders, not a
+     * directing mind, so the key falls back to the CEO rather than
+     * letting a citizen namespace key become the company's identity.
+     */
     public String controllerKey(Company co) {
         MarketListing l = listings.get(co.id());
         if (l != null && l.listed()) {
             String majority = MarketMath.majorityHolder(l.holdings());
-            if (majority != null) {
+            if (majority != null && !MarketMath.isCitizenKey(majority)) {
                 return majority;
             }
         }
@@ -163,7 +171,14 @@ public final class MarketManager {
             case COMPANY -> {
                 Company co = manager.byId(id);
                 if (co != null) {
-                    keys.add(controllerKey(co));
+                    // Audit C-5: the related-party controller SET always
+                    // contains the CEO and any non-citizen majority
+                    // holder - a citizen majority can never switch the
+                    // section 19.5 exclusion off by displacing them.
+                    MarketListing l = listings.get(co.id());
+                    String ceoKey = new MarketMath.Holder(MarketMath.HolderType.PLAYER, co.ceo()).key();
+                    keys.addAll(MarketMath.controllerKeys(
+                            l == null ? Map.of() : l.holdings(), ceoKey));
                     keys.add(new MarketMath.Holder(MarketMath.HolderType.COMPANY, id).key());
                     if (co.ownerFaction() != null) {
                         keys.add(new MarketMath.Holder(MarketMath.HolderType.FACTION, co.ownerFaction()).key());
@@ -361,6 +376,8 @@ public final class MarketManager {
         double p = MarketMath.price(cap, Math.max(1, l.outstanding()), cfg);
         l.setLastPrice(p);
         l.setPrevPrice(p);
+        l.priceHistory().clear();
+        l.priceHistory().add(p);
         manager.announce(co, co.name() + " is now LISTED on the stock market at "
                 + CompanyManager.money(p) + " per share.");
         CompanyEvents.emit(plugin, "market_listed", co, actor.getName(),
@@ -370,15 +387,27 @@ public final class MarketManager {
         return null;
     }
 
-    /** The squeeze-out quote for the delist flow (19.3, F1): what a
-     *  delist would force-buy, at the close price. Null when unlisted. */
+    /** The company's own registry key (its self-holding / treasury stock). */
+    private static String selfKey(Company co) {
+        return new MarketMath.Holder(MarketMath.HolderType.COMPANY, co.id()).key();
+    }
+
+    /**
+     * The squeeze-out quote for the delist flow (19.3, F1): what a
+     * delist would force-buy. Audit C-1: the squeeze executes at the
+     * MAXIMUM close price over the recorded window, not the latest
+     * close - depressing the close first no longer cheapens the
+     * buyout. The company's self-holding is exempt (it is already
+     * the company's own stock). Null when unlisted.
+     */
     public MarketMath.SqueezeQuote squeezeQuote(Company co) {
         MarketListing l = listings.get(co.id());
         if (l == null || !l.listed()) {
             return null;
         }
         String ceoKey = new MarketMath.Holder(MarketMath.HolderType.PLAYER, co.ceo()).key();
-        return MarketMath.squeezeQuote(l.holdings(), ceoKey, l.lastPrice());
+        double squeezePrice = MarketMath.squeezePrice(l.priceHistory(), l.lastPrice());
+        return MarketMath.squeezeQuote(l.holdings(), ceoKey, squeezePrice, Set.of(selfKey(co)));
     }
 
     /**
@@ -400,7 +429,7 @@ public final class MarketManager {
             return co.name() + " is not listed.";
         }
         String ceoKey = new MarketMath.Holder(MarketMath.HolderType.PLAYER, co.ceo()).key();
-        MarketMath.SqueezeQuote q = MarketMath.squeezeQuote(l.holdings(), ceoKey, l.lastPrice());
+        MarketMath.SqueezeQuote q = squeezeQuote(co);
         if (q.minorityShares() > 0) {
             // A citizen minority is paid on the NPCs purse rail; if that
             // rail cannot pay them (NPCs down, or the citizen is dead or
@@ -441,6 +470,9 @@ public final class MarketManager {
                     co.name() + " squeeze-out: " + q.minorityShares() + " shares bought out for "
                             + CompanyManager.money(q.totalCost()));
         }
+        // Consolidate any self-holding (treasury stock, reclaimed
+        // estates) to the CEO with the rest of the registry.
+        l.applySqueezeOut(ceoKey);
         l.setListed(false);
         manager.announce(co, co.name() + " has delisted from the stock market. Pledge escrows are unaffected.");
         CompanyEvents.emit(plugin, "market_delisted", co, actor.getName(), co.name() + " delisted");
@@ -507,9 +539,43 @@ public final class MarketManager {
         if (co == null) {
             return "No such company.";
         }
+        MarketListing l = listings.get(companyId);
+        if (l == null || !l.listed()) {
+            return co.name() + " is not listed.";
+        }
+        // Audit C-4: citizens get a VALUE CHECK like every other
+        // systematic buyer - no citizen buys a listing priced above
+        // the configured multiple of its settled BOOK value, so a
+        // pumped or empty shell cannot drain citizen purses (and,
+        // through wages, every citizen-employing treasury).
+        MarketMath.Config cfg = cfg();
+        double reference = settledBookReference(co, l, cfg);
+        if (!MarketMath.citizenValueOk(l.lastPrice(), reference, cfg.citizenMaxPriceMultiple())) {
+            return "Citizen investors will not buy " + co.name() + " at "
+                    + CompanyManager.money(l.lastPrice()) + " - above "
+                    + cfg.citizenMaxPriceMultiple() + "x its settled book value ("
+                    + CompanyManager.money(reference) + ").";
+        }
         TradeResult r = coreBuy(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizenId),
                 co, shares, false);
         return r.error();
+    }
+
+    /**
+     * The settled BOOK value per share a citizen buy is checked
+     * against: settled net closes when a settled history exists,
+     * else the live book value (a young listing has no settled past).
+     */
+    private double settledBookReference(Company co, MarketListing l, MarketMath.Config cfg) {
+        int n = Math.max(1, l.outstanding());
+        double settled = MarketMath.settledBookPrice(l.netCloses(), co.hqKey() != null,
+                co.claims().size(), manager.tierOf(co), n, cfg);
+        if (settled > 0) {
+            return settled;
+        }
+        double liveBook = MarketMath.bookCap(co.treasury() - debtOf(co), co.hqKey() != null,
+                co.claims().size(), manager.tierOf(co), cfg);
+        return MarketMath.price(liveBook, n, cfg);
     }
 
     /** A citizen sells through the same core path (redemption floor and all). */
@@ -533,11 +599,16 @@ public final class MarketManager {
     /** A company's live indicative value at the current close inputs (display only). */
     public double indicativePrice(Company co, MarketListing l) {
         MarketMath.Config cfg = cfg();
-        double avgT = l.treasuryCloses().isEmpty() ? co.treasury() : MarketMath.average(l.treasuryCloses());
+        int n = Math.max(1, l.outstanding());
+        double avgNet = l.netCloses().isEmpty() ? co.treasury() - debtOf(co)
+                : MarketMath.average(l.netCloses());
         double avgE = MarketMath.average(l.earningsRing());
-        double cap = MarketMath.marketCap(avgT, co.hqKey() != null, co.claims().size(),
-                manager.tierOf(co), avgE, debtOf(co), cfg);
-        return MarketMath.price(cap, Math.max(1, l.outstanding()), cfg);
+        double cap = MarketMath.marketCapNet(avgNet, co.hqKey() != null, co.claims().size(),
+                manager.tierOf(co), avgE, cfg);
+        double formula = MarketMath.price(cap, n, cfg);
+        double fundamental = MarketMath.fundamentalPrice(co.treasury() - debtOf(co),
+                co.hqKey() != null, co.claims().size(), manager.tierOf(co), avgE, n, cfg);
+        return MarketMath.cappedPrice(formula, fundamental, cfg);
     }
 
     // ---------- trading (19.6) ----------
@@ -775,7 +846,14 @@ public final class MarketManager {
         if (co == null) {
             return 0;
         }
-        int wanted = (int) Math.round(Math.max(0, loan.equityPercent()) / 100.0 * l.outstanding());
+        // Audit C-2 (clamp half): the percent is clamped to [0,100]
+        // and the wanted count to the available free float. The DRAW
+        // ORDER is unchanged - pro-rata across all free holders.
+        int freeFloat = 0;
+        for (int n : l.holdings().values()) {
+            freeFloat += Math.max(0, n);
+        }
+        int wanted = MarketMath.escrowWanted(loan.equityPercent(), l.outstanding(), freeFloat);
         if (wanted <= 0) {
             return 0;
         }
@@ -857,7 +935,37 @@ public final class MarketManager {
     public void runClose() {
         MarketMath.Config cfg = cfg();
         int window = cfg.earningsWindowDays();
-        // (1) Sample closes + operating results.
+        // (0) Estate settlement (audit C-6): shares of citizens the
+        // NPCs registry reports dead or departed return to the
+        // company's own pool (self-holding) at this close. This is a
+        // periodic RECONCILIATION against the citizen registry (the
+        // citizenReceivable seam), not an event hook: NPCs owns the
+        // death/departure state, Companies polls it once per close.
+        // When the rail is down, nothing is reclaimed - death cannot
+        // be verified, so no citizen's shares move on a guess.
+        if (citizenRailAvailable()) {
+            for (Company co : listedCompanies()) {
+                MarketListing l = listings.get(co.id());
+                Set<String> orphans = new HashSet<>();
+                for (String key : l.holdings().keySet()) {
+                    MarketMath.Holder h = MarketMath.Holder.parse(key);
+                    if (h != null && h.type() == MarketMath.HolderType.CITIZEN
+                            && !npcs.citizenReceivable(h.id())) {
+                        orphans.add(key);
+                    }
+                }
+                Map<String, Integer> moved = l.reclaimOrphanShares(selfKey(co), orphans);
+                if (!moved.isEmpty()) {
+                    int total = moved.values().stream().mapToInt(Integer::intValue).sum();
+                    manager.announce(co, "Estate settlement: " + total
+                            + " share(s) of departed citizens returned to the company pool.");
+                }
+            }
+        }
+        // (1) Sample closes + operating results. Audit C-1: alongside
+        // the gross close, sample the NET close (treasury - debt at
+        // the same instant) - principal and debt cancel in the same
+        // sample, so a loan around the close cannot depress the price.
         for (Company co : listedCompanies()) {
             MarketListing l = listings.get(co.id());
             double close = co.treasury();
@@ -869,11 +977,15 @@ public final class MarketManager {
                 l.setHasBaseline(true); // first close establishes the baseline; no result is invented
             }
             l.treasuryCloses().add(close);
+            l.netCloses().add(close - debtOf(co));
             while (l.earningsRing().size() > window) {
                 l.earningsRing().remove(0);
             }
             while (l.treasuryCloses().size() > window) {
                 l.treasuryCloses().remove(0);
+            }
+            while (l.netCloses().size() > window) {
+                l.netCloses().remove(0);
             }
             l.setTreasuryAtLastClose(close);
             l.resetCapitalFlow();
@@ -883,17 +995,34 @@ public final class MarketManager {
         for (Company co : listedCompanies()) {
             payDividends(co, listings.get(co.id()), cfg);
         }
-        // (3) Reprice + control bookkeeping.
+        // (3) Reprice + control bookkeeping. The price reads the NET
+        // close average (audit C-1) and is clamped to the redemption
+        // sanity bound against LIVE fundamentals (audit C-7), then
+        // recorded in the price history the squeeze-out MAX reads.
         long now = System.currentTimeMillis();
         for (Company co : listedCompanies()) {
             MarketListing l = listings.get(co.id());
-            double avgT = MarketMath.average(l.treasuryCloses());
+            int n = Math.max(1, l.outstanding());
+            double avgNet = MarketMath.average(l.netCloses());
             double avgE = MarketMath.average(l.earningsRing());
-            double cap = MarketMath.marketCap(avgT, co.hqKey() != null, co.claims().size(),
-                    manager.tierOf(co), avgE, debtOf(co), cfg);
+            double cap = MarketMath.marketCapNet(avgNet, co.hqKey() != null, co.claims().size(),
+                    manager.tierOf(co), avgE, cfg);
+            double formula = MarketMath.price(cap, n, cfg);
+            double fundamental = MarketMath.fundamentalPrice(co.treasury() - debtOf(co),
+                    co.hqKey() != null, co.claims().size(), manager.tierOf(co), avgE, n, cfg);
             l.setPrevPrice(l.lastPrice());
-            l.setLastPrice(MarketMath.price(cap, Math.max(1, l.outstanding()), cfg));
+            l.setLastPrice(MarketMath.cappedPrice(formula, fundamental, cfg));
+            l.priceHistory().add(l.lastPrice());
+            while (l.priceHistory().size() > window) {
+                l.priceHistory().remove(0);
+            }
             for (String key : new ArrayList<>(l.holdings().keySet())) {
+                // The self-holding and citizen holdings never accrue
+                // control standing (audit C-5/C-6).
+                if (key.equals(selfKey(co)) || MarketMath.isCitizenKey(key)) {
+                    l.controlSince().remove(key);
+                    continue;
+                }
                 if (MarketMath.isControl(l.sharesOf(key), l.outstanding(), cfg)) {
                     l.controlSince().putIfAbsent(key, now);
                 } else {
@@ -1042,11 +1171,14 @@ public final class MarketManager {
             if (remaining <= 0) {
                 continue;
             }
-            double settled = MarketMath.settledPrice(l.treasuryCloses(), l.earningsRing(),
+            // Audit C-8: machines price on BOOK ONLY (settled net
+            // closes, no earnings term) - a pumped earnings ring is
+            // simply invisible to machine buy/sell decisions.
+            double settled = MarketMath.settledBookPrice(l.netCloses(),
                     target.hqKey() != null, target.claims().size(), manager.tierOf(target),
-                    debtOf(target), Math.max(1, l.outstanding()), cfg);
+                    Math.max(1, l.outstanding()), cfg);
             if (settled <= 0 || l.lastPrice() > settled + 1e-9) {
-                continue; // priced above settled fundamentals: machines do not chase
+                continue; // priced above settled book: machines do not chase
             }
             int room = MarketMath.stakeRoom(l.outstanding(), held, maxStakePercent);
             int capLeft = MarketMath.dailyTradeCapShares(l.outstanding(), cfg)

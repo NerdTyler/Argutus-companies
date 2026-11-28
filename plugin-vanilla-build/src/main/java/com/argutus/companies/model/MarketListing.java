@@ -39,6 +39,10 @@ public final class MarketListing {
     private final List<Double> earningsRing = new ArrayList<>();
     /** Daily treasury closes, oldest to newest, capped at the earnings window. */
     private final List<Double> treasuryCloses = new ArrayList<>();
+    /** Daily NET closes (treasury - outstanding debt, same instant), audit C-1. */
+    private final List<Double> netCloses = new ArrayList<>();
+    /** Published close prices, oldest to newest, capped at the window (audit C-1 squeeze MAX). */
+    private final List<Double> priceHistory = new ArrayList<>();
     private double lastPrice;
     private double prevPrice;
     private double payoutRatio;
@@ -200,8 +204,37 @@ public final class MarketListing {
         return Math.max(0, authorized - outstanding());
     }
 
+    /**
+     * Estate settlement (audit C-6): the shares of citizens who are
+     * dead or departed (keys supplied by the manager after checking
+     * the NPCs citizen registry) return to the company's OWN pool -
+     * the self-holding - where they count for no one's board seat,
+     * control position or dividend. Orphan shares can therefore
+     * never brick a delisting or dilute the registry forever.
+     * Returns the reclaimed split (citizen key -> shares).
+     */
+    public Map<String, Integer> reclaimOrphanShares(String selfKey, java.util.Set<String> orphanKeys) {
+        Map<String, Integer> moved = new HashMap<>();
+        if (selfKey == null || orphanKeys == null || orphanKeys.isEmpty()) {
+            return moved;
+        }
+        for (String key : orphanKeys) {
+            int n = sharesOf(key);
+            if (n <= 0 || key.equals(selfKey)) {
+                continue;
+            }
+            addShares(key, -n);
+            addShares(selfKey, n);
+            controlSince.remove(key);
+            moved.put(key, n);
+        }
+        return moved;
+    }
+
     public List<Double> earningsRing() { return earningsRing; }
     public List<Double> treasuryCloses() { return treasuryCloses; }
+    public List<Double> netCloses() { return netCloses; }
+    public List<Double> priceHistory() { return priceHistory; }
     public double lastPrice() { return lastPrice; }
     public void setLastPrice(double v) { this.lastPrice = Math.max(0, v); }
     public double prevPrice() { return prevPrice; }

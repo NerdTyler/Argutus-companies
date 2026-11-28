@@ -328,6 +328,9 @@ public final class BankManager {
             return bank.name() + " has citizen microloans switched off.";
         }
         double rate = BankMath.clampRate(requestedRate, effectiveCap(bank));
+        // Audit C-2/C-3: an equity pledge percent is clamped to
+        // [0,100] at application - before it is recorded anywhere.
+        equityPercent = BankMath.clampEquityPercent(equityPercent);
         LoanApplication app = new LoanApplication(UUID.randomUUID(), bank.id(), borrowerType, borrowerId,
                 nameOf(borrowerType, borrowerId), amount, rate, termDays, collateral, collateralRef,
                 equityPercent, purpose, System.currentTimeMillis());

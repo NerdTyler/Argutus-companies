@@ -1,5 +1,50 @@
 # BUILD_LOG — ArgutusCompanies
 
+## Balance-audit fix pass — 1.3.1, 2026-11-27
+
+Version **1.3.1** (vanilla) / **1.3.1-hybrid1** (hybrid), built + tested +
+staged ONLY — not deployed. Closes audit findings A-1, A-2, C-1, C-2
+(clamp half), C-4, C-5, C-6, C-7, C-8. **84 tests per variant, 0 failures**
+(63 baseline + 21 new regression tests).
+
+- **A-1:** `sellIndustryGoods` routes the sale gross through ArgutusCore's
+  shared Jobs daily counter via a reflective probe on the Jobs module
+  (`CoreHook.routeThroughCounter`); only counter-allowed money is paid,
+  overflow flips to banked skill XP on Core's side, and the state tax
+  slice is taken out of the allowed money. Fail-closed: counter
+  unreachable = nothing sold, nothing paid. Split math in `ExchangeMath`.
+- **A-2:** `completeContract` pays `ContractMath.fundedTotal` — Junta
+  gross 1.25R only when the 0.25R premium withdraw succeeds (it funds
+  the above-escrow slice); on failure the acceptor gets base R exactly.
+  Fascist path untouched.
+- **C-1:** closes sample NET (treasury − debt) into `netCloses`; the
+  price reads the net average; the squeeze-out price is the MAX close
+  over the window (`priceHistory`). Loan-timing and withdrawal-grind
+  legs both fail their regression tests.
+- **C-2 (clamp only):** `equityPercent` clamped to [0,100] at
+  application, in the Loan/LoanApplication records, and the escrow
+  wanted count clamped to the free float. **Draw order unchanged**
+  (pro-rata) — pledgor-first is Tyler's pending ruling.
+- **C-4:** `citizenBuy` refuses listings priced above
+  `stock-market.citizen.max-price-multiple` (default 1.0) × settled
+  book value.
+- **C-5:** citizens are never a related-party controller:
+  `controllerKey` falls back to the CEO on a citizen majority and the
+  party key set always contains the CEO + any non-citizen majority.
+- **C-6:** at each close, shares of citizens the NPCs registry reports
+  dead/departed are reclaimed into the company self-holding
+  (reconciliation against `citizenReceivable`, not an event hook);
+  they count for no board/control/dividend purpose and can no longer
+  block a delist.
+- **C-7:** every published/indicative price is clamped to
+  `stock-market.redemption.max-price-multiple` (default 1.5) × the
+  live fundamental price (live net treasury + book lines +
+  capitalised earnings at the CURRENT share count).
+- **C-8:** machine traders price on BOOK only — `settledBookPrice`
+  over settled net closes; the settled-earnings exit is deleted.
+- Config backfill staged per server (live configs lacked the whole
+  `banking:` §18 and `stock-market:` §19 blocks).
+
 ## Phase 10 — Banking & loans (SPEC §18), 2026-11-27
 
 Version **1.1.0** (vanilla) / **1.1.0-hybrid1** (hybrid), built + tested +

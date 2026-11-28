@@ -214,3 +214,7 @@ stock-market:
   director:
     cycle-budget-percent: 2       # of a faction treasury per close
     max-stake-percent: 25
+  citizen:
+    max-price-multiple: 1.0       # audit C-4: citizens never buy above this x settled BOOK value
+  redemption:
+    max-price-multiple: 1.5       # audit C-7: no price used for redemption/machine purposes exceeds this x live fundamental value per share

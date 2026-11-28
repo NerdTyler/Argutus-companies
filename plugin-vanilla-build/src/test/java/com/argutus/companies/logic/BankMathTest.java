@@ -10,6 +10,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** SPEC section 18: pricing, reserve/run, ladder, garnishment floor + Republic carve-out, Director gates. */
 class BankMathTest {
 
+    // ---------- audit C-2/C-3: the pledge percent is a percent ----------
+
+    @Test
+    void equityPercentClampsToZeroToOneHundred() {
+        assertEquals(0, BankMath.clampEquityPercent(-5), 0.001);
+        assertEquals(0, BankMath.clampEquityPercent(Double.NaN), 0.001);
+        assertEquals(60, BankMath.clampEquityPercent(60), 0.001);
+        assertEquals(100, BankMath.clampEquityPercent(100), 0.001);
+        assertEquals(100, BankMath.clampEquityPercent(250), 0.001);
+    }
+
     private final BankMath.Config cfg = BankMath.Config.defaults();
 
     @Test

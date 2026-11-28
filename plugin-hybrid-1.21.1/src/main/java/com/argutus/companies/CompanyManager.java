@@ -1449,13 +1449,15 @@ public final class CompanyManager {
     private void completeContract(Contract ct) {
         ct.setState(Contract.State.COMPLETED);
         ClimateTable.Climate posterClimate = climateOf(ct.posterGov());
-        double gross = ContractMath.grossPayout(ct.reward(), ct.stateContract(), posterClimate.contractRate());
         double premium = ContractMath.premiumOwed(ct.reward(), ct.stateContract(), posterClimate.contractRate());
         double discount = ContractMath.discountKept(ct.reward(), ct.stateContract(), posterClimate.contractRate());
+        // Audit A-2: the premium withdraw FUNDS the above-escrow slice
+        // of the gross - it is never paid on top of it. If the state
+        // cannot fund its premium, base pay (the escrowed reward)
+        // stands, exactly.
+        boolean premiumFunded = false;
         if (premium > 0 && ct.posterType() == Contract.PosterType.FACTION && factions != null) {
-            if (!factions.treasuryWithdraw(ct.posterId(), premium)) {
-                premium = 0; // the state could not fund its premium; base pay stands
-            }
+            premiumFunded = factions.treasuryWithdraw(ct.posterId(), premium);
         }
         if (discount > 0) {
             // Refund the kept-back share of escrow to the poster.
@@ -1475,7 +1477,8 @@ public final class CompanyManager {
                 }
             }
         }
-        double total = gross + premium;
+        double total = ContractMath.fundedTotal(ct.reward(), ct.stateContract(),
+                posterClimate.contractRate(), premiumFunded);
         if (ct.acceptorCompany() != null) {
             Company co = byId(ct.acceptorCompany());
             if (co != null) {
@@ -1539,6 +1542,16 @@ public final class CompanyManager {
      * DivinityEconomy exposes no market API to hook, so the perk is
      * delivered through this counter at Divinity-style base prices.
      * Income is taxed by the government of the chunk the seller stands in.
+     *
+     * Audit A-1: the exchange is a PRICE perk, not a second economy.
+     * The sale's gross is routed through ArgutusCore's shared Jobs
+     * daily counter (same per-player counter, same 1,000/day cap)
+     * BEFORE anything is paid or consumed: only the money the counter
+     * allows is paid, the overflow flips to banked skill XP on Core's
+     * side exactly as Jobs earnings do, and the state tax slice is
+     * taken out of the allowed money - capped by the same counter,
+     * never minted beside it. If the counter is unreachable the sale
+     * is refused whole (fail-closed): no items taken, no money paid.
      */
     public String sellIndustryGoods(Player player, Company co) {
         if (co.industry() == null) {
@@ -1558,8 +1571,11 @@ public final class CompanyManager {
         if (co.blessedBy() != null) {
             rate += climateOf("theocracy").faithPremium();
         }
+        // Price the sale WITHOUT consuming anything yet: the counter
+        // decides what this sale may pay before a single item moves.
         double gross = 0;
         int items = 0;
+        java.util.List<ItemStack> stacks = new java.util.ArrayList<>();
         for (ItemStack stack : player.getInventory().getContents()) {
             if (stack == null) {
                 continue;
@@ -1575,24 +1591,40 @@ public final class CompanyManager {
             }
             gross += prices.getDouble(mat) * stack.getAmount() * rate;
             items += stack.getAmount();
-            stack.setAmount(0);
+            stacks.add(stack);
         }
         if (items == 0) {
             return "You carry no " + Industries.byId(co.industry()).display() + " goods the exchange buys.";
         }
+        gross = Math.round(gross * 100.0) / 100.0;
+        CoreHook.CounterResult routed = core == null
+                ? null : core.routeThroughCounter(player, gross);
+        if (routed == null || !routed.reachable()) {
+            return "The exchange is closed right now: sale income must pass through the shared "
+                    + "Jobs daily ledger (ArgutusCore), and that ledger is unreachable - "
+                    + "nothing was sold and nothing was paid.";
+        }
         String govHere = governmentAt(chunkKey(player.getLocation()), player.getUniqueId());
-        double tax = ContractMath.taxOn(gross, climateOf(govHere).taxRate());
-        double net = gross - tax;
-        deposit(player.getUniqueId(), net);
-        if (tax > 0 && factions != null) {
+        com.argutus.companies.logic.ExchangeMath.Split split =
+                com.argutus.companies.logic.ExchangeMath.splitCapped(
+                        gross, climateOf(govHere).taxRate(), routed.money());
+        for (ItemStack stack : stacks) {
+            stack.setAmount(0);
+        }
+        if (split.playerNet() > 0) {
+            deposit(player.getUniqueId(), split.playerNet());
+        }
+        if (split.stateTax() > 0 && factions != null) {
             FactionsHook.FactionInfo owner = factions.claimOwnerAt(player.getLocation(), player.getUniqueId());
             if (owner != null) {
-                factions.treasuryDeposit(owner.id(), tax);
+                factions.treasuryDeposit(owner.id(), split.stateTax());
             }
         }
         save();
-        return "Sold " + items + " item(s) for " + money(net)
-                + (tax > 0 ? " (" + money(tax) + " taken in state tax/tithe)" : "") + ".";
+        return "Sold " + items + " item(s) for " + money(split.playerNet())
+                + (split.stateTax() > 0 ? " (" + money(split.stateTax()) + " taken in state tax/tithe)" : "")
+                + (routed.xp() > 0 ? " - your Jobs daily money cap is reached, so the rest of the "
+                        + "sale's value banked as skill XP instead." : "") + ".";
     }
 
     // ---------- government actions (SPEC section 7) ----------
