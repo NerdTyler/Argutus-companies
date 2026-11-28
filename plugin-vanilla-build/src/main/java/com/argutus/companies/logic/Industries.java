@@ -21,7 +21,11 @@ public final class Industries {
             new Industry("digger", "Excavation", "EXCAVATION"),
             new Industry("farmer", "Farming", "FARMING"),
             new Industry("fisher", "Fishing", "FISHING"),
-            new Industry("hunter", "Security & Hunting", "COMBAT"));
+            new Industry("hunter", "Security & Hunting", "COMBAT"),
+            // Banking (SPEC section 18.1): a chartered company industry, not a
+            // Core job - it earns no skill XP, so its skill bucket is null and
+            // work detection never matches it.
+            new Industry("banking", "Banking & Loans", null));
 
     private static final Set<String> DIGGER_BLOCKS = Set.of(
             "DIRT", "GRASS_BLOCK", "GRAVEL", "SAND", "RED_SAND", "CLAY",

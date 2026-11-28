@@ -78,6 +78,7 @@ public final class CompanyManager {
     private Economy economy;
     private FactionsHook factions;
     private CoreHook core;
+    private BankManager bank;
 
     private final Map<UUID, Company> companies = new HashMap<>();
     private final Map<UUID, UUID> membership = new HashMap<>(); // player -> company id
@@ -97,6 +98,8 @@ public final class CompanyManager {
     public void setEconomy(Economy economy) { this.economy = economy; }
     public void setFactionsHook(FactionsHook factions) { this.factions = factions; }
     public void setCoreHook(CoreHook core) { this.core = core; }
+    public void setBank(BankManager bank) { this.bank = bank; }
+    public BankManager bank() { return bank; }
     public FactionsHook factions() { return factions; }
     public CoreHook core() { return core; }
     public ClimateTable climate() { return climate; }
@@ -860,6 +863,11 @@ public final class CompanyManager {
                 co.treasuryWithdraw(total);
                 for (UUID member : members) {
                     deposit(member, co.wage());
+                    // Court-ordered wage garnishment (SPEC 18.6, R10 floor):
+                    // the wage lands first, then the court's share is drawn.
+                    if (bank != null) {
+                        bank.applyGarnishment(member, co.wage());
+                    }
                 }
                 if (co.unpaidWages()) {
                     co.setUnpaidWages(false);
@@ -1177,7 +1185,7 @@ public final class CompanyManager {
             return "Only the CEO sets the company's industry.";
         }
         if (!Industries.valid(jobId)) {
-            return "Unknown industry. Options: miner, woodcutter, digger, farmer, fisher, hunter.";
+            return "Unknown industry. Options: miner, woodcutter, digger, farmer, fisher, hunter, banking.";
         }
         long cooldownMs = plugin.getConfig().getLong("industry.change-cooldown-days", 7) * 86_400_000L;
         if (co.industry() != null && System.currentTimeMillis() - co.industryChangedAt() < cooldownMs) {

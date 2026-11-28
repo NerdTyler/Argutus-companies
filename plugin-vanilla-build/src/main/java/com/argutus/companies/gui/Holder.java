@@ -20,6 +20,11 @@ public final class Holder implements InventoryHolder {
     public UUID memberId;
     /** Contract being viewed (contract detail screen). */
     public UUID contractId;
+    /** Loan / loan application being viewed (bank screens, SPEC section 18). */
+    public UUID loanId;
+    public UUID appId;
+    /** Bank company a borrower screen acts on (may differ from the subject company). */
+    public UUID bankId;
     /** Why a picker is open: "state", "spy", "appointee", "candidate", "browse". */
     public String purpose;
     private Inventory inventory;

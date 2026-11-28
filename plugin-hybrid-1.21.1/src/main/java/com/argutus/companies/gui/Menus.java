@@ -1,11 +1,17 @@
 package com.argutus.companies.gui;
 
 import com.argutus.companies.ArgutusCompanies;
+import com.argutus.companies.BankManager;
 import com.argutus.companies.CompanyManager;
 import com.argutus.companies.hook.FactionsHook;
+import com.argutus.companies.logic.BankMath;
 import com.argutus.companies.logic.Industries;
 import com.argutus.companies.model.Company;
 import com.argutus.companies.model.Contract;
+import com.argutus.companies.model.CreditEntry;
+import com.argutus.companies.model.DepositAccount;
+import com.argutus.companies.model.Loan;
+import com.argutus.companies.model.LoanApplication;
 import com.argutus.companies.model.Role;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
@@ -45,6 +51,29 @@ public final class Menus implements Listener {
     private final NamespacedKey actionKey;
     private final Map<UUID, Runnable> pendingConfirms = new ConcurrentHashMap<>();
     private final Map<UUID, ContractWizard> wizards = new ConcurrentHashMap<>();
+    private final Map<UUID, BankWizard> bankWizards = new ConcurrentHashMap<>();
+
+    /** Loan-application wizard state (SPEC section 18.12 apply flow). */
+    static final class BankWizard {
+        UUID bankId;
+        double amount;
+        int days = 30;
+        double rate = 0.005;
+        Loan.CollateralType collateral = Loan.CollateralType.NONE;
+        String collateralRef;
+        double equityPct;
+        String purpose = "";
+        Loan.PartyType borrower = Loan.PartyType.PLAYER;
+    }
+
+    private BankManager bank() {
+        return plugin.bank();
+    }
+
+    public void openBank(Player player) {
+        Company co = own(player);
+        open(player, holder(co != null && co.isBank() ? "bank" : "borrower", co));
+    }
 
     /** Contract-posting wizard state (SPEC section 6 via GUI). */
     static final class ContractWizard {
@@ -172,6 +201,14 @@ public final class Menus implements Listener {
             case "rival" -> screenRival(player, holder);
             case "state-target" -> screenStateTarget(player, holder);
             case "view" -> screenView(player, holder);
+            case "bank" -> screenBank(player, holder);
+            case "bank-apps" -> screenBankApps(player, holder);
+            case "bank-book" -> screenBankBook(player, holder);
+            case "bank-ledger" -> screenBankLedger(player, holder);
+            case "borrower" -> screenBorrower(player, holder);
+            case "bank-apply" -> screenBankApply(player, holder);
+            case "bank-loan" -> screenBankLoan(player, holder);
+            case "bank-credit" -> screenBankCredit(player, holder);
             case "confirm" -> screenConfirm(player, holder);
             default -> screenHub(player, holder);
         }
@@ -310,6 +347,8 @@ public final class Menus implements Listener {
                         List.of("You have a pending invite."), "accept-invite"));
             }
             inv.setItem(24, item(Material.BOOK, "&eBrowse companies", null, "open:picker-browse"));
+            inv.setItem(26, item(Material.GOLD_BLOCK, "&eBanking & loans",
+                    List.of("My loans, apply, deposit accounts"), "openbank"));
         } else {
             Role role = co.roleOf(player.getUniqueId());
             inv.setItem(4, item(Material.PAPER, "&f" + co.name(),
@@ -325,6 +364,8 @@ public final class Menus implements Listener {
             inv.setItem(22, item(Material.IRON_PICKAXE, "&eIndustry", List.of("Current: " + (co.industry() == null ? "none" : co.industry())), "open:industry"));
             inv.setItem(23, item(Material.WRITABLE_BOOK, "&eContracts board", null, "open:contracts"));
             inv.setItem(24, item(Material.GOLDEN_HELMET, "&eGovernance", List.of("Pushout, strikes, disband"), "open:governance"));
+            inv.setItem(34, item(Material.GOLD_BLOCK, co.isBank() ? "&eBank" : "&eBanking & loans",
+                    List.of(co.isBank() ? "Vault, loan book, applications, deposits" : "My loans, apply, deposit accounts"), "openbank"));
             inv.setItem(25, item(Material.SPYGLASS, "&eEspionage", null, "open:espionage"));
             inv.setItem(28, item(Material.CHEST, "&eCompany storage", null, "storage"));
             inv.setItem(29, item(Material.EMERALD, "&eSell industry goods", List.of("The company exchange (market rate)"), "sell"));
@@ -335,6 +376,214 @@ public final class Menus implements Listener {
                 inv.setItem(33, item(Material.OAK_DOOR, "&cLeave company", null, "leave"));
             }
         }
+        player.openInventory(inv);
+    }
+
+    // ---------- banking screens (SPEC section 18.12) ----------
+
+    private void screenBank(Player player, Holder holder) {
+        Company co = subject(holder, player);
+        if (co == null || !co.isBank()) {
+            screenBorrower(player, holder);
+            return;
+        }
+        Inventory inv = build(player, holder, "&6🏦 Bank - " + co.name(), 54);
+        inv.setItem(4, item(Material.GOLD_BLOCK, "&f" + co.name() + " vault",
+                List.of("Treasury: " + CompanyManager.money(co.treasury()),
+                        "Deposits (liabilities): " + CompanyManager.money(bank().totalDeposits(co.id())),
+                        "Equity: " + CompanyManager.money(bank().equity(co)),
+                        "Reserve required: " + CompanyManager.money(BankMath.requiredReserve(bank().totalDeposits(co.id()), bank().cfg()))
+                                + " · OK: " + bank().reserveOk(co),
+                        "Lendable: " + CompanyManager.money(bank().lendable(co)),
+                        "Charter: " + bank().hasBankingCharter(co) + " · Frozen: " + co.bankFrozen(),
+                        "Rate cap here: " + bank().effectiveCap(co) + "/day · Deposit rate: " + co.bankDepositRate() + "/day",
+                        "Guarantee: " + (co.depositGuaranteeFaction() == null ? "none (R8)" : "faction-guaranteed")), null));
+        inv.setItem(20, item(Material.WRITABLE_BOOK, "&eApplication queue", List.of("Approve / counter / decline"), "open:bank-apps"));
+        inv.setItem(21, item(Material.BOOK, "&eLoan book", List.of("Every loan this bank holds"), "open:bank-book"));
+        inv.setItem(22, item(Material.CHEST, "&eDeposit ledger", List.of("Who holds deposits here"), "open:bank-ledger"));
+        inv.setItem(23, item(Material.PAPER, "&eCredit-record lookup", List.of("Look up a borrower before lending"), "bk-credit-ask"));
+        inv.setItem(24, item(Material.EMERALD, "&eSet deposit rate", List.of("Per-day rate paid to depositors"), "bk-setrate"));
+        inv.setItem(25, item(Material.REDSTONE, "&eCitizen microloans: " + (co.microloansEnabled() ? "ON" : "OFF"),
+                List.of("Player banks may switch microloans off"), "bk-micro-toggle"));
+        inv.setItem(31, item(Material.GOLD_INGOT, "&eBorrower page", List.of("This bank as a borrower / depositor"), "open:borrower"));
+        footer(holder, inv, "open:hub");
+        player.openInventory(inv);
+    }
+
+    private void screenBankApps(Player player, Holder holder) {
+        Company co = subject(holder, player);
+        Inventory inv = build(player, holder, "&6🏦 Applications", 54);
+        if (co != null) {
+            List<LoanApplication> mine = new ArrayList<>();
+            for (LoanApplication a : bank().applications().values()) {
+                if (co.id().equals(a.bankCompanyId())) {
+                    mine.add(a);
+                }
+            }
+            int slot = 0;
+            for (LoanApplication a : pageSlice(mine, holder)) {
+                inv.setItem(slot++, item(Material.WRITABLE_BOOK, "&f[" + a.shortId() + "] " + a.borrowerName(),
+                        List.of(a.state() + " · " + CompanyManager.money(a.amount()) + " over " + a.termDays() + "d",
+                                "Rate " + a.ratePerDay() + "/day · Total owed " + CompanyManager.money(BankMath.totalOwed(a.amount(), a.ratePerDay(), a.termDays())),
+                                "Collateral: " + a.collateralType() + " · Purpose: " + a.purpose(),
+                                "Click: approve · Shift-click: decline"), "bk-app:" + a.id()));
+            }
+            if (mine.isEmpty()) {
+                inv.setItem(4, item(Material.PAPER, "&fNo open applications", null, null));
+            }
+        }
+        footer(holder, inv, "open:bank");
+        player.openInventory(inv);
+    }
+
+    private void screenBankBook(Player player, Holder holder) {
+        Company co = subject(holder, player);
+        Inventory inv = build(player, holder, "&6🏦 Loan book", 54);
+        if (co != null) {
+            List<Loan> mine = new ArrayList<>();
+            for (Loan l : bank().loans().values()) {
+                if (l.creditorType() == Loan.PartyType.COMPANY && co.id().equals(l.creditorId())) {
+                    mine.add(l);
+                }
+            }
+            int slot = 0;
+            for (Loan l : pageSlice(mine, holder)) {
+                inv.setItem(slot++, item(Material.BOOK, "&f[" + l.shortId() + "] " + l.borrowerName(),
+                        List.of(l.state() + " · remaining " + CompanyManager.money(l.remaining()),
+                                "Missed " + CompanyManager.money(l.missedAmount()) + " · penalty " + CompanyManager.money(l.penaltyAccrued()),
+                                "Collateral: " + l.collateralType()), "bk-loan:" + l.id()));
+            }
+            if (mine.isEmpty()) {
+                inv.setItem(4, item(Material.PAPER, "&fThe loan book is empty", null, null));
+            }
+        }
+        footer(holder, inv, "open:bank");
+        player.openInventory(inv);
+    }
+
+    private void screenBankLedger(Player player, Holder holder) {
+        Company co = subject(holder, player);
+        Inventory inv = build(player, holder, "&6🏦 Deposit ledger", 54);
+        if (co != null) {
+            int slot = 0;
+            for (DepositAccount d : pageSlice(bank().accountsOf(co.id()), holder)) {
+                inv.setItem(slot++, item(Material.CHEST, "&f" + d.ownerName(),
+                        List.of("Balance: " + CompanyManager.money(d.balance())), null));
+            }
+        }
+        footer(holder, inv, "open:bank");
+        player.openInventory(inv);
+    }
+
+    private void screenBorrower(Player player, Holder holder) {
+        Inventory inv = build(player, holder, "&6🏦 Banking & loans", 54);
+        List<Loan> mine = new ArrayList<>();
+        Company co = own(player);
+        for (Loan l : bank().loans().values()) {
+            boolean personal = (l.borrowerType() == Loan.PartyType.PLAYER || l.borrowerType() == Loan.PartyType.CITIZEN)
+                    && l.borrowerId().equals(player.getUniqueId());
+            boolean companyLoan = co != null && l.borrowerType() == Loan.PartyType.COMPANY && co.id().equals(l.borrowerId());
+            if (personal || companyLoan) {
+                mine.add(l);
+            }
+        }
+        int slot = 0;
+        for (Loan l : pageSlice(mine, holder)) {
+            inv.setItem(slot++, item(Material.BOOK, "&f[" + l.shortId() + "] " + l.creditorName(),
+                    List.of(l.state() + " · remaining " + CompanyManager.money(l.remaining()) + " of "
+                                    + CompanyManager.money(l.totalOwedLocked()),
+                            "Next installment at the 04:00 cycle · missed " + CompanyManager.money(l.missedAmount()),
+                            "Click for cure / prepay"), "bk-loan:" + l.id()));
+        }
+        if (mine.isEmpty()) {
+            inv.setItem(4, item(Material.PAPER, "&fYou have no loans", List.of("Apply below - the full price is shown before you sign."), null));
+        }
+        inv.setItem(45, item(Material.WRITABLE_BOOK, "&aApply for a loan", List.of("Pick a bank, amount, term, collateral"), "open:bank-apply"));
+        inv.setItem(46, item(Material.CHEST, "&eDeposit / withdraw", List.of("At a bank - deposits are liabilities, not escrow"), "bk-deposit-pick"));
+        inv.setItem(47, item(Material.PAPER, "&eMy credit record", List.of("Permanent - completions, cures, defaults"), "bk-mycredit"));
+        // Pending confirmations for this borrower
+        int cSlot = 27;
+        for (LoanApplication a : bank().applications().values()) {
+            boolean mine2 = a.borrowerId().equals(player.getUniqueId()) || (co != null && co.id().equals(a.borrowerId()));
+            if (mine2 && (a.state() == LoanApplication.State.AWAITING_CONFIRM || a.state() == LoanApplication.State.COUNTERED)) {
+                inv.setItem(cSlot++, item(Material.EMERALD, "&aConfirm application [" + a.shortId() + "]",
+                        List.of("Total owed " + CompanyManager.money(BankMath.totalOwed(a.amount(), a.ratePerDay(), a.termDays()))
+                                + " - click to see & sign"), "bk-confirmapp:" + a.id()));
+            }
+        }
+        footer(holder, inv, "open:hub");
+        player.openInventory(inv);
+    }
+
+    private void screenBankApply(Player player, Holder holder) {
+        BankWizard w = bankWizards.computeIfAbsent(player.getUniqueId(), k -> new BankWizard());
+        Inventory inv = build(player, holder, "&6🏦 Apply for a loan", 54);
+        Company bankCo = w.bankId == null ? null : manager().byId(w.bankId);
+        inv.setItem(4, item(Material.GOLD_BLOCK, "&f" + (bankCo == null ? "Pick a bank" : bankCo.name()),
+                List.of("Click a bank below"), null));
+        int slot = 9;
+        for (Company c : manager().companies().values()) {
+            if (c.isBank() && slot < 27) {
+                inv.setItem(slot++, item(Material.GOLD_BLOCK, "&f" + c.name(),
+                        List.of("Charter: " + bank().hasBankingCharter(c) + " · Frozen: " + c.bankFrozen(),
+                                "Rate cap here: " + bank().effectiveCap(c) + "/day"), "bk-pickbank:" + c.id()));
+            }
+        }
+        inv.setItem(28, item(Material.PAPER, "&eAmount: " + CompanyManager.money(w.amount), List.of("Click to type an amount"), "bk-wz-amount"));
+        inv.setItem(29, item(Material.CLOCK, "&eTerm: " + w.days + " days", List.of("Click to type days (1-90)"), "bk-wz-days"));
+        inv.setItem(30, item(Material.EMERALD, "&eRate: " + w.rate + "/day", List.of("Click to type a rate - clamped to the usury cap"), "bk-wz-rate"));
+        inv.setItem(31, item(Material.IRON_CHESTPLATE, "&eCollateral: " + w.collateral, List.of("Click to cycle none/claim/item/equity/revenue"), "bk-wz-collateral"));
+        inv.setItem(32, item(Material.NAME_TAG, "&ePurpose: " + (w.purpose.isEmpty() ? "(none)" : w.purpose), List.of("Click to type a purpose tag"), "bk-wz-purpose"));
+        inv.setItem(33, item(Material.PLAYER_HEAD, "&eBorrower: " + w.borrower, List.of("Click to cycle personal / my company / my faction / citizen microloan"), "bk-wz-borrower"));
+        if (bankCo != null && w.amount > 0) {
+            inv.setItem(40, item(Material.LIME_WOOL, "&aSubmit application",
+                    List.of("Total owed if signed: " + CompanyManager.money(BankMath.totalOwed(w.amount, BankMath.clampRate(w.rate, bank().effectiveCap(bankCo)), w.days)),
+                            "Origination fee (burned): " + CompanyManager.money(BankMath.originationFee(w.amount, bank().cfg())),
+                            "Nothing is final until the bank approves AND you confirm the priced terms."), "bk-wz-submit"));
+        }
+        footer(holder, inv, "open:borrower");
+        player.openInventory(inv);
+    }
+
+    private void screenBankLoan(Player player, Holder holder) {
+        Loan l = holder.loanId == null ? null : bank().loans().get(holder.loanId);
+        Inventory inv = build(player, holder, "&6🏦 Loan", 54);
+        if (l == null) {
+            inv.setItem(4, item(Material.PAPER, "&fThat loan no longer exists", null, null));
+        } else {
+            inv.setItem(4, item(Material.BOOK, "&fLoan [" + l.shortId() + "]",
+                    List.of(l.borrowerName() + " owes " + l.creditorName(),
+                            "State: " + l.state() + " · Principal " + CompanyManager.money(l.principal()),
+                            "Total owed " + CompanyManager.money(l.totalOwedLocked()) + " · Paid " + CompanyManager.money(l.paidTotal()),
+                            "Missed " + CompanyManager.money(l.missedAmount()) + " · Penalty " + CompanyManager.money(l.penaltyAccrued()),
+                            "Cure cost: " + CompanyManager.money(BankMath.cureAmount(l.missedAmount(), l.penaltyAccrued())),
+                            "Collateral: " + l.collateralType() + (l.courtOrder() ? " · COURT ORDER on file" : ""),
+                            l.justiceFiled() ? "A Justice case is open on this default." : "No Justice case."), null));
+            inv.setItem(20, item(Material.EMERALD, "&aPrepay", List.of("Interest only on days elapsed - never on time you didn't use"), "bk-prepay:" + l.id()));
+            inv.setItem(21, item(Material.LIME_WOOL, "&aCure", List.of("Pay missed amounts + accrued penalty in full"), "bk-cure:" + l.id()));
+            inv.setItem(22, item(Material.PAPER, "&eSell this loan", List.of("Creditor only: pick the buyer bank in chat"), "bk-sell:" + l.id()));
+            inv.setItem(23, item(Material.IRON_SWORD, "&cExecute equity pledge", List.of("R11: DEFAULTED + Justice court order only - installs the CEO"), "bk-execute:" + l.id()));
+        }
+        footer(holder, inv, "open:borrower");
+        player.openInventory(inv);
+    }
+
+    private void screenBankCredit(Player player, Holder holder) {
+        Inventory inv = build(player, holder, "&6🏦 Credit record", 54);
+        Company co = own(player);
+        List<CreditEntry> entries = new ArrayList<>(bank().creditOf(Loan.PartyType.PLAYER, player.getUniqueId()));
+        if (co != null) {
+            entries.addAll(bank().creditOf(Loan.PartyType.COMPANY, co.id()));
+        }
+        int slot = 0;
+        for (CreditEntry e : pageSlice(entries, holder)) {
+            inv.setItem(slot++, item(Material.PAPER, "&f" + e.kind() + " - " + e.borrowerName(),
+                    List.of(e.detail(), e.outstandingDefault() > 0 ? "Outstanding: " + CompanyManager.money(e.outstandingDefault()) : "Settled"), null));
+        }
+        if (entries.isEmpty()) {
+            inv.setItem(4, item(Material.PAPER, "&fClean record - no entries", null, null));
+        }
+        footer(holder, inv, "open:borrower");
         player.openInventory(inv);
     }
 
@@ -950,6 +1199,290 @@ public final class Menus implements Listener {
     private void dispatchAction(Player player, Holder holder, String cmd, String arg) {
         Company co = subject(holder, player);
         switch (cmd) {
+            case "openbank" -> openBank(player);
+            case "bk-app" -> {
+                LoanApplication app = bank().applications().get(UUID.fromString(arg));
+                if (app != null && co != null) {
+                    if (player.isSneaking()) {
+                        confirm(player, "Decline application " + app.shortId(),
+                                List.of("Declines are recorded nowhere public."),
+                                () -> {
+                                    String err = bank().decline(player, app);
+                                    if (err != null) {
+                                        manager().msg(player, "&c" + err);
+                                    }
+                                }, holder("bank-apps", co));
+                    } else {
+                        confirm(player, "Approve application " + app.shortId(),
+                                List.of("Borrower: " + app.borrowerName(),
+                                        "Total owed " + CompanyManager.money(BankMath.totalOwed(app.amount(), app.ratePerDay(), app.termDays())),
+                                        "The borrower must still confirm the priced terms before anything signs."),
+                                () -> {
+                                    String err = bank().approve(player, app);
+                                    if (err != null) {
+                                        manager().msg(player, "&c" + err);
+                                    }
+                                }, holder("bank-apps", co));
+                    }
+                }
+            }
+            case "bk-loan" -> {
+                Holder h = holder("bank-loan", co);
+                h.loanId = UUID.fromString(arg);
+                open(player, h);
+            }
+            case "bk-confirmapp" -> {
+                LoanApplication app = bank().applications().get(UUID.fromString(arg));
+                if (app != null) {
+                    confirm(player, "Sign loan " + app.shortId(),
+                            List.of("Principal " + CompanyManager.money(app.amount()),
+                                    "TOTAL OWED " + CompanyManager.money(BankMath.totalOwed(app.amount(), app.ratePerDay(), app.termDays())),
+                                    "Rate " + app.ratePerDay() + "/day over " + app.termDays() + " days - no compounding, no balloon",
+                                    "Origination fee (burned): " + CompanyManager.money(BankMath.originationFee(app.amount(), bank().cfg())),
+                                    "Collateral: " + app.collateralType()),
+                            () -> {
+                                String err = bank().confirmApplication(player, app);
+                                if (err != null) {
+                                    manager().msg(player, "&c" + err);
+                                }
+                            }, holder("borrower", co));
+                }
+            }
+            case "bk-prepay" -> {
+                Loan l = bank().loans().get(UUID.fromString(arg));
+                if (l != null) {
+                    promptAmount(player, "Prepay how much on loan " + l.shortId() + "?", amount ->
+                            result(player, bank().prepay(player, l, amount), holder("borrower", co)));
+                }
+            }
+            case "bk-cure" -> {
+                Loan l = bank().loans().get(UUID.fromString(arg));
+                if (l != null) {
+                    confirm(player, "Cure loan " + l.shortId(),
+                            List.of("Cure cost: " + CompanyManager.money(BankMath.cureAmount(l.missedAmount(), l.penaltyAccrued()))),
+                            () -> {
+                                String err = bank().cure(player, l);
+                                if (err != null) {
+                                    manager().msg(player, "&c" + err);
+                                }
+                            }, holder("borrower", co));
+                }
+            }
+            case "bk-sell" -> {
+                Loan l = bank().loans().get(UUID.fromString(arg));
+                if (l != null) {
+                    prompts.ask(player, "Buyer bank name, then price (e.g. 'First Bank 4500'):", text -> {
+                        int cut = text.lastIndexOf(' ');
+                        if (cut < 1) {
+                            manager().msg(player, "&cFormat: <bank name> <price>");
+                            return;
+                        }
+                        Company buyer = manager().byName(text.substring(0, cut).trim());
+                        try {
+                            double price = Double.parseDouble(text.substring(cut + 1).trim());
+                            if (buyer == null) {
+                                manager().msg(player, "&cNo company with that name.");
+                            } else {
+                                String err = bank().sellLoan(player, l, buyer, price);
+                                if (err != null) {
+                                    manager().msg(player, "&c" + err);
+                                }
+                            }
+                        } catch (NumberFormatException e) {
+                            manager().msg(player, "&cPrice must be a number.");
+                        }
+                        open(player, holder("bank-book", co));
+                    });
+                }
+            }
+            case "bk-execute" -> {
+                Loan l = bank().loans().get(UUID.fromString(arg));
+                if (l != null) {
+                    prompts.ask(player, "Name the player to install as CEO (court order required):", name -> {
+                        Player target = Bukkit.getPlayerExact(name.trim());
+                        if (target == null) {
+                            manager().msg(player, "&cThat player is not online.");
+                        } else {
+                            String err = bank().executeEquityPushout(player, l, target);
+                            if (err != null) {
+                                manager().msg(player, "&c" + err);
+                            }
+                        }
+                        open(player, holder("borrower", co));
+                    });
+                }
+            }
+            case "bk-setrate" -> {
+                if (co != null) {
+                    promptAmount(player, "New deposit rate per day (e.g. 0.001):", amount ->
+                            result(player, bank().setDepositRate(player, co, amount), holder("bank", co)));
+                }
+            }
+            case "bk-micro-toggle" -> {
+                if (co != null) {
+                    co.setMicroloansEnabled(!co.microloansEnabled());
+                    manager().save();
+                    open(player, holder("bank", co));
+                }
+            }
+            case "bk-credit-ask" -> prompts.ask(player, "Credit lookup - type a player or company name:", name -> {
+                Company target = manager().byName(name.trim());
+                Player tp = Bukkit.getPlayerExact(name.trim());
+                if (target != null) {
+                    List<CreditEntry> es = bank().creditOf(Loan.PartyType.COMPANY, target.id());
+                    manager().msg(player, target.name() + ": " + es.size() + " entries · lockout " + bank().lockedOut(Loan.PartyType.COMPANY, target.id()));
+                    for (CreditEntry e : es) {
+                        manager().msg(player, " - " + e.kind() + " · " + e.detail());
+                    }
+                } else if (tp != null) {
+                    List<CreditEntry> es = bank().creditOf(Loan.PartyType.PLAYER, tp.getUniqueId());
+                    manager().msg(player, tp.getName() + ": " + es.size() + " entries · lockout " + bank().lockedOut(Loan.PartyType.PLAYER, tp.getUniqueId()));
+                    for (CreditEntry e : es) {
+                        manager().msg(player, " - " + e.kind() + " · " + e.detail());
+                    }
+                } else {
+                    manager().msg(player, "&cNo player or company with that name.");
+                }
+                open(player, holder("bank", co));
+            });
+            case "bk-mycredit" -> open(player, holder("bank-credit", co));
+            case "bk-deposit-pick" -> prompts.ask(player, "Type: <bank name> deposit <amount>  OR  <bank name> withdraw <amount>:", text -> {
+                String[] parts = text.trim().split("\\s+");
+                if (parts.length >= 3) {
+                    String verb = parts[parts.length - 2].toLowerCase();
+                    try {
+                        double amount = Double.parseDouble(parts[parts.length - 1]);
+                        String bankName = String.join(" ", java.util.Arrays.copyOfRange(parts, 0, parts.length - 2));
+                        Company bankCo = manager().byName(bankName);
+                        if (bankCo == null) {
+                            manager().msg(player, "&cNo company named " + bankName + ".");
+                        } else if (verb.equals("deposit")) {
+                            manager().msg(player, "&eDeposits are LIABILITIES of the bank, not escrow. No insurance unless the chartering faction guarantees it (R8).");
+                            String err = bank().depositTo(player, bankCo, amount);
+                            if (err != null) {
+                                manager().msg(player, "&c" + err);
+                            }
+                        } else if (verb.equals("withdraw")) {
+                            String err = bank().withdrawFrom(player, bankCo, amount);
+                            if (err != null) {
+                                manager().msg(player, "&c" + err);
+                            }
+                        } else {
+                            manager().msg(player, "&cUse deposit or withdraw.");
+                        }
+                    } catch (NumberFormatException e) {
+                        manager().msg(player, "&cAmount must be a number.");
+                    }
+                } else {
+                    manager().msg(player, "&cFormat: <bank name> deposit|withdraw <amount>");
+                }
+                open(player, holder("borrower", co));
+            });
+            case "bk-pickbank" -> {
+                BankWizard w = bankWizards.computeIfAbsent(player.getUniqueId(), k -> new BankWizard());
+                w.bankId = UUID.fromString(arg);
+                open(player, holder("bank-apply", co));
+            }
+            case "bk-wz-amount" -> {
+                BankWizard w = bankWizards.computeIfAbsent(player.getUniqueId(), k -> new BankWizard());
+                promptAmount(player, "Loan amount:", amount -> {
+                    w.amount = amount;
+                    open(player, holder("bank-apply", co));
+                });
+            }
+            case "bk-wz-days" -> {
+                BankWizard w = bankWizards.computeIfAbsent(player.getUniqueId(), k -> new BankWizard());
+                promptAmount(player, "Term in days (1-90):", amount -> {
+                    w.days = Math.max(1, (int) amount);
+                    open(player, holder("bank-apply", co));
+                });
+            }
+            case "bk-wz-rate" -> {
+                BankWizard w = bankWizards.computeIfAbsent(player.getUniqueId(), k -> new BankWizard());
+                promptAmount(player, "Requested rate per day (clamped to the usury cap):", amount -> {
+                    w.rate = amount;
+                    open(player, holder("bank-apply", co));
+                });
+            }
+            case "bk-wz-collateral" -> {
+                BankWizard w = bankWizards.computeIfAbsent(player.getUniqueId(), k -> new BankWizard());
+                w.collateral = switch (w.collateral) {
+                    case NONE -> Loan.CollateralType.CLAIM;
+                    case CLAIM -> Loan.CollateralType.ITEM;
+                    case ITEM -> Loan.CollateralType.EQUITY;
+                    case EQUITY -> Loan.CollateralType.REVENUE;
+                    case REVENUE -> Loan.CollateralType.NONE;
+                };
+                if (w.collateral == Loan.CollateralType.EQUITY) {
+                    promptAmount(player, "Equity pledge percent (e.g. 30):", amount -> {
+                        w.equityPct = amount;
+                        open(player, holder("bank-apply", co));
+                    });
+                } else if (w.collateral == Loan.CollateralType.CLAIM || w.collateral == Loan.CollateralType.ITEM
+                        || w.collateral == Loan.CollateralType.REVENUE) {
+                    prompts.ask(player, "Collateral reference (claim key / vault item note / revenue stream; sovereign capital = 'capital:<key>'):", text -> {
+                        w.collateralRef = text;
+                        open(player, holder("bank-apply", co));
+                    });
+                } else {
+                    open(player, holder("bank-apply", co));
+                }
+            }
+            case "bk-wz-purpose" -> {
+                BankWizard w = bankWizards.computeIfAbsent(player.getUniqueId(), k -> new BankWizard());
+                prompts.ask(player, "Purpose tag (shown on the credit record):", text -> {
+                    w.purpose = text;
+                    open(player, holder("bank-apply", co));
+                });
+            }
+            case "bk-wz-borrower" -> {
+                BankWizard w = bankWizards.computeIfAbsent(player.getUniqueId(), k -> new BankWizard());
+                w.borrower = switch (w.borrower) {
+                    case PLAYER -> Loan.PartyType.COMPANY;
+                    case COMPANY -> Loan.PartyType.FACTION;
+                    case FACTION -> Loan.PartyType.CITIZEN;
+                    case CITIZEN -> Loan.PartyType.PLAYER;
+                };
+                open(player, holder("bank-apply", co));
+            }
+            case "bk-wz-submit" -> {
+                BankWizard w = bankWizards.computeIfAbsent(player.getUniqueId(), k -> new BankWizard());
+                Company bankCo = w.bankId == null ? null : manager().byId(w.bankId);
+                if (bankCo != null) {
+                    UUID borrowerId = player.getUniqueId();
+                    String err = null;
+                    switch (w.borrower) {
+                        case PLAYER, CITIZEN -> borrowerId = player.getUniqueId();
+                        case COMPANY -> {
+                            if (co == null) {
+                                err = "You hold no company to borrow for.";
+                            } else {
+                                borrowerId = co.id();
+                            }
+                        }
+                        case FACTION -> {
+                            var f = manager().factions() == null ? null : manager().factions().factionOf(player.getUniqueId());
+                            if (f == null) {
+                                err = "You are not in a faction.";
+                            } else {
+                                borrowerId = f.id();
+                                err = bank().directorOverspendError(borrowerId, w.amount, w.days, w.purpose, false, false);
+                            }
+                        }
+                    }
+                    if (err == null) {
+                        err = bank().apply(player, bankCo, w.borrower, borrowerId,
+                                w.amount, w.rate, w.days, w.collateral, w.collateralRef, w.equityPct, w.purpose);
+                    }
+                    if (err != null) {
+                        manager().msg(player, "&c" + err);
+                    } else {
+                        manager().msg(player, "Application sent to " + bankCo.name() + ".");
+                        bankWizards.remove(player.getUniqueId());
+                    }
+                }
+                open(player, holder("borrower", co));
+            }
             case "create" -> prompts.ask(player, "Type the name of your new company in chat:", name -> {
                 String err = manager().createCompany(player, name);
                 if (err != null) {

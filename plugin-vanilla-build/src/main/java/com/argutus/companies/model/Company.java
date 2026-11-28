@@ -78,6 +78,13 @@ public final class Company {
     private UUID parentCompany;
     private UUID ownerFaction;
 
+    // Banking (SPEC section 18): only meaningful when industry == "banking".
+    private double bankDepositRate;      // per-day deposit rate the bank pays (may be zero)
+    private boolean bankFrozen;          // liquidity freeze (bank run, section 18.7)
+    private boolean microloansEnabled = true; // player banks may switch citizen microloans off (18.11)
+    private boolean npcBank;             // NPC director bank: auto-LEND step (18.11)
+    private UUID depositGuaranteeFaction; // R8 opt-in charter guarantee (faction id), or null
+
     // Shared HQ storage, Base64 Bukkit-serialized inventory contents.
     private String storageData;
 
@@ -244,6 +251,18 @@ public final class Company {
     public void setParentCompany(UUID c) { this.parentCompany = c; }
     public UUID ownerFaction() { return ownerFaction; }
     public void setOwnerFaction(UUID f) { this.ownerFaction = f; }
+
+    public boolean isBank() { return "banking".equalsIgnoreCase(industry == null ? "" : industry); }
+    public double bankDepositRate() { return bankDepositRate; }
+    public void setBankDepositRate(double v) { this.bankDepositRate = Math.max(0, v); }
+    public boolean bankFrozen() { return bankFrozen; }
+    public void setBankFrozen(boolean v) { this.bankFrozen = v; }
+    public boolean microloansEnabled() { return microloansEnabled; }
+    public void setMicroloansEnabled(boolean v) { this.microloansEnabled = v; }
+    public boolean npcBank() { return npcBank; }
+    public void setNpcBank(boolean v) { this.npcBank = v; }
+    public UUID depositGuaranteeFaction() { return depositGuaranteeFaction; }
+    public void setDepositGuaranteeFaction(UUID f) { this.depositGuaranteeFaction = f; }
 
     public String storageData() { return storageData; }
     public void setStorageData(String s) { this.storageData = s; }

@@ -170,6 +170,13 @@ public final class CompanyStore {
                 if (c.getString("owner-faction") != null) {
                     co.setOwnerFaction(UUID.fromString(c.getString("owner-faction")));
                 }
+                co.setBankDepositRate(c.getDouble("bank.deposit-rate", 0));
+                co.setBankFrozen(c.getBoolean("bank.frozen", false));
+                co.setMicroloansEnabled(c.getBoolean("bank.microloans", true));
+                co.setNpcBank(c.getBoolean("bank.npc", false));
+                if (c.getString("bank.guarantee-faction") != null) {
+                    co.setDepositGuaranteeFaction(UUID.fromString(c.getString("bank.guarantee-faction")));
+                }
                 co.setStorageData(c.getString("storage"));
                 out.add(co);
             } catch (IllegalArgumentException e) {
@@ -252,6 +259,11 @@ public final class CompanyStore {
             }
             yml.set(p + "parent-company", co.parentCompany() == null ? null : co.parentCompany().toString());
             yml.set(p + "owner-faction", co.ownerFaction() == null ? null : co.ownerFaction().toString());
+            yml.set(p + "bank.deposit-rate", co.bankDepositRate());
+            yml.set(p + "bank.frozen", co.bankFrozen());
+            yml.set(p + "bank.microloans", co.microloansEnabled());
+            yml.set(p + "bank.npc", co.npcBank());
+            yml.set(p + "bank.guarantee-faction", co.depositGuaranteeFaction() == null ? null : co.depositGuaranteeFaction().toString());
             yml.set(p + "storage", co.storageData());
         }
         write(companiesFile, yml);

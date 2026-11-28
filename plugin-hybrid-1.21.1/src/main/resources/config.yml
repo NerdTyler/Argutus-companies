@@ -136,3 +136,51 @@ climate:
   collective:  { charter-required: false, tax-rate: 0.05, upkeep-subsidy: 0,    contract-rate: 1.0,  first-window-min: 0, crew-amp: 1.5 }
   oligarchy:   { charter-required: false, tax-rate: 0.01, upkeep-subsidy: 0,    contract-rate: 1.0,  first-window-min: 0 }
   anarchist:   { charter-required: false, tax-rate: 0,    upkeep-subsidy: 0,    contract-rate: 1.0,  first-window-min: 0, seizures-allowed: false }
+
+# Banking & loans (SPEC section 18). ALL values are the section 18.13
+# DESIGN DEFAULTS - none is Tyler-locked; the balance audit should
+# attack rate-cap-per-day first. Banking creates NOTHING: loans and
+# interest are transfers of existing money; the only sinks are the
+# origination fee (burned) and half of late penalties (burned).
+banking:
+  min-capital: 2000              # equity a bank must hold before it may lend (18.1)
+  reserve-fraction: 0.40         # liquid reserve held against deposits (18.7)
+  origination-fee-percent: 1     # burned at signing - paid to no one (18.2)
+  penalty-burn-share: 0.5        # half of late penalties burn, half to the lender (18.2)
+  penalty-rate-per-day: 0.01
+  rate-cap-per-day: 0.01         # server usury cap before the faith x government matrix (18.10)
+  grace-days: 3                  # missed-payment ladder (18.6)
+  penalty-days: 7
+  max-term-days: 90
+  personal:
+    max-principal: 1000
+  company:
+    max-principal: 20000
+  citizen:
+    max-principal: 150           # a week's wages (18.11)
+  citizen.justice-floor: 500     # citizen defaults below this never reach Justice (18.11)
+  director:
+    max-debt-service-share: 0.25
+    borrow-reserve-floor-days: 14
+    bridge-horizon-days: 3
+  npc:
+    reserve-floor-days: 14
+  floor:
+    garnishment-share: 0.10      # R10 server-wide FLOOR - factions harsher, never softer
+  republic-forbids-garnishment: false # R10 carve-out switch: a Republic law code forbidding garnishment zeroes ONLY that component
+  capital-waiver-rate-discount: 0.25  # R12: rate discount a capital waiver buys (design default, unruled)
+  founding-loan-rate-per-day: 0.0005  # R13 token rate
+  founding-loan-term-days: 60
+  faith:
+    usury-stance: PERMITTED      # PERMITTED | CAPPED | FORBIDDEN - Faith speaks FIRST (18.10)
+    cap-per-day: 0.005
+  # Government usury caps per day (18.10). Republic = statutory default;
+  # oligarchy/anarchist/theocracy rows are uncapped/faith-governed in code.
+  gov-rate-cap-per-day:
+    republic: 0.01
+    collective: 0.002
+    fascist: 0.01
+    monarchy: 0.01
+    technocracy: 0.005
+  # A faction law code may set garnishment HARSHER than the floor, never softer.
+  gov-garnishment-share: {}

@@ -38,5 +38,11 @@ The full design is in [SPEC.md](SPEC.md).
 - `plugin-hybrid-1.21.1/` — MC 1.21.1 / Youer (JDK 21)
 
 Version 1.0.0 is live on both Argutus servers (deployed 2026-11-27).
+Version 1.1.0 adds **Banking & loans** (SPEC §18): chartered banking
+companies, transfer-only loans with a grace/penalty/default ladder,
+deposits with a 0.40 reserve and a bank-run freeze, the faith ×
+government usury matrix, sovereign loans with the waivable capital
+floor, Director borrowing gates, NPC banks and citizen microloans —
+GUI + text parity throughout. 1.1.0 is built and staged, not deployed.
 Dependencies: Vault (+ an economy provider), ArgutusFactions,
 ArgutusCore, BlueMap (HQ markers).

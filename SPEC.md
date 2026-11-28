@@ -43,6 +43,15 @@ AND a company at once.
 - Pushout cooldown: config (a failed/passed vote locks re-votes for a while).
 
 ## 5. Industry identity
+
+**Corrections (added 2026-11-27, ArgutusJustice §J13):** the
+industry set includes **security/corrections** — a corrections
+company builds and runs PRISONS under contract to factions
+(per-prisoner-per-day, standards + inspection, deaths-in-custody
+publicity; the company holds bodies and NEVER sentences — see
+Justice SPEC §J13 for the full model, its constitution gates, and
+the nationalization interlock: a corrections company is a normal
+§17 target).
 - A company declares an **industry** aligned to an ArgutusCore job
   (mining, logging/forestry, farming, security, …).
 - Members performing that job's work **on company land** receive a small
@@ -68,7 +77,9 @@ the state's power over it. **HQ government** holds charter-level powers
 hold local powers only (taxes/tribute, audits, suspension).
 
 - **Fascist** — corporatism: state charter required; state directives;
-  charter revocation; nationalization (seize treasury + land) at the extreme.
+  charter revocation; nationalization at the extreme — but even the
+  Fascist state files a case (§17): decree-authorized, compensated in
+  state bonds by default. The old instant seize-and-disband is gone.
 - **Monarchy** — royal charter, personally granted/revoked; royal taxes;
   can grant a trade monopoly (only chartered company in a trade).
 - **Junta** — operates at the regime's pleasure; military requisition of
@@ -149,8 +160,10 @@ incorporates its HQ is a strategic choice.
 - **Government actions (faction-leadership commands, with costs and
   cooldowns):** requisition (Junta — seize company stock/land,
   compensation auto-paid from the faction treasury at the set rate),
-  nationalize (Fascist — full seizure of treasury + land; extreme,
-  long cooldown), declare trade unholy (Theocracy — suspends that
+  nationalize (a staged CASE, §17 — grounds, freeze, cure window,
+  per-government authorization, four forms; the government table in
+  §17.3 says who may authorize and what compensation is owed),
+  declare trade unholy (Theocracy — suspends that
   industry's operations), collectivize vote (Collective — the §7
   state-run pushout), eviction (revoke tenancy permission, §3).
 - **State money moves through contracts:** governments spend via the
@@ -285,7 +298,13 @@ PickMenu pattern); no new external dependencies.
   contract escrow fee (default 0) · company tax rates per government
   (Phase 3) · espionage odds/costs (Phase 4) · strike duration/cooldowns ·
   debt grace + buyout terms (§8) · payday interval · crew bonus % ·
-  market rate % · /company home cooldown · company tier thresholds (§12).
+  market rate % · /company home cooldown · company tier thresholds (§12) ·
+  nationalization (§17): freeze %/floor/threshold · cure-window days ·
+  filing-bond % · per-form cooldowns · valuation weights · per-government
+  compensation %/bond split · receivership days · seizure-risk gains,
+  generosity multipliers, decay, premium/founding/relocation effects ·
+  route-case thresholds (fare-abuse days, grade floor, security-loss
+  window, receivership admin %, security fee %, route risk multiplier).
 
 ## 16. Interface mandate (Tyler, 2026-11-27)
 **All management is GUI-driven.** Every player-facing management flow —
@@ -296,6 +315,1054 @@ clicks call the same service layer. Destructive or irreversible actions
 (pushout, dissolution, seizure, nationalization confirmations) require
 an explicit in-menu confirmation screen. Long lists (members, claims,
 contracts) paginate. No new external dependencies.
+
+## 17. Nationalization — the complex state seizure (Tyler, 2026-11-27)
+
+Nationalization is no longer a button. The live 1.x behavior — Fascist
+leader, one click, treasury seized into the faction treasury, company
+disbanded, 30-day cooldown — is REPLACED by a staged legal process: a
+**case** with grounds, a freeze, a cure window, per-government
+authorization, four forms, priced compensation, and a lasting cost to
+the state that uses it (§17.6). The only survivor of the old instant
+path is the Warband war-spoils seizure (§17.3), which is not a case at
+all — it is war, and is priced as war.
+
+Scope: the nationalizing faction is the **HQ-territory faction** (the
+charter-level power of §7 — a state acts on companies incorporated
+under it). Operations governments keep their local powers only; they
+cannot open cases. Route concessions are nationalized under the same
+case system with a control precondition and heavier negatives (§17.9).
+
+### 17.1 Grounds — no case without a casus
+
+A case must cite at least one ground, and every ground names the
+existing system whose records prove it. The case file shows the
+evidence summary in the GUI before filing (§17.8); a ground that
+cannot be evidenced cannot be selected.
+
+| Ground | Evidence source (existing system) | Default threshold (config) |
+|---|---|---|
+| Espionage / treason | §10 espionage attribution log: an attributed siphon or revealed mole tying the company (or its CEO acting for a foreign faction) to espionage against the state | ≥1 attributed event in `nationalization.grounds.espionage-window-days: 90` |
+| Debt default to the state | §8 debt ledger where the creditor is the state (incl. the NPC founding loan, NPCs §18.2) | debt unpaid ≥ `grounds.debt-default-days: 7` past due |
+| Tax evasion | Climate tax/tithe/tribute collection records (missed or short-paid state levies) | ≥ `grounds.tax-missed-collections: 3` missed collections OR ≥ `grounds.tax-evasion-amount: 300` outstanding |
+| War-emergency critical industry | Factions war state (the state is in a declared war) + the company's industry is on the critical list (`grounds.critical-industries: [security, mining]`) | war active; no record threshold |
+| Monopoly abuse | Monopoly grant record (§7) + contract board history: accepted state contracts failed/expired undelivered, or sustained pricing above the market reference while holding the grant | ≥ `grounds.monopoly-failed-contracts: 3` failures in 30 days |
+| Charter violations | Government status records: failed Technocracy audits, Theocracy unholy-trade continuation, revoked charter/certification, Fascist directive defiance on record | ≥1 recorded violation in 90 days |
+
+Governments whose identity is arbitrary power (Fascist, Junta) may
+additionally file on a **bare decree ground** ("the state wills it") —
+but only into the FULL form, only at the *none/token* end of their
+compensation rows if they choose to underpay, and the seizure-risk
+gain (§17.6) is computed at the worst generosity multiplier. Arbitrary
+seizure is legal for them; it is never cheap. All other governments
+require an evidenced ground, full stop.
+
+### 17.2 Process — days, not clicks
+
+1. **Filing + intent (public).** Leadership opens the case in the
+   GUI (§17.8), picking ground + form. Filing is **public the moment
+   it happens**: bridge theater (`CompanyEvents.nationalized` is
+   joined by case-filed / case-dismissed / case-executed events) and
+   the target is notified in full — ground, evidence, form, valuation.
+   The state escrows a **filing bond** of `nationalization.
+   filing-bond-percent: 5`% of the valuation (§17.4), forfeited to
+   the company if the case is dismissed or the cure succeeds. Filing
+   to harass is priced.
+2. **Partial asset freeze (immediate, narrow).**
+   `nationalization.freeze-percent: 70`% of the company treasury
+   balance **above the operating floor** (floor = `freeze-operating-
+   floor-days: 14` days of wages + upkeep) cannot be transferred out
+   or paid to owners while the case is open. **Routine operations are
+   exempt and always pay:** wages/payday (§12), claim upkeep,
+   supplier and contract payments up to `freeze-daily-threshold: 200`
+   per day, and all contract escrow (§17.7 — escrow is never company
+   money). Workers do not starve for politics; owners cannot drain
+   the treasury overnight. Those are the two rules the freeze exists
+   to hold simultaneously.
+3. **Notice + cure window** (`nationalization.cure-window-days: 5`;
+   NPC companies: 2, §17.7). During the window the company may:
+   - **Cure the ground** — pay the debt/taxes in full, submit to and
+     pass the audit, make good the failed contracts. Cure = case
+     dismissed, freeze lifted, filing bond forfeited to the company.
+   - **Appeal** — contests the evidence; resolved by the authorizing
+     body of §17.3 (a Republic appeal goes to a member vote; a
+     Technocracy appeal re-runs the audit data). A successful appeal
+     dismisses the case and forfeits the bond; a failed appeal closes
+     the window early.
+   - **Negotiate a settlement** — a fine + written compliance terms
+     (recorded as charter conditions; breaching them is a charter-
+     violation ground with the evidence pre-written).
+   - **Relocate (capital flight is legal).** The company may move its
+     tenancy/HQ out of the state's territory during the window under
+     the normal tenancy rules (§3) — what it can save is what it can
+     move. A company that completes re-incorporation under another
+     government before authorization escapes FULL/PARTIAL (its new
+     state's law now governs it); its in-territory assets remain
+     reachable by ASSET-ONLY (§17.5d). The state that files slowly
+     watches the prize walk — that is intended pressure on both sides.
+4. **Authorization** — per the government table (§17.3). Chartered or
+   certified companies raise the bar (§17.7).
+5. **Execution** — the chosen form (§17.5) is applied, compensation
+   is paid or bonded (§17.3), the seizure-risk index moves (§17.6),
+   theater fires, and the per-form cooldown starts
+   (`nationalization.cooldown-days.full: 30` · `partial: 20` ·
+   `receivership: 14` · `asset-only: 21` — replacing the single old
+   `nationalize-cooldown-days: 30`, which survives as the FULL value).
+
+### 17.3 Authorization + compensation — the 11 governments
+
+Compensation is a percentage of the §17.4 valuation, owed to the
+owner of record (the CEO; board stakes, where recorded, split pro
+rata and board seats extinguish). **Bonds** = the unpaid share is
+issued as state debt owed to the former owners, serviced from the
+faction treasury at the daily reset over `compensation.bond-days:
+20` equal installments; a missed installment is state debt default —
+the former owners gain a debt-buyout position against the *state's*
+assets per §8's logic applied upward, and the seizure-risk index
+gains +5 per default. A state that cannot service bonds should not
+issue them.
+
+| Government | Authorizer | Compensation (default) | Notes |
+|---|---|---|---|
+| **Fascist** | Leader decree | Book value (100% of valuation), paid **20% cash / 80% state bonds** | The corporatist seizure: total, legalistic, papered in bonds. Bare-decree ground available (§17.1). |
+| **Junta** | Officer-council decree (majority of officers) | **Token 10%**, cash | The regime takes; the receipt is a formality. Bare-decree ground available. |
+| **Collective** | Assembly (member) vote | **Conversion, no cash:** equity converts to co-op membership — former owners join as equal members, equity becomes their dividend stake | This IS collectivize (§7): the old collectivize vote is harmonized into this section as the Collective's FULL form. There is one mechanism, not two. |
+| **Republic** | Parliamentary (member) vote, majority | **Full market value, 100%, CASH ONLY** — no bonds, no token | Mandatory. If the treasury cannot cover it at execution, the case cannot execute FULL — drop to PARTIAL (still cash) or let it lapse. Rights cut both ways. |
+| **Monarchy** | Crown decree | Book value, cash **or crown bonds** (crown's choice at filing) | Personal: the crown's word is the bond's backing. |
+| **Feudal** | **The host lord**, for companies in his fiefs; the **crown** may nationalize only with the host lord's consent — or override him at a loyalty cost (lord gains a grievance; +10 extra seizure-risk; the lord's own companies gain a relocation bonus away) | Customary **50%** of valuation, paid by the nationalizing lord (crown override: crown pays 100% book — overriding your own lord is done properly or not at all) | Nationalization is a *fief* right first. The split right is the Feudal row's whole identity. |
+| **Theocracy** | Temple court judgment (leadership sits as the court; judgment is theater-posted) | Temple assessment, **50%** cash | **Cursed variant:** the god demands it — compensation is **absolution + token 10%**, and the judgment names the deity, not the law. |
+| **Technocracy** | Efficiency tribunal | Book value, cash | The state must **prove the efficiency case with data**: the tribunal compares the company's recorded performance (contract completion rate, upkeep discipline, director stats for NPC companies, NPCs §18.3) against the state/director projection. If the state cannot show it runs the company better, the case is **dismissed at authorization** (bond forfeited, FULL-form cooldown applies). The only government that can lose its own seizure on the merits. |
+| **Oligarchy** | — | — | **Cannot nationalize.** There is no sovereignty above money. The state's only routes are the market ones anyone has: debt buyout (§8) or an offered purchase at market price. Filing a case is not an available action. |
+| **Anarchist** | — | — | **No state, no case.** The available tools are social: boycott, and expulsion from territory by whoever holds the land claim-by-claim. |
+| **Warband** | War itself | **None (spoils)** | No process outside war. During a **declared war** against the company owner's faction, the warband may seize in-territory companies of enemy owners as spoils (the old instant path, §17.10) — no case, no freeze, no cure window, and no seizure-risk gain (it is already priced as war), but the victim faction's grievance stands in full and NPCs atrocity-adjacent consequences (worker flight, §17.7) still fire. Outside declared war a warband is just a faction with tribute — no seizure power. |
+
+The climate gate still applies on top of the table: where the HQ
+territory's climate has `seizures-allowed: false`, cases may be filed
+only on the debt-default or espionage grounds, and only with the
+Republic compensation rule (full market cash) regardless of the
+acting government's row — some jurisdictions' firms are *nearly*
+unseizable (cf. NPCs §18.5, the Republic "licensed firm"), and
+"nearly" is now a defined term instead of a flavor word.
+
+### 17.4 Valuation — what a company is worth, shown before anyone confirms
+
+```
+value = treasury × valuation.treasury-weight (1.0)
+      + HQ claim × valuation.claim-book-hq (250)
+      + operations claims × valuation.claim-book-ops (100)
+      + company tier × valuation.tier-standing-per-tier (100)
+      + invested infrastructure × valuation.infra-depreciation (0.5)
+      − outstanding debt (face value, all creditors)
+```
+
+- **Treasury** counts the company's own bank only. Contract escrow
+  is excluded (§17.7) and tenancy deposits held by others are
+  excluded — the formula prices what the state actually gets.
+- **Invested infrastructure** is the cumulative invested total
+  recorded per concession (NPCs §24.7 — roads/tunnels/subways the
+  company built or upgraded), depreciated at the config weight.
+  A company that built the region's roads is worth more, and costs
+  more to take. That is deliberate.
+- The valuation readout — every line item — is displayed in the
+  case file (§17.8) at filing and again at the execution confirm.
+  Nobody signs a seizure they haven't seen priced.
+
+### 17.5 The four forms (chosen at filing, confirmed at authorization)
+
+**(a) FULL — state enterprise.** Ownership transfers to the faction.
+The company **keeps operating**: same claims, same contracts, same
+crew. If no player appointee is named, the NPC director runs it
+(NPCs §18.3 cycle, state-enterprise conversion — the director's
+employer becomes the state; its founding-loan debt, if any, is now
+owed to its owner and is written into the enterprise's books as an
+internal account). NPC workers keep their jobs and wages without a
+gap — a FULL seizure that starves the workforce is a botched seizure
+and the migration system will say so (§17.7). Former owners are
+compensated per §17.3. The old behavior — treasury dumped into the
+faction treasury, company disbanded — is abolished: the treasury
+stays in the company as operating capital. The state gains an
+enterprise and its future profits, not a one-time loot pile.
+
+**(b) PARTIAL — controlling stake.** The state levies a percentage
+(`nationalization.partial-stake-percent: 51` default — control is
+the point; a minority stake is a purchase, not a case) of the
+company's equity for the same % of the compensation row. The
+company continues under its CEO, but the state takes: a board seat
+(state appointee), a profit share equal to its stake (paid at each
+payday from profits, after wages), and veto over HQ relocation and
+dissolution while the stake is held. Owners keep the rest and keep
+operating. A PARTIAL case may later **escalate** to FULL via a new
+case citing the original ground (cure window halved — the facts
+were already litigated) or settle back: the state may sell its
+stake back at valuation (a privatization — same GUI, reversed).
+
+**(c) RECEIVERSHIP — temporary stewardship.** For debt and
+emergency grounds. A state appointee (or the NPC director) runs the
+company for up to `nationalization.receivership-days: 30`: profits
+service the debt/costs first, wages are protected (the freeze rules
+apply to the receiver too — receivership is not a looting license),
+expansion is frozen, and the owners' powers suspend. If the exit
+targets are met (debt cleared, audit passed, upkeep current) the
+company **returns to its owners**, stake-free. If they fail, the
+state may convert to FULL with a fresh authorization under §17.3 —
+at the valuation **as of the original filing**, so a receiver
+cannot run a company into the ground and buy it cheap with the
+state's own mismanagement.
+
+**(d) ASSET-ONLY — the punishment form.** The in-territory treasury
+share and in-territory claims are seized (compensated per §17.3 at
+the asset share of valuation); the **charter survives**. The company
+lives, may relocate its HQ, and keeps everything outside the
+territory. Used when the state wants a company *out and hurt*, not
+owned — and priced accordingly in seizure risk (§17.6): it is the
+form most likely to be pure spite, so it is not the cheap one.
+
+### 17.6 Consequences — seizure risk, the price of the tool
+
+Every executed case moves the acting faction's **seizure-risk
+index** (0–100, per-faction, decays `seizure-risk.decay-per-week: 5`
+points/week, shown in `/f info` and the /company climate view —
+every company can see exactly how dangerous every state is):
+
+```
+gain = form base × compensation generosity multiplier
+  form base:  FULL 30 · ASSET-ONLY 20 · PARTIAL 15 · RECEIVERSHIP 8
+  generosity: full market cash ×0.15 · conversion (Collective) ×0.3
+              book cash ×0.4 · bonds ×0.6 · token ×0.85 · none ×1.0
+  route cases: §17.9 multiplier applies on top
+```
+
+While the index is elevated, the world reprices the state:
+
+- **Risk premium:** companies charge the state `seizure-risk.
+  premium-percent-per-10: 5`% more per full 10 index points on
+  state contracts (applied to state postings' expected bids /
+  NPC director pricing; player companies see the index in the
+  posting and price it themselves).
+- **Fewer charters:** NPC company founding probability in the
+  faction falls `founding-penalty-percent-per-10: 2`% per 10 points
+  (cap −50%) — entrepreneurs do not incorporate under hungry states.
+- **Flight:** NPC company relocation rolls (NPCs §22) gain
+  `relocation-bonus-per-point: 0.5`% per index point toward leaving,
+  and NPC directors weigh the index in stay/leave decisions.
+- **Grievances:** other factions gain a grievance flag against the
+  seizing faction when its index crosses 50, and a second at 75
+  (once per crossing per faction — being *known* as a seizer is a
+  diplomatic fact).
+- **Bond credibility:** a state in bond default (§17.3) cannot file
+  a new case until the default is cured. Serial seizers who don't
+  pay stop getting to seize.
+
+The design intent, stated plainly: nationalization is a real tool
+with a real bill attached. A Republic that pays full price barely
+moves the needle (×0.15); a state that takes at token prices pays
+for years in premiums, flight, and empty charter applications.
+
+### 17.7 Defenses — what the state cannot touch
+
+- **ESCROW IS SACRED (hard rule, no exceptions, no government
+  overrides it):** funds held in contract-board escrow (§6) are not
+  company assets. They are never frozen, never counted in valuation,
+  never seized, in any form, ever. A state that could steal escrow
+  would kill the contract economy the same week; the plugin treats
+  escrow as a separate ledger the case system cannot address.
+- **Chartered / certified status raises the bar:** a chartered
+  (Fascist/Monarchy), certified (Technocracy), blessed (Theocracy)
+  or monopoly-holding target requires one extra authorization step
+  (the §17.3 authorizer must confirm twice, in separate sessions at
+  least `nationalization.chartered-confirm-hours: 24` apart) and
+  gains +2 cure-window days. Status is protection; that is what it
+  was always for.
+- **Foreign-HQ companies:** a company whose HQ sits under another
+  government exposes only its in-territory assets to the acting
+  state — ASSET-ONLY and RECEIVERSHIP (of local operations) are the
+  only available forms. FULL/PARTIAL against a charter the state
+  did not grant do not exist.
+- **Player companies always get the full process.** No government,
+  no ground, no form shortens a player company's cure window or
+  skips its authorization. There is no instant path against a
+  player. (The Warband spoils exception is war, §17.3, and is
+  labeled as such everywhere it appears.)
+- **NPC companies get the abbreviated process** (cure window 2 days,
+  the director auto-cures if it can pay, no negotiation theater) —
+  they are simpler legal persons. But their **workers are not
+  simpler**: a FULL or ASSET-ONLY seizure of a local employer with
+  no compensation paid to owners still lands on the workforce —
+  the company's citizens read it as the state taking their jobs'
+  house, and a no-compensation seizure adds `nationalization.
+  dread-on-uncompensated-seizure: 1` Dread stack to the acting
+  faction (NPCs §13.2) and an immediate migration roll for its crew
+  (NPCs §22) at the standard rates. Mishandle the seizure and the
+  state inherits an empty building.
+
+### 17.8 GUI — the case file
+
+Under `/company` → State Actions → **Nationalization**, a case file
+screen (the §13A/§16 GUI mandate applies in full; commands mirror
+under `/company gov nationalize …`):
+
+- **Open a case:** target picker → **grounds picker**, each ground
+  showing its evidence summary live (debt amount + days, attributed
+  espionage events, missed collections, failed contracts) — a
+  ground with no evidence is greyed out, not hidden → **form
+  picker** → **valuation readout** (§17.4, line by line) →
+  **compensation table for your government** (what the owners get,
+  what the state owes, bond schedule if any) → seizure-risk
+  projection (current index → post-case index, and what that costs
+  in premium %) → informed confirm (typed risk summary, house rule).
+- **Case tracker:** filed → frozen → cure window (countdown, cure /
+  appeal / settlement / relocation status as they happen) →
+  authorization (pending / granted / dismissed, tribunal data for
+  Technocracy) → executed (form applied, compensation ledger) —
+  visible to the acting leadership AND the target company's CEO/
+  board, in real time. A case is a public legal object, not a
+  surprise.
+- **Route cases** add the route tab of §17.9.
+
+### 17.9 Route nationalization (Tyler, 2026-11-27)
+
+Routes — roads, bridges, tunnels, subways, and their concessions,
+toll/fare rights, waystations and gatehouses (NPCs §24.5–24.8) — can
+be nationalized under this same case system, with one precondition
+companies don't have and negatives companies don't cause.
+
+**The control precondition (no control, no case).** A faction may
+open a route case only if it **actually controls** the route by at
+least one provable basis — wanting a route is not a ground:
+
+- **(a) TERRITORY:** a majority (>50%) of the route's segments lie
+  in or through the faction's claimed land (segment midpoint rule,
+  NPCs §24.6).
+- **(b) SECURITY:** the faction provides the route's security — its
+  guard NPCs/members staff a majority of the route's
+  waystations, gatehouses and escort posts. Security provision is
+  tracked per segment (who staffs the posts is a recorded fact), and
+  it is a real role: an operator may be *paying* the faction a
+  security fee for exactly this staffing. The state that guards a
+  road it doesn't own has standing over it; that is the deal it
+  signed.
+- **(c) COMPANY:** the faction controls the concession-holding
+  company — it is a state enterprise (§17.5a), the faction holds a
+  controlling stake (§17.5b), or the company is HQ-tenant in the
+  faction's territory **and** holds its charter from that faction.
+
+The case file's route tab shows all three percentages/bases with
+their segment evidence before filing is enabled (`RouteControlMath`
+— segment majorities are pure logic, unit-tested). If no basis
+holds, the route simply does not appear as a target.
+
+**Route grounds** (evidence rules as §17.1): war-emergency critical
+link · **toll/fare abuse** — charging above the grade-adjusted fare
+cap (NPCs §24.6 ladder: cap × grade factor) for ≥ `route.
+fare-abuse-days: 3` days: *gouging on a ruined road is the named
+abuse* · **maintenance default** — grade below `route.grade-floor:
+0.4` for ≥ `route.maintenance-default-days: 7` days while toll
+income was collected · **security failure** — ≥ `route.security-
+loss-events: 3` caravan cargo-loss events in `route.security-loss-
+window-days: 14` on segments the operator was paid to secure ·
+**abandonment** — concession holder dissolved, or no maintenance
+payments for ≥14 days.
+
+**Process deltas:** the freeze applies to **toll/fare revenue** —
+100% of route income diverts to a case escrow while the case is
+open (released to the operator on dismissal/cure, applied per the
+form on execution) — the concession company itself is not frozen
+unless a company case also runs. The cure window is the operator's
+chance to **repair to grade, bring fares into compliance, and
+resume maintenance**, with the repair bill shown in the case file.
+Authorization and compensation follow §17.3 unchanged.
+
+**Route forms:**
+- **(a) FULL concession seizure:** the state operates the route —
+  NPC crews maintain it, tolls/fares flow to the faction treasury,
+  and the operator is compensated on the **invested book value**
+  (cumulative invested total, NPCs §24.7, at the §17.4 infra
+  depreciation weight) per the §17.3 government table, bonds
+  allowed. Transit agreements the route held are reviewed by the
+  new owner (kept, renegotiated, or allowed to lapse at their
+  notice terms — never silently voided mid-term except by war).
+- **(b) RECEIVERSHIP (the disgrace form):** the state maintains the
+  route and collects its tolls **until grade is restored to
+  `route.receivership-target-grade: 0.8` and the recovery target —
+  repair cost + `route.receivership-admin-percent: 10`% — is
+  recovered from toll income**; then the concession **returns** to
+  its operator. Toll revenue above the target at handback is the
+  operator's. "Your road is a disgrace, we're fixing it, and you're
+  paying" — the operator keeps the asset and loses face and a
+  season of income.
+- **(c) SECURITY TAKEOVER (lightest):** available when the ground
+  is security failure alone. State guards replace operator security
+  at the waystations/gatehouses; the operator keeps the concession
+  and its tolls **minus a state security fee** (`route.security-
+  fee-percent: 20`% of route revenue) for as long as the state
+  staffs the posts. Ends by operator petition once its own security
+  is demonstrably staffed for `route.security-restore-days: 7`
+  straight days.
+
+**The negatives (structural, named, and heavier than companies):**
+1. **Infrastructure seizure risk.** A route case moves the §17.6
+   index by the form gain × `seizure-risk.route-multiplier: 1.5`.
+   While the index is ≥ `seizure-risk.infra-freeze-threshold: 40`:
+   NPC companies **do not bid** on the faction's infrastructure
+   requests/commissions at all, player companies see the seizure
+   flag and the index on every such posting, and corridor partners'
+   transport panels surface a one-click decline on the faction's
+   extension requests. *Nobody builds roads for a state that steals
+   roads* — this is the sentence the mechanic exists to make true.
+2. **Network isolation.** On execution, every faction holding a
+   transit agreement or corridor with the seizing faction gets an
+   auto-flagged prompt in its transport panel to suspend it.
+   Independently, caravan and migration routing (NPCs §22, §24.5)
+   applies a **political-risk penalty** to routes owned by factions
+   whose index exceeds `seizure-risk.routing-penalty-start: 25`:
+   −`routing-penalty-percent-per-point: 1`% routing weight per
+   point above the start, cap −40%. Traffic reroutes around
+   dangerous states, so **a seized route's real toll income
+   typically drops below the projection** — and the case file shows
+   this honestly: projected income in the GUI is haircut by the
+   penalty before anyone confirms.
+3. **Foreign routes are international incidents.** Seizing segments
+   owned by another faction (or its companies) **without a declared
+   war** is an act of aggression: automatic grievance + a recorded
+   **war justification** for the victim faction, and the victim's
+   allies react per Factions kinship/alliance rules (transit
+   suspensions, grievance sharing). During a declared war the same
+   seizure is **spoils**: no case needed, no index gain — and the
+   victim's grievance stands anyway.
+4. **The upkeep is yours now.** Maintenance burden and public grade
+   accountability transfer with the concession. A state that seizes
+   a road and lets it rot wears exactly that, labeled STATE, on the
+   public best-roads board (NPCs §24.5). Seizure is adopting the
+   asset, not looting it.
+5. **Compensation/bond debt** applies per §17.3 whenever a
+   compensated form is used — route seizures are how states go into
+   bond debt over a bridge.
+
+**Interlocks:** a nationalized company's concessions transfer with
+the company (§17.5a) — the new state owner inherits both the routes
+and their §17.9 exposure; a route receivership does not touch the
+operator company's other assets; security-takeover staffing counts
+toward the (b) control basis for any *future* case, which both
+sides can see coming in the route tab — hiring a faction to guard
+your road is handing it standing over your road, and the GUI says
+so at the contract's signing screen.
+
+### 17.10 Worked examples (the math, on the table)
+
+**A mid-size company.** Treasury 1,800 · HQ claim + 11 operations
+claims · tier 3 · invested infrastructure 600 · debt: 500 owed to
+the state, 7+ days past due (ground: debt default, evidenced by the
+§8 ledger).
+Valuation (§17.4): 1,800 + (250 + 11×100 = 1,350) + (3×100 = 300)
++ (600 × 0.5 = 300) − 500 = **3,250**.
+
+- **Fascist state, FULL, bonds (its §17.3 row):** owners receive
+  20% cash now = **650** from the faction treasury, plus **2,600 in
+  state bonds** = 130/day for 20 days, serviced at the reset; the
+  state owes 3,250 total and gains a going enterprise whose 1,800
+  treasury **stays in the company** as operating capital. The 500
+  state debt is extinguished into the settlement (the state does not
+  pay itself). Seizure risk: FULL 30 × bonds 0.6 = **+18** → index
+  18: one full 10-point band of premium (+5% on state contracts),
+  NPC founding −2%, relocation bonus +9% — decaying at 5/week, gone
+  in ~3.5 weeks. A working seizure, priced like one.
+- **Republic, FULL, full compensation (its §17.3 row):** the vote
+  passes, and the state pays **3,250 cash at execution** — if the
+  treasury holds only 2,900, FULL cannot execute; the Republic
+  drops to PARTIAL (51% × 3,250 = 1,658 cash for a controlling
+  stake) or lets the case lapse. Seizure risk: 30 × 0.15 = **+5**
+  (rounded) — below the first premium band; the Republic's
+  certainty premium is preserved *because* it paid. Owners walk
+  away whole, in cash, the same day.
+- **The same company, Junta, token:** 325 cash, index 30 × 0.85 =
+  **+26** — two premium bands, founding −4%, and every NPC director
+  on the server re-prices the Junta that week. The decree was free.
+  The reputation was not.
+
+**A decayed, gouging toll bridge (route receivership, §17.9).**
+10 segments; grade **0.3**; bridge fare cap at grade 1.0 is 15
+(`fares.cap-road: 10` × bridge 1.5×), so the lawful fare at grade
+0.3 is 15 × (0.25 + 0.75×0.3) ≈ **7** — the operator charges **15**
+(fare abuse, 5 days) and has let grade sit below the 0.4 floor for
+9 days while collecting ~38/day (maintenance default). Control:
+6 of 10 segment midpoints in the acting faction's land =
+**territory 60%** ✓ (security staffing 30% — not needed, one basis
+suffices). Case filed; toll revenue escrows. Repair bill to grade
+0.8: **420**; recovery target = 420 × 1.10 = **462**. The state
+resets the fare to the lawful 7, projects 30/day gross, haircuts
+10% for case publicity (the §17.9 routing penalty has not engaged —
+receivership gain is only 8 × 1.5 = +12 index, below the 25 start)
+→ ~27/day, less 5/day maintenance = **~22/day net → ≈21 days** of
+receivership, then the bridge **returns** to its operator, who
+kept the asset and lost three weeks of income and all of his face.
+Had he cured inside the window — repaired and repriced himself —
+the case dismisses and the state's filing bond (5% of the bridge's
+900 invested book = **45**) pays out to *him* for his trouble.
+
+### 17.11 Implementation note (design only — no code in this section)
+
+- `CompanyManager.nationalize` (the live instant path) is replaced
+  by a **case manager** (case store: target, ground + evidence
+  snapshot, form, valuation snapshot, stage, deadlines, bond
+  escrow, compensation ledger) driving §17.2's stages off the daily
+  reset + GUI actions. The old method survives as exactly two
+  callers: the Warband war-spoils execution and an admin override —
+  both logged as such. `CompanyEvents.nationalized` gains the case
+  lifecycle events; the old single event maps to case-executed.
+- **Migration of live behavior:** the `government-actions.
+  nationalize-cooldown-days: 30` key becomes `nationalization.
+  cooldown-days.full: 30` (value carried over); the climate
+  `seizures-allowed` flag keeps its meaning and gains the §17.3
+  Republic-compensation override for debt/espionage grounds. No
+  live company has been nationalized under the old path in a way
+  that needs data migration; if one ever is, its record is a closed
+  disbandment and stays closed.
+- **Phased build order:** (A) case store + grounds/evidence +
+  process stages + FULL/PARTIAL for player companies, Fascist/
+  Monarchy/Republic/Junta rows live, seizure-risk index stored and
+  displayed (effects wired for premium + grievance only). (B)
+  RECEIVERSHIP + ASSET-ONLY, remaining government rows (Feudal
+  split right, Theocracy court, Technocracy tribunal data check,
+  Collective conversion = the collectivize merge), bonds servicing,
+  founding/relocation effects. (C) NPC-company abbreviated process
+  + state-enterprise director conversion + Dread/migration hooks.
+  (D) Route nationalization (§17.9) — depends on NPCs Phase 8
+  transport existing (concessions, per-segment security staffing,
+  invested totals), including `RouteControlMath` and the routing
+  political-risk penalty.
+
+## 18. Banking & loans (Tyler, 2026-11-27)
+
+**BUILT 2026-11-27 as ArgutusCompanies 1.1.0 (staged, not yet
+deployed — see BUILD_LOG.md Phase 10).** Phases A–D of §18.15 shipped
+in one build. This chapter is the locked design the build follows.
+It exists because the rest of the stack
+already speaks debt without defining it: §17.4's valuation subtracts
+"outstanding debt (face value, all creditors)," §8 runs a takeover
+market in debt, and NPC companies are born owing a founding loan
+(NPCs §18.2). This chapter defines the instrument all three mean.
+
+### 18.1 The bank
+
+- **Banking is a company industry** (§5) with a charter gate: a
+  company declares industry **banking** and must hold a banking
+  charter from its HQ-territory faction, under the §7 climate —
+  Fascist/Monarchy/Theocracy charter or license as per their rows;
+  Republic charters by law (fixed criteria, no discretion);
+  Technocracy charters on audit pass; Oligarchy charters on fee;
+  Collective charters co-op banks only; Warband takes its cut and
+  asks nothing; Anarchist — no charter exists to need: anyone may
+  lend, and nobody's charter protects them either.
+- **Capital requirement:** a bank must hold minimum equity in its
+  own treasury before it may lend (`banking.min-capital: 2000`,
+  design default). Equity = treasury minus deposit liabilities
+  (§18.7) minus outstanding loan principal is NOT subtracted —
+  loans are assets; equity is what the bank's owners actually own.
+- A bank is a normal company in every other respect: board,
+  pushout (§4), strikes (§9), espionage (§10), nationalization
+  target (§17 — a seized bank's loan book is an asset in §17.4's
+  valuation at face, and its deposit liabilities transfer with it;
+  the state inherits the depositors, not just the vault).
+- **NPC banks and player banks live under identical law** — same
+  caps, same ladder, same courts (§18.11).
+
+### 18.2 The money question — banking creates nothing
+
+Stated head-on, because every other Argutus system is audited on it:
+
+- **Origination is a transfer.** A loan moves money bank treasury →
+  borrower (Vault/DivinityEconomy rails, §1). No balance is minted
+  at any step of this chapter. A bank can only lend money it
+  actually holds: its equity plus the lendable share of deposits
+  (§18.7). There is no fractional creation — the lendable-share
+  rule rations existing money, it does not multiply it.
+- **Interest is a transfer too.** Interest is paid out of the
+  borrower's future earnings — wages, contract pay, market sales,
+  taxes. System-wide, interest moves money from borrowers to
+  lenders; it does not grow the supply. The honest risk is
+  *concentration*, not inflation: a successful bank accumulates.
+  Tyler ruled (R9, 2026-11-27): there is NO concentration lever
+  — the balance audit gets no loan-book cap and no tier limit;
+  a rich bank is a bank that won. Concentration is answered by
+  the sinks below and by competition, never by capping success.
+- **The sinks that balance the book:** origination fee
+  (`banking.origination-fee-percent: 1`, burned — paid to no one);
+  late penalties are split, half to the lender, half burned
+  (`banking.penalty-burn-share: 0.5`); charter renewal and the
+  §7 government tax/tithe rows apply to banks as to any company.
+  Default write-offs (§18.6) destroy the *claim*, not currency —
+  the money left at origination and stays in the world with
+  whoever the borrower paid it to; the bank's loss is real and
+  lands on its equity.
+- **Explicitly flagged faucet — none in this chapter.** If
+  DivinityEconomy's market injects currency elsewhere, that is
+  Core/market territory and the closing audit's problem; banking
+  adds zero faucets and this section is the citation for that.
+
+### 18.3 Loans — the instrument
+
+A loan is a record: **creditor** (bank, company, faction, or
+player-lender under §18.10's Anarchist row), **borrower** (player,
+company, or faction — §18.8 for sovereigns; citizens in §18.11),
+**principal**, **rate**, **term in days**, **collateral** (§18.4),
+**purpose tag** (free text, shown in the credit record).
+
+- **Rate shape:** a per-day rate over the term, quoted and locked
+  at signing as a single total: `total owed = principal × (1 +
+  rate-per-day × term-days)`, repaid in equal daily installments
+  (§18.5). No compounding, no variable rates, no balloon payments —
+  the borrower sees the full price on the confirmation screen
+  before signing, in the §17.8 spirit: nobody signs a loan they
+  haven't seen priced.
+- **Origination flow:** borrower applies (GUI or command, §18.12)
+  → bank (CEO/board, or its director, §18.11) approves, counters,
+  or declines → borrower confirms the priced terms → collateral is
+  escrowed (§18.4) → principal transfers. Declines and counters are
+  recorded nowhere public; only signed loans touch the credit
+  record (§18.6).
+- **Who may borrow:** any player personally; any company through
+  its CEO/board; any faction through its leadership (§18.8).
+  Personal loans to players are capped lower than company loans
+  (`banking.personal.max-principal` vs `banking.company.
+  max-principal`, design defaults) — a person is not a treasury.
+- **Prepayment** is always allowed, in full or part, from the loan
+  panel: remaining installments shrink, interest is charged only
+  on days elapsed (the locked total is recomputed pro-rata — the
+  borrower never pays interest on time they didn't use).
+- **Refinancing / loan sales:** a bank may sell a performing loan
+  to another bank at face or discount — the borrower is notified,
+  terms never change. This is the credit-side mirror of §8's debt
+  buyout, and the two markets read the same ledger (§18.14).
+
+### 18.4 Collateral — pledged, escrowed, court-executed
+
+- **Collateral types:** (a) **claims** — named company or faction
+  claims pledged by ID; (b) **items** — physical items deposited
+  into a collateral vault at the bank's HQ (a real chest, §12
+  storage pattern); (c) **equity** — a recorded percentage stake
+  in the borrowing company (the §17.5(b) stake machinery, held by
+  the lender instead of the state). A defaulted equity pledge
+  carries teeth (Tyler's ruling R11, 2026-11-27): on default and
+  a Justice execution order, the creditor may exercise the
+  pledged stake to trigger a §4 pushout and install the CEO —
+  the stake is control-in-waiting, not a passive holding;
+  (d) **revenue pledge** — sovereigns only (§18.8).
+- **ESCROW IS SACRED applies in full (§17.7):** contract-board
+  escrow (§6) can never be pledged, counted, or touched. Item
+  collateral is the borrower's own property in a vault — a
+  different thing from contract escrow, and the distinction is
+  enforced in the data model, not by convention.
+- **No self-help.** A bank NEVER seizes anything on its own
+  authority — not even contracted collateral. On default (§18.6)
+  the bank files in Justice and collateral executes **only on a
+  court order** (Justice §J8 enforcement). Where the signed terms
+  and the default are both unambiguous, Justice issues the order
+  on a fast track (no trial on liability — the contract is the
+  evidence), but the order is still Justice's. A bank that takes
+  collateral without an order has committed a taking, and the
+  borrower has a Justice case of their own. Companies hold and
+  lend; courts dispose — the §J13 corrections rule, generalized:
+  **companies never sentence, and banks never execute.**
+- Item collateral sits in the vault for the loan's life plus the
+  default window; on repayment it is released to the borrower
+  automatically at the next daily cycle.
+
+### 18.5 Servicing — the daily cycle does the work
+
+No chores. Servicing rides the 04:00 daily reset, on the same
+rails as payday wages (§12) and the NPC director cycle (NPCs
+§18.3, PAY_WAGES first):
+
+1. **Draw:** each active loan's daily installment auto-draws from
+   the borrower's Vault balance (player), company treasury, or
+   faction treasury. Draw order within a treasury: wages and
+   upkeep first (existing priorities stand), then loan service —
+   a loan never starves a payroll into a strike the lender caused.
+2. **Shortfall:** if the draw fails or partially pays, the loan
+   enters the missed-payment ladder (§18.6) — automatically, with
+   a notice to both parties. Nobody files paperwork to start the
+   ladder; the cycle starts it.
+3. **Completion:** final installment drawn → loan closes, a
+   completion entry lands on the borrower's credit record,
+   collateral releases (§18.4).
+
+### 18.6 The ladder — grace, penalty, default
+
+```
+missed payment
+  → GRACE (banking.grace-days: 3) — no penalty; notices only.
+    The borrower can cure in full from the loan panel at any time.
+  → PENALTY (banking.penalty-days: 7) — penalty accrues daily on
+    the missed amount (banking.penalty-rate-per-day, under the
+    §18.10 caps); the loan shows DELINQUENT on the credit record.
+    Cure = missed amounts + accrued penalty.
+  → DEFAULT — the loan is declared in default at the next cycle:
+    • a Justice case opens automatically (bank as claimant);
+    • collateral execution is filed (§18.4 — court order required);
+    • the borrower's credit record takes a DEFAULT entry (§18.14);
+    • the unpaid balance becomes §8-tradable debt: any company or
+      the landlord faction may buy it at face (or at the discount
+      the bank offers) and step into the creditor's shoes —
+      including the Justice case and the collateral claim;
+    • unsecured shortfall (balance minus executed collateral) is
+      written off against the bank's equity at case close. The
+      borrower still owes it on the credit record — a future
+      lender sees it — but no mechanic collects it further unless
+      the debt is bought.
+```
+
+- **Company borrowers** in default also enter §8's debt state
+  (claims frozen, industry bonus off) until the Justice case
+  closes or the debt is cured/bought — §8 and this chapter share
+  one debt state, never two parallel ones.
+- **Player borrowers** in default: no imprisonment for debt —
+  Justice's remedy is the collateral, the record, and wage-side
+  garnishment on court order. **A server-wide floor stands under
+  every faction's law** (Tyler's ruling R10, 2026-11-27): the
+  DEFAULT credit entry and the server-wide credit lockout apply
+  everywhere, Republics included, and court-ordered garnishment
+  runs at no less than `banking.floor.garnishment-share: 0.10`
+  of wages (DESIGN DEFAULT); a faction's law code may be
+  HARSHER than the floor, never softer — with one carve-out:
+  **a Republic may forbid debt garnishment entirely** under its
+  law code/constitution, zeroing the garnishment component
+  only; the record and the lockout still bind it. (Ruling
+  history: R10 floor, 20:46 → Republic carve-out restored,
+  20:54, both Tyler.) Bad decisions carry real consequences on
+  every square of the map — in a Republic, they land as the
+  record and the lockout, not the wage.
+
+### 18.7 Deposits — yes, with a reserve and a freeze, not a promise
+
+**Decision: deposits exist.** A banking chapter without deposits
+is a pawnshop chapter — the bank's lendable funds would be only
+its owners' equity, credit would be scarce and dear, and players
+would keep their money in personal Vault balances where it does
+nothing. Deposits are what make a bank a server institution
+instead of a rich player's side business. They are designed as
+**liabilities, not escrow** — and the difference is told to the
+depositor on the deposit screen, in plain text.
+
+- Any player, company, or faction may hold a **deposit account**
+  at a bank. Deposits earn a deposit rate set by the bank (may be
+  zero), paid from the bank's earnings at the daily cycle — a
+  transfer, per §18.2.
+- **Reserve rule:** a bank must hold liquid funds ≥
+  `banking.reserve-fraction: 0.40` of total deposits at every
+  daily cycle. Lendable funds = equity + deposits × (1 −
+  reserve-fraction). The cycle enforces it: a bank below reserve
+  after draws may originate nothing until it recovers.
+- **Withdrawals** are on demand, in person at the bank's panel
+  (GUI/command) — no daily chore, withdrawal is an action, not a
+  schedule.
+- **The run:** if withdrawal demand in a cycle exceeds liquid
+  funds, the bank enters **liquidity freeze**: withdrawals queue
+  in request order and pay out pro-rata at each daily cycle as
+  loans service and assets liquidate; new lending halts; the
+  freeze is a public event (gazette + bridge, §11 theater — a
+  bank run is a server story). Depositors are paid in order from
+  real money as it returns; nobody's deposit is silently deleted,
+  and the bank's owners' equity absorbs losses before depositors
+  take any (§18.6 write-off order applies to the bank itself).
+- **No deposit insurance by default.** A chartering faction MAY
+  guarantee its chartered banks' deposits from its treasury
+  (a charter term, shown on the bank's climate page) — a state
+  that guarantees banks owns their risk, and a guarantee call is
+  a treasury event, not a print. (Tyler's ruling R8, 2026-11-27:
+  confirmed — realistic opt-in only; no server-level guarantee
+  exists.)
+
+### 18.8 Sovereign borrowing — war loans and the limits of remedy
+
+Factions borrow as factions: leadership signs, the faction
+treasury services (§18.5), the purpose tag usually says *war*.
+
+- **War loans are ordinary loans with an extraordinary debtor.**
+  Nothing in Crown changes: borrowing does not reduce war
+  exhaustion (Crown §C3 accrues on casualties, occupation, and
+  time — money is not an input, cited not re-implemented), and a
+  loan cannot buy legitimacy (Crown §C4's no-grind invariant).
+  What money buys is *stuff* — mercenaries (NPCs §29), contracts,
+  supplies — and the exhaustion bill for using them arrives as
+  always.
+- **Collateral from a sovereign** is limited to what a court could
+  actually execute: named operations claims, item collateral, and
+  **revenue pledges** — a contracted percentage of a named income
+  stream (market tax share, contract income) routed to the
+  creditor at the daily cycle until the loan closes. The
+  capital/HQ claim is unpledgeable BY DEFAULT — but the floor is
+  the faction's to waive (Tyler's ruling R12, 2026-11-27): by a
+  formal waiver act — a leadership act recorded on the faction's
+  credit record and in the Annals, per-loan and irrevocable for
+  that loan's life — a desperate faction may pledge its capital
+  claim in exchange for a lower rate, and a court may then
+  execute against it like any other pledged claim. A faction
+  still cannot pledge its existence: no collateral reaches
+  leadership, membership, or the faction's charter, waiver or no.
+- **Sovereign default** — designed honestly: the creditor cannot
+  foreclose a state. Remedies, in full: (1) execution against the
+  *contracted* collateral only, via Justice order (§18.4); (2) a
+  **Crown legitimacy ledger event** — default is recorded as a
+  cause in the faction's legitimacy derivation (Crown §C4: the
+  ledger is the only door, and this chapter posts an event to it;
+  it adds no legitimacy API and touches no score directly);
+  (3) a **grievance flag** for the creditor's faction, if any;
+  (4) the credit record (§18.14) — a defaulting faction is locked
+  out of new credit server-wide until the default is cured or
+  settled, the mirror of §17.6's bond-default rule (a state in
+  bond default cannot file §17 cases; a state in loan default
+  cannot sign new loans — the two defaults also read each other:
+  either one blocks both doors while it stands);
+  (5) settlement — the creditor may accept restructured terms
+  (longer term, revenue pledge added) recorded as a cure, not a
+  completion, on the credit record.
+- A faction may also be a **creditor**: faction treasuries lend
+  (the NPC founding loan, §18.14, is exactly this), and a state
+  enterprise bank (§17.5(a)) lends under this chapter unchanged.
+
+### 18.9 Who may borrow — the Director rules
+
+The Director NEVER list (NPCs §25.7) forbids overspend, and
+borrowing is the one act that can look like spending money you
+don't have — so this chapter defines the line exactly, for both
+Directors:
+
+- **Overspend, defined:** borrowing is overspend if ANY of these
+  hold — (a) the loan's purpose is a NEVER-list act (war
+  origination, nationalization funding, government change,
+  purges); (b) total faction debt service after signing would
+  exceed `banking.director.max-debt-service-share: 0.25` of the
+  faction's trailing 7-day average daily income; (c) the faction
+  holds reserves above `banking.director.borrow-reserve-floor-days:
+  14` of operating costs (a Director with two weeks of reserves
+  does not borrow — it spends reserves); (d) the loan would fund
+  expansion (claims, foundings, projects) rather than operations.
+- **NPC-faction Director (NPCs §25):** may originate a loan ONLY
+  as a defensive bridge — payroll, food, or upkeep shortfall that
+  the daily cycle projects within `banking.director.bridge-horizon-
+  days: 3` — at or under the §18.10 caps, smallest sufficient
+  principal, shortest sufficient term. It services existing loans
+  in the normal cycle order (§18.5). It may never borrow to lend,
+  never borrow against another faction's collateral, and a bridge
+  loan that defaults is a Director-competence input (Crown §C4
+  reads it) — NPC Directors that default lose mandate confidence
+  exactly as the legitimacy inputs already provide.
+- **Player-faction Director (NPCs §25.7 mirror):** ADVISOR —
+  proposes loans in the daily briefing, signs nothing. STEWARD —
+  services existing loans (already inside standing orders) and
+  may CURE a delinquent loan from the treasury within its
+  per-action budget cap; originates nothing. VICEROY — may
+  originate within a leader-set **debt ceiling**
+  (`FactionDirectorMath.withinBudget` extended with a debt-
+  ceiling field: max total outstanding principal + max daily
+  service share, mirroring §18.9(b)); above the ceiling it
+  proposes and the leader one-click approves, exactly the
+  state-company pattern (§25.8). The leader may also set the
+  ceiling to zero — the default — making every loan a human
+  signature. Borrowing is enforced by the same absence-test
+  discipline as the NEVER list: the growth/step functions gain a
+  BORROW step only inside these gates, and tests assert no
+  mandate level can sign outside them.
+
+### 18.10 Usury — the government × faith matrix hook
+
+Interest is lawful commerce in some places, a capped utility in
+others, and a sin in a few. Two authorities speak, in this order:
+
+1. **Faith doctrine** — read from the state faith of the bank's
+   HQ-territory faction via the Faith API (doctrine hook:
+   `FaithDoctrine.usuryStance(faith)` returning PERMITTED /
+   CAPPED / FORBIDDEN, derived from tenets — the Wealth tenet
+   permits; the matrix is Faith's to populate, this chapter
+   defines only the hook and the three stances, cited not
+   re-implemented). FORBIDDEN means the *rate* is forced to 0:
+   lending remains legal — interest-free loans, origination fees
+   within cap, and collateral all still work — a bank under a
+   forbidding faith runs on fees and float, and knows it before
+   it charters there.
+2. **Government law** — applies within the faith's stance:
+   Republic sets the statutory cap by law (the config default
+   until a legislature moves it); Collective caps hardest and
+   may charter only co-op banks (§18.1); Oligarchy sets no cap
+   (the market is the law); Theocracy — faith governs entirely,
+   the government row is silent (the marriage-matrix precedent:
+   where the faith speaks, the state doesn't); Fascist charters
+   set the rate band as a charter term; Monarchy — the crown's
+   charter names the cap; Junta/Feudal/Warband — custom and the
+   strong enforce their own; Technocracy — the cap is whatever
+   the audit formula last published; Anarchist — no cap, no
+   enforcement, reputation is the only usury law.
+
+The effective cap for any loan = min(faith cap if CAPPED,
+government cap), rate 0 if faith FORBIDDEN — computed at signing
+by `BankMath.effectiveRateCap`, shown on the application screen.
+A loan signed lawfully stays lawful if the matrix later changes
+(no retroactive usury — the Justice no-retroactivity rule,
+§J-cited).
+
+### 18.11 NPC banks — the director lends
+
+An NPC company with the banking industry runs on the NPC company
+director cycle (NPCs §18.3) with a lending step added after
+DELIVER and before HIRE:
+
+- **LEND** — approve queued applications that pass the bank's
+  standing policy (collateralized, within caps, borrower credit
+  record clean or priced) while post-loan reserves stay above
+  `banking.npc.reserve-floor-days` of operating costs; decline
+  the rest silently (no record, §18.3).
+- **Citizen microloans:** citizens hold purses (NPCs money loop)
+  and may borrow small sums from an NPC bank in their faction —
+  purse-to-purse records on the same ledger, serviced from purse
+  income at the cycle, capped at `banking.citizen.max-principal`
+  (design default: a week's wages). A citizen default is a credit
+  entry and a migration-pressure input, never a Justice case —
+  courts are for amounts that matter (config floor). Player
+  banks may switch citizen microloans off; NPC banks run them —
+  citizens having a bank is part of what a town *is*.
+- NPC banks price by the same `BankMath` as player banks, take
+  deposits (§18.7), freeze in runs (§18.7), and default into
+  Justice (§18.6) identically. One law, two kinds of banker.
+
+### 18.12 Interface (Interface Law — GUI + text parity)
+
+**GUI — the `/company` hub gains a Bank page** (visible to banking
+companies; a Borrower page appears in `/company` for every company
+and in `/f` for faction leadership):
+
+- Bank page: vault overview (equity, deposits, reserve status,
+  lendable funds), loan book (paginated; per-loan state incl.
+  ladder stage), application queue (approve / counter / decline
+  with the priced terms shown before confirming), deposit ledger,
+  credit-record lookup.
+- Borrower page: my loans (state, next installment, cure/prepay
+  buttons with confirmation screens), apply flow (bank picker →
+  amount/term → collateral picker → priced confirmation screen —
+  the full total owed, §18.3, before signing), deposit accounts
+  (deposit / withdraw).
+- Destructive/irreversible actions (signing, collateral pledge,
+  default declaration override, debt sale) require confirmation
+  screens per §13A/§16. Long lists paginate. Amounts via chat
+  prompt from menu buttons, house pattern.
+
+**Text parity — every GUI flow exists as a command** under
+`/company bank`, with tab completion on every argument (banks,
+loans by ID, collateral claims/items):
+
+```
+/company bank open|vault|book|applications
+/company bank approve <app> | counter <app> <rate> <term> | decline <app>
+/company bank apply <bank> <amount> <days> [collateral ...]
+/company bank loans | loan <id> | prepay <id> <amount> | cure <id>
+/company bank deposit <bank> <amount> | withdraw <bank> <amount>
+/company bank sellloan <id> <buyer> <price> | credit <player|company|faction>
+/company bank admin … (console/RCON: force-state, audit, freeze/thaw)
+```
+
+Console/RCON reach everything, per §16; menu clicks and commands
+call the same service layer.
+
+### 18.13 Config (ALL values are DESIGN DEFAULTS — awaiting Tyler's ruling / the closing balance audit)
+
+```
+banking.min-capital: 2000            banking.grace-days: 3
+banking.reserve-fraction: 0.40       banking.penalty-days: 7
+banking.origination-fee-percent: 1   banking.penalty-rate-per-day: 0.01
+banking.penalty-burn-share: 0.5      banking.rate-cap-per-day: 0.01
+banking.personal.max-principal: 1000 banking.company.max-principal: 20000
+banking.citizen.max-principal: 150   banking.max-term-days: 90
+banking.director.max-debt-service-share: 0.25
+banking.director.borrow-reserve-floor-days: 14
+banking.director.bridge-horizon-days: 3
+banking.npc.reserve-floor-days: 14
+banking.floor.garnishment-share: 0.10
+banking.founding-loan-rate-per-day: 0.0005
+banking.founding-loan-term-days: 60
+```
+
+Interest caps especially are placeholders with a flag on them:
+`banking.rate-cap-per-day` is the number the balance audit should
+attack first, and no value in this block is Tyler-locked.
+
+### 18.14 What "debt" means — the ledger §17.4 reads
+
+This chapter's loan ledger is the single debt store for the whole
+stack:
+
+- **§17.4's "outstanding debt (face value, all creditors)"** =
+  the sum of active loan principals + accrued penalties + §8
+  arrears for the valued company, read from this ledger. §8
+  arrears register here as zero-rate, unsecured ledger entries
+  (creditor: the landlord faction) so valuation, buyout, and
+  default all read one book.
+- **The NPC founding loan (NPCs §18.2)** is a §18.3 loan with
+  creditor = the chartering faction treasury, rate =
+  `banking.founding-loan-rate-per-day: 0.0005` — a TOKEN rate
+  (Tyler's ruling R13, 2026-11-27): state seed money is still
+  existing taxed money (NPCs §18.2's own words), but the loan
+  services real installments from day one so the credit record
+  means something from a company's first day. Term =
+  `banking.founding-loan-term-days: 60`, unsecured. §17.5's
+  state-enterprise conversion ("founding-loan debt now owed to its
+  owner") is then a creditor rename on this ledger, nothing more.
+- **The credit record** lives on this ledger per borrower:
+  completions, cures, defaults, outstanding defaulted balances —
+  readable by any bank at application time (that visibility IS
+  the enforcement), by the borrower always, and in the Justice
+  records office (Justice §J9, cited). Records are permanent;
+  expungement follows Justice's rule (pardon/amnesty only, §J8).
+
+### 18.15 Implementation note (design only — no code in this section)
+
+- New pure math: `BankMath` (installment schedule, pro-rata
+  prepay recompute, effective rate cap, reserve/lendable
+  computation, ladder state machine, freeze pro-rata payout) —
+  unit-tested standalone like JusticeMath before any Bukkit
+  wiring. Loan store + deposit store in the Companies data layer;
+  servicing as a step in the existing daily-reset task, ordered
+  after wages/upkeep (§18.5). Justice hook = case filing on
+  default + collateral execution orders; Crown hook = legitimacy
+  event post on sovereign default; Faith hook = doctrine stance
+  read. MC Bridge theater: foundings of banks, defaults, freezes.
+- **Phased build order:** (A) loan ledger + origination/servicing/
+  ladder + personal & company loans + GUI/commands (player banks
+  only, no deposits). (B) deposits + reserve + freeze. (C)
+  sovereign loans + Crown/Justice hooks + Director borrowing
+  gates. (D) NPC banks + citizen microloans + loan-sale market.
+
+### 18.16 Open questions — RULING PASS 1 (Tyler, 2026-11-27)
+
+All six questions were ruled in Ruling Pass 1 (2026-11-27
+20:46 EST) and the chapter amended to match. Nothing here
+remains open.
+
+1. **Deposit insurance — RESOLVED (R8):** opt-in faction
+   charter guarantee only, exactly as §18.7 drafts it —
+   "realistic." No server-level guarantee exists.
+2. **Interest concentration — RESOLVED, NO (R9):** the audit
+   gets no lever — no loan-book caps, no tier limits. A rich
+   bank is a bank that won (§18.2 amended).
+3. **Garnishment — RESOLVED (R10):** a server-wide FLOOR
+   exists — DEFAULT record, server-wide credit lockout, and
+   court-ordered garnishment at no less than the floor share.
+   Faction law may be harsher, never softer (§18.6 amended).
+   **Carve-out restored (Tyler, 2026-11-27 20:54):** a
+   Republic may forbid debt garnishment entirely — only the
+   garnishment component may be zeroed, and only by a
+   Republic; the record and the lockout still apply
+   server-wide, Republics included (§18.6).
+4. **Shares as collateral — RESOLVED, YES (R11):** a defaulted
+   equity pledge CAN trigger a §4 pushout — on a Justice
+   execution order the creditor installs the CEO (§18.4
+   amended).
+5. **Sovereign immunity floor — RESOLVED (R12):** the
+   capital-claim floor is WAIVABLE by the faction, by a formal
+   recorded waiver act, per-loan, in exchange for a lower rate
+   (§18.8 amended).
+6. **Founding-loan rate — RESOLVED (R13):** a TOKEN rate
+   (`banking.founding-loan-rate-per-day: 0.0005`, DESIGN
+   DEFAULT) so the credit record has meaning from day one
+   (§18.14 amended).
 
 ## Provenance
 Designed in chat 2026-11-26/27 from the Armada #general-chat riffing
@@ -308,4 +1375,10 @@ borders. Dual membership (faction + company) per Gord's recommendation,
 accepted in the same conversation. Gord's additions, all accepted by
 Tyler 2026-11-27: contracts board, debt & hostile takeover, strikes,
 industry identity, emergent market warfare (no-build note), theater
-(BlueMap + bridge announcements).
+(BlueMap + bridge announcements). §17 (complex nationalization +
+route nationalization) added 2026-11-27 by Tyler's order — "add
+factions ability to nationalize companies in a more complex manner"
+and "factions can also nationalize routes if they have the control
+over the route through security or through the company, there is a
+negative to this though" — design only, not yet built; it replaces
+the Phase 3 one-line nationalize described in §7/§14.

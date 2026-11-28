@@ -10,6 +10,7 @@ import com.argutus.companies.listener.PerksListener;
 import com.argutus.companies.listener.ProtectionListener;
 import com.argutus.companies.listener.WorkListener;
 import com.argutus.companies.model.Company;
+import com.argutus.companies.store.BankStore;
 import com.argutus.companies.store.CompanyStore;
 import net.milkbowl.vault.economy.Economy;
 import org.bukkit.Bukkit;
@@ -26,6 +27,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 public final class ArgutusCompanies extends JavaPlugin {
 
     private CompanyManager manager;
+    private BankManager bankManager;
     private BlueMapHook blueMapHook;
     private Menus menus;
     private Prompts prompts;
@@ -52,6 +54,11 @@ public final class ArgutusCompanies extends JavaPlugin {
         manager.setFactionsHook(new FactionsHook(getLogger()));
         manager.setCoreHook(new CoreHook(getLogger()));
         manager.load();
+        bankManager = new BankManager(this, manager, new BankStore(getDataFolder(), getLogger()));
+        bankManager.load();
+        manager.setBank(bankManager);
+        getLogger().info("Banking ledger loaded: " + bankManager.loans().size() + " loan(s), "
+                + bankManager.applications().size() + " open application(s).");
         blueMapHook = new BlueMapHook(getLogger());
         getLogger().info("Loaded " + manager.companies().size() + " compan(ies), "
                 + manager.contracts().size() + " open contract(s).");
@@ -99,10 +106,17 @@ public final class ArgutusCompanies extends JavaPlugin {
             }
             manager.save();
         }
+        if (bankManager != null) {
+            bankManager.save();
+        }
     }
 
     public CompanyManager manager() {
         return manager;
+    }
+
+    public BankManager bank() {
+        return bankManager;
     }
 
     public Menus menus() {
@@ -115,6 +129,11 @@ public final class ArgutusCompanies extends JavaPlugin {
 
     private void minuteTick() {
         manager.dailyTick();
+        // Banking servicing rides the same 04:00 cycle, AFTER wages/upkeep
+        // (SPEC 18.5: a loan never starves a payroll into a strike).
+        if (bankManager != null) {
+            bankManager.dailyTick();
+        }
         manager.landTick();
         manager.strikeTick();
         manager.contractTick();

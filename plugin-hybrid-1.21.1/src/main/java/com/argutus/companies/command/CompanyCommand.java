@@ -1,9 +1,15 @@
 package com.argutus.companies.command;
 
 import com.argutus.companies.ArgutusCompanies;
+import com.argutus.companies.BankManager;
 import com.argutus.companies.CompanyManager;
+import com.argutus.companies.logic.BankMath;
 import com.argutus.companies.model.Company;
 import com.argutus.companies.model.Contract;
+import com.argutus.companies.model.CreditEntry;
+import com.argutus.companies.model.DepositAccount;
+import com.argutus.companies.model.Loan;
+import com.argutus.companies.model.LoanApplication;
 import com.argutus.companies.model.Role;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
@@ -113,6 +119,10 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                     tell(sender, " - " + co.name() + " · CEO " + manager().playerName(co.ceo())
                             + " · " + co.claims().size() + " claims · treasury " + CompanyManager.money(co.treasury()));
                 }
+            } else if (sub.equals("bank") && args.length >= 2 && args[1].equalsIgnoreCase("admin")) {
+                bankAdmin(sender, Arrays.copyOfRange(args, 2, args.length));
+            } else if (sub.equals("bank")) {
+                tell(sender, "Banking views need a player. Console: /company bank admin audit|freeze|thaw|courtorder|forcestate ...");
             } else if (sub.equals("info") && args.length >= 2) {
                 Company co = named(sender, joinFrom(args, 1));
                 if (co != null) {
@@ -395,6 +405,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             case "debt" -> debt(sender, player, args);
             case "contract" -> contract(sender, player, args);
             case "spy" -> spy(sender, player, args);
+            case "bank" -> bank(sender, player, args);
             default -> help(sender);
         }
         return true;
@@ -592,6 +603,487 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         }
     }
 
+    // ---------- banking (SPEC section 18.12: full text parity with the Bank GUI) ----------
+
+    private BankManager bank() {
+        return plugin.bank();
+    }
+
+    private void bank(CommandSender sender, Player player, String[] args) {
+        if (args.length < 2) {
+            tell(sender, "Usage: /company bank open|vault|book|applications|apply|approve|counter|decline|confirmapp|loans|loan|prepay|cure|deposit|withdraw|sellloan|credit|execute|waivecapital|setrate|guarantee|microloans");
+            return;
+        }
+        switch (args[1].toLowerCase()) {
+            case "open" -> plugin.menus().openBank(player);
+            case "vault" -> {
+                Company co = needOwn(player);
+                if (co != null) {
+                    bankVault(sender, co);
+                }
+            }
+            case "book" -> {
+                Company co = needOwn(player);
+                if (co != null) {
+                    for (Loan l : bank().loans().values()) {
+                        if (l.creditorType() == Loan.PartyType.COMPANY && co.id().equals(l.creditorId())) {
+                            tell(sender, loanLine(l));
+                        }
+                    }
+                }
+            }
+            case "applications" -> {
+                Company co = needOwn(player);
+                if (co != null) {
+                    for (LoanApplication a : bank().applications().values()) {
+                        if (co.id().equals(a.bankCompanyId())) {
+                            tell(sender, appLine(a));
+                        }
+                    }
+                }
+            }
+            case "apply" -> bankApply(sender, player, args);
+            case "approve" -> {
+                LoanApplication a = args.length >= 3 ? bank().appByShortId(args[2]) : null;
+                if (a == null) {
+                    tell(sender, "&cNo open application with that id.");
+                } else {
+                    err(sender, bank().approve(player, a));
+                }
+            }
+            case "counter" -> {
+                LoanApplication a = args.length >= 5 ? bank().appByShortId(args[2]) : null;
+                Double rate = args.length >= 5 ? amount(sender, args[3]) : null;
+                Integer term = null;
+                try {
+                    term = args.length >= 5 ? Integer.parseInt(args[4]) : null;
+                } catch (NumberFormatException e) {
+                    tell(sender, "&cTerm must be a whole number of days.");
+                }
+                if (a != null && rate != null && term != null) {
+                    err(sender, bank().counter(player, a, rate, term));
+                } else if (a == null) {
+                    tell(sender, "Usage: /company bank counter <appId> <ratePerDay> <termDays>");
+                }
+            }
+            case "decline" -> {
+                LoanApplication a = args.length >= 3 ? bank().appByShortId(args[2]) : null;
+                if (a == null) {
+                    tell(sender, "&cNo open application with that id.");
+                } else {
+                    err(sender, bank().decline(player, a));
+                }
+            }
+            case "confirmapp" -> {
+                LoanApplication a = args.length >= 3 ? bank().appByShortId(args[2]) : null;
+                if (a == null) {
+                    tell(sender, "&cNo open application with that id.");
+                } else {
+                    tell(sender, "&ePriced terms: principal " + CompanyManager.money(a.amount()) + ", total owed "
+                            + CompanyManager.money(BankMath.totalOwed(a.amount(), a.ratePerDay(), a.termDays()))
+                            + " over " + a.termDays() + "d at " + a.ratePerDay() + "/day, origination fee "
+                            + CompanyManager.money(BankMath.originationFee(a.amount(), bank().cfg())) + " (burned).");
+                    err(sender, bank().confirmApplication(player, a));
+                }
+            }
+            case "loans" -> {
+                for (Loan l : bank().loans().values()) {
+                    if (involves(l, player)) {
+                        tell(sender, loanLine(l));
+                    }
+                }
+            }
+            case "loan" -> {
+                Loan l = args.length >= 3 ? bank().loanByShortId(args[2]) : null;
+                if (l == null) {
+                    tell(sender, "&cNo loan with that id.");
+                } else {
+                    tell(sender, loanLine(l));
+                    tell(sender, "Principal " + CompanyManager.money(l.principal()) + " · total owed "
+                            + CompanyManager.money(l.totalOwedLocked()) + " · paid " + CompanyManager.money(l.paidTotal())
+                            + " · missed " + CompanyManager.money(l.missedAmount()) + " · penalty "
+                            + CompanyManager.money(l.penaltyAccrued()) + " · collateral " + l.collateralType()
+                            + (l.courtOrder() ? " · COURT ORDER" : "") + (l.justiceFiled() ? " · Justice case open" : ""));
+                }
+            }
+            case "prepay" -> {
+                Loan l = args.length >= 4 ? bank().loanByShortId(args[2]) : null;
+                Double amt = args.length >= 4 ? amount(sender, args[3]) : null;
+                if (l != null && amt != null) {
+                    err(sender, bank().prepay(player, l, amt));
+                } else {
+                    tell(sender, "Usage: /company bank prepay <loanId> <amount>");
+                }
+            }
+            case "cure" -> {
+                Loan l = args.length >= 3 ? bank().loanByShortId(args[2]) : null;
+                if (l == null) {
+                    tell(sender, "&cNo loan with that id.");
+                } else {
+                    err(sender, bank().cure(player, l));
+                }
+            }
+            case "deposit" -> {
+                // bank deposit <bank...> <amount>
+                Double amt = args.length >= 4 ? amount(sender, args[args.length - 1]) : null;
+                Company bankCo = args.length >= 4 ? named(sender, joinRange(args, 2, args.length - 1)) : null;
+                if (bankCo != null && amt != null) {
+                    tell(sender, "&eDeposits are LIABILITIES of the bank, not escrow. No deposit insurance exists unless the chartering faction guarantees it (R8).");
+                    err(sender, bank().depositTo(player, bankCo, amt));
+                } else {
+                    tell(sender, "Usage: /company bank deposit <bank> <amount>");
+                }
+            }
+            case "withdraw" -> {
+                Double amt = args.length >= 4 ? amount(sender, args[args.length - 1]) : null;
+                Company bankCo = args.length >= 4 ? named(sender, joinRange(args, 2, args.length - 1)) : null;
+                if (bankCo != null && amt != null) {
+                    err(sender, bank().withdrawFrom(player, bankCo, amt));
+                } else {
+                    tell(sender, "Usage: /company bank withdraw <bank> <amount>");
+                }
+            }
+            case "sellloan" -> {
+                // sellloan <loanId> <buyerBank...> <price>
+                Loan l = args.length >= 5 ? bank().loanByShortId(args[2]) : null;
+                Double price = args.length >= 5 ? amount(sender, args[args.length - 1]) : null;
+                Company buyer = args.length >= 5 ? named(sender, joinRange(args, 3, args.length - 1)) : null;
+                if (l != null && price != null && buyer != null) {
+                    err(sender, bank().sellLoan(player, l, buyer, price));
+                } else {
+                    tell(sender, "Usage: /company bank sellloan <loanId> <buyerBank> <price>");
+                }
+            }
+            case "credit" -> bankCredit(sender, args);
+            case "execute" -> {
+                Loan l = args.length >= 4 ? bank().loanByShortId(args[2]) : null;
+                Player target = args.length >= 4 ? online(sender, args[3]) : null;
+                if (l != null && target != null) {
+                    err(sender, bank().executeEquityPushout(player, l, target));
+                } else {
+                    tell(sender, "Usage: /company bank execute <loanId> <newCeo> (requires a Justice court order, R11)");
+                }
+            }
+            case "waivecapital" -> {
+                LoanApplication a = args.length >= 3 ? bank().appByShortId(args[2]) : null;
+                if (a == null) {
+                    tell(sender, "&cNo open application with that id.");
+                } else {
+                    err(sender, bank().recordCapitalWaiver(player, a));
+                }
+            }
+            case "setrate" -> {
+                Company co = needOwn(player);
+                Double rate = args.length >= 3 ? amount(sender, args[2]) : null;
+                if (co != null && rate != null) {
+                    err(sender, bank().setDepositRate(player, co, rate));
+                } else {
+                    tell(sender, "Usage: /company bank setrate <depositRatePerDay>");
+                }
+            }
+            case "guarantee" -> {
+                Company target = args.length >= 3 ? named(sender, joinFrom(args, 2)) : null;
+                if (target != null) {
+                    err(sender, bank().setGuarantee(player, target));
+                }
+            }
+            case "microloans" -> {
+                Company co = needOwn(player);
+                if (co != null && args.length >= 3) {
+                    boolean on = args[2].equalsIgnoreCase("on");
+                    co.setMicroloansEnabled(on);
+                    manager().save();
+                    tell(sender, "Citizen microloans " + (on ? "ON" : "OFF") + " at " + co.name() + ".");
+                } else {
+                    tell(sender, "Usage: /company bank microloans on|off");
+                }
+            }
+            default -> tell(sender, "Usage: /company bank open|vault|book|applications|apply|approve|counter|decline|confirmapp|loans|loan|prepay|cure|deposit|withdraw|sellloan|credit|execute|waivecapital|setrate|guarantee|microloans");
+        }
+    }
+
+    private boolean involves(Loan l, Player player) {
+        if (l.borrowerType() == Loan.PartyType.PLAYER && l.borrowerId().equals(player.getUniqueId())) {
+            return true;
+        }
+        Company co = manager().companyOf(player.getUniqueId());
+        if (co == null) {
+            return false;
+        }
+        return (l.borrowerType() == Loan.PartyType.COMPANY && co.id().equals(l.borrowerId()))
+                || (l.creditorType() == Loan.PartyType.COMPANY && co.id().equals(l.creditorId()));
+    }
+
+    private String loanLine(Loan l) {
+        return " - [" + l.shortId() + "] " + l.state() + " · " + l.borrowerName() + " owes " + l.creditorName()
+                + " · remaining " + CompanyManager.money(l.remaining()) + " · " + l.ratePerDay() + "/day · purpose: " + l.purpose();
+    }
+
+    private String appLine(LoanApplication a) {
+        return " - [" + a.shortId() + "] " + a.state() + " · " + a.borrowerName() + " wants "
+                + CompanyManager.money(a.amount()) + " over " + a.termDays() + "d at " + a.ratePerDay()
+                + "/day · total " + CompanyManager.money(BankMath.totalOwed(a.amount(), a.ratePerDay(), a.termDays()))
+                + " · collateral " + a.collateralType();
+    }
+
+    private void bankVault(CommandSender sender, Company co) {
+        if (!bank().isBank(co)) {
+            tell(sender, co.name() + " is not a banking company. Borrower view: /company bank loans");
+            return;
+        }
+        tell(sender, "=== " + co.name() + " bank vault ===");
+        tell(sender, "Treasury " + CompanyManager.money(co.treasury()) + " · Deposits "
+                + CompanyManager.money(bank().totalDeposits(co.id())) + " · Equity " + CompanyManager.money(bank().equity(co)));
+        tell(sender, "Reserve required " + CompanyManager.money(BankMath.requiredReserve(bank().totalDeposits(co.id()), bank().cfg()))
+                + " · Reserve OK: " + bank().reserveOk(co) + " · Lendable " + CompanyManager.money(bank().lendable(co)));
+        tell(sender, "Charter: " + bank().hasBankingCharter(co) + " · Frozen: " + co.bankFrozen()
+                + " · Deposit rate " + co.bankDepositRate() + "/day · Rate cap here " + bank().effectiveCap(co) + "/day");
+        tell(sender, "Deposit guarantee: " + (co.depositGuaranteeFaction() == null ? "none (R8: no server guarantee)"
+                : "chartering faction guarantee on file"));
+        for (DepositAccount d : bank().accountsOf(co.id())) {
+            tell(sender, " - deposit: " + d.ownerName() + " " + CompanyManager.money(d.balance()));
+        }
+    }
+
+    private void bankApply(CommandSender sender, Player player, String[] args) {
+        // apply <bank...> <amount> <days> <rate> [collateralType] [collateralRef] [purpose...]
+        if (args.length < 6) {
+            tell(sender, "Usage: /company bank apply <bank> <amount> <days> <ratePerDay> [none|claim|item|equity|revenue] [ref] [purpose...]");
+            return;
+        }
+        // Bank names may contain spaces: the bank name is everything before the first numeric token.
+        int amtIdx = -1;
+        for (int i = 2; i < args.length; i++) {
+            try {
+                Double.parseDouble(args[i]);
+                amtIdx = i;
+                break;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        if (amtIdx < 3 || args.length < amtIdx + 3) {
+            tell(sender, "Usage: /company bank apply <bank> <amount> <days> <ratePerDay> [collateral...]");
+            return;
+        }
+        Company bankCo = named(sender, joinRange(args, 2, amtIdx));
+        if (bankCo == null) {
+            return;
+        }
+        Double amountVal = amount(sender, args[amtIdx]);
+        int days;
+        double rate;
+        try {
+            days = Integer.parseInt(args[amtIdx + 1]);
+            rate = Double.parseDouble(args[amtIdx + 2]);
+        } catch (NumberFormatException e) {
+            tell(sender, "&cDays and rate must be numbers.");
+            return;
+        }
+        Loan.CollateralType collateral = Loan.CollateralType.NONE;
+        String ref = null;
+        double equityPct = 0;
+        int tail = amtIdx + 3;
+        String purpose = "";
+        if (tail < args.length) {
+            try {
+                collateral = Loan.CollateralType.valueOf(args[tail].toUpperCase());
+                tail++;
+            } catch (IllegalArgumentException ignored) {
+                // not a collateral token: treat the rest as purpose
+            }
+            if (collateral == Loan.CollateralType.EQUITY && tail < args.length) {
+                try {
+                    equityPct = Double.parseDouble(args[tail]);
+                    tail++;
+                } catch (NumberFormatException ignored) {
+                }
+            } else if (collateral != Loan.CollateralType.NONE && tail < args.length) {
+                ref = args[tail];
+                tail++;
+            }
+        }
+        if (tail < args.length) {
+            purpose = joinFrom(args, tail);
+        }
+        // Borrower = the player's own company when they hold one and the bank is not it; else personal.
+        Company own = manager().companyOf(player.getUniqueId());
+        Loan.PartyType bType;
+        UUID bId;
+        if (own != null && !own.id().equals(bankCo.id()) && args.length > 0 && hasFlag(args, "--company")) {
+            bType = Loan.PartyType.COMPANY;
+            bId = own.id();
+        } else if (hasFlag(args, "--faction")) {
+            var f = manager().factions() == null ? null : manager().factions().factionOf(player.getUniqueId());
+            if (f == null) {
+                tell(sender, "&cYou are not in a faction.");
+                return;
+            }
+            bType = Loan.PartyType.FACTION;
+            bId = f.id();
+            String derr = bank().directorOverspendError(bId, amountVal, days, purpose, false, false);
+            if (derr != null) {
+                tell(sender, "&c" + derr);
+                return;
+            }
+        } else if (hasFlag(args, "--citizen")) {
+            bType = Loan.PartyType.CITIZEN;
+            bId = player.getUniqueId();
+        } else {
+            bType = Loan.PartyType.PLAYER;
+            bId = player.getUniqueId();
+        }
+        if (amountVal != null) {
+            err(sender, bank().apply(player, bankCo, bType, bId, amountVal, rate, days, collateral, ref, equityPct, purpose));
+        }
+    }
+
+    private boolean hasFlag(String[] args, String flag) {
+        for (String a : args) {
+            if (a.equalsIgnoreCase(flag)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void bankCredit(CommandSender sender, String[] args) {
+        if (args.length < 3) {
+            tell(sender, "Usage: /company bank credit <player|company|faction>");
+            return;
+        }
+        String name = joinFrom(args, 2);
+        Loan.PartyType type = null;
+        UUID id = null;
+        Player p = Bukkit.getPlayerExact(name);
+        Company co = manager().byName(name);
+        if (p != null) {
+            type = Loan.PartyType.PLAYER;
+            id = p.getUniqueId();
+        } else if (co != null) {
+            type = Loan.PartyType.COMPANY;
+            id = co.id();
+        } else if (manager().factions() != null && manager().factions().byName(name, null) != null) {
+            var f = manager().factions().byName(name, null);
+            type = Loan.PartyType.FACTION;
+            id = f.id();
+        }
+        if (type == null) {
+            tell(sender, "&cNo player, company or faction named " + name + ".");
+            return;
+        }
+        List<CreditEntry> entries = bank().creditOf(type, id);
+        tell(sender, "Credit record for " + name + " (" + entries.size() + " entries, permanent):");
+        tell(sender, "Lockout: " + bank().lockedOut(type, id) + " · Outstanding debt (18.14): "
+                + CompanyManager.money(bank().outstandingDebtOf(type, id, type == Loan.PartyType.COMPANY && co != null ? co.debt() : 0)));
+        for (CreditEntry e : entries) {
+            tell(sender, " - " + e.kind() + " · " + e.detail()
+                    + (e.outstandingDefault() > 0 ? " · outstanding " + CompanyManager.money(e.outstandingDefault()) : ""));
+        }
+    }
+
+    /** Console/RCON + admin banking controls (SPEC 18.12 admin line, section 16). */
+    private void bankAdmin(CommandSender sender, String[] args) {
+        if (!sender.hasPermission("argutuscompanies.admin")) {
+            tell(sender, "&cAdmin permission required.");
+            return;
+        }
+        if (args.length == 0) {
+            tell(sender, "Usage: /company bank admin audit | freeze <bank> | thaw <bank> | courtorder <loanId> | execute <loanId> <player> | foundingloan <company> <faction> | setnpc <company> on|off | ceiling <faction> <maxPrincipal> <maxServiceShare> | forcestate <loanId> <state> | service");
+            return;
+        }
+        switch (args[0].toLowerCase()) {
+            case "audit" -> {
+                tell(sender, "Banking audit: " + bank().loans().size() + " loans, " + bank().applications().size()
+                        + " open applications, " + bank().credit().size() + " credit entries.");
+                for (Company co : manager().companies().values()) {
+                    if (bank().isBank(co)) {
+                        tell(sender, " - " + co.name() + " · equity " + CompanyManager.money(bank().equity(co))
+                                + " · deposits " + CompanyManager.money(bank().totalDeposits(co.id()))
+                                + " · reserveOK " + bank().reserveOk(co) + " · frozen " + co.bankFrozen());
+                    }
+                }
+            }
+            case "freeze", "thaw" -> {
+                Company co = args.length >= 2 ? named(sender, joinFrom(args, 1)) : null;
+                if (co != null) {
+                    co.setBankFrozen(args[0].equalsIgnoreCase("freeze"));
+                    manager().save();
+                    tell(sender, co.name() + " freeze=" + co.bankFrozen());
+                }
+            }
+            case "courtorder" -> {
+                Loan l = args.length >= 2 ? bank().loanByShortId(args[1]) : null;
+                if (l == null) {
+                    tell(sender, "&cNo loan with that id.");
+                } else {
+                    err(sender, bank().recordCourtOrder(l, true));
+                    tell(sender, "Court order recorded on loan " + l.shortId() + " (garnishment share " + l.garnishmentShare() + ").");
+                }
+            }
+            case "execute" -> {
+                Loan l = args.length >= 3 ? bank().loanByShortId(args[1]) : null;
+                Player target = args.length >= 3 ? online(sender, args[2]) : null;
+                if (l != null && target != null && sender instanceof Player actor) {
+                    err(sender, bank().executeEquityPushout(actor, l, target));
+                } else {
+                    tell(sender, "Usage (in-game admin): /company bank admin execute <loanId> <newCeo>");
+                }
+            }
+            case "foundingloan" -> {
+                Company co = args.length >= 3 ? named(sender, joinRange(args, 1, args.length - 1)) : null;
+                var f = (args.length >= 3 && manager().factions() != null)
+                        ? manager().factions().byName(args[args.length - 1], null) : null;
+                if (co != null && f != null) {
+                    err(sender, bank().createFoundingLoan(co, f.id()));
+                    tell(sender, "Founding loan created for " + co.name() + " (R13 token rate).");
+                } else {
+                    tell(sender, "Usage: /company bank admin foundingloan <company> <faction>");
+                }
+            }
+            case "setnpc" -> {
+                Company co = args.length >= 3 ? named(sender, joinRange(args, 1, args.length - 1)) : null;
+                if (co != null) {
+                    co.setNpcBank(args[args.length - 1].equalsIgnoreCase("on"));
+                    manager().save();
+                    tell(sender, co.name() + " npcBank=" + co.npcBank());
+                }
+            }
+            case "ceiling" -> {
+                var f = args.length >= 4 && manager().factions() != null ? manager().factions().byName(args[1], null) : null;
+                Double maxP = args.length >= 4 ? amount(sender, args[2]) : null;
+                Double maxS = args.length >= 4 ? amount(sender, args[3]) : null;
+                if (f != null && maxP != null && maxS != null) {
+                    bank().store().debtCeilings().put(f.id(), new double[]{maxP, maxS});
+                    bank().save();
+                    tell(sender, "Debt ceiling set for " + f.name() + ": max outstanding " + maxP + ", max daily service share " + maxS + ".");
+                } else {
+                    tell(sender, "Usage: /company bank admin ceiling <faction> <maxPrincipal> <maxServiceShare>");
+                }
+            }
+            case "forcestate" -> {
+                Loan l = args.length >= 3 ? bank().loanByShortId(args[1]) : null;
+                if (l == null) {
+                    tell(sender, "&cNo loan with that id.");
+                } else {
+                    try {
+                        l.setState(Loan.State.valueOf(args[2].toUpperCase()));
+                        bank().save();
+                        tell(sender, "Loan " + l.shortId() + " forced to " + l.state() + ".");
+                    } catch (IllegalArgumentException e) {
+                        tell(sender, "&cStates: ACTIVE GRACE PENALTY DEFAULTED CLOSED COLLATERAL_EXECUTED");
+                    }
+                }
+            }
+            case "service" -> {
+                bank().runDailyService();
+                bank().save();
+                manager().save();
+                tell(sender, "Banking daily service run (servicing, deposit interest, freeze queues, NPC LEND).");
+            }
+            default -> tell(sender, "Usage: /company bank admin audit|freeze|thaw|courtorder|execute|foundingloan|setnpc|ceiling|forcestate|service");
+        }
+    }
+
     private void info(CommandSender sender, Company co) {
         tell(sender, "=== " + co.name() + " ===");
         tell(sender, "CEO: " + manager().playerName(co.ceo()) + " · Members: " + co.memberCount()
@@ -696,6 +1188,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         tell(sender, "debt pay <amount> · debt buyout <company> seize <appointee>|dissolve");
         tell(sender, "contract list|post|accept|deliver|done|confirm|cancel");
         tell(sender, "spy intel|siphon <company> · spy mole <company>|end");
+        tell(sender, "bank open|vault|book|applications|apply|approve|counter|decline|confirmapp|loans|loan|prepay|cure|deposit|withdraw|sellloan|credit|execute|waivecapital|setrate|guarantee|microloans (SPEC 18)");
     }
 
     @Override
@@ -706,7 +1199,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                     "fire", "board", "deposit", "withdraw", "balance", "wage", "claim", "unclaim", "sethq", "sethome",
                     "home", "industry", "storage", "sell", "tenancy", "charter", "monopoly", "bless", "unholy",
                     "vassal", "requisition", "nationalize", "collectivize", "pushout", "strike", "debt", "contract",
-                    "spy", "admin")) {
+                    "spy", "bank", "admin")) {
                 if (s.startsWith(args[0].toLowerCase())) {
                     out.add(s);
                 }
@@ -724,6 +1217,23 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 case "debt" -> out.addAll(List.of("pay", "buyout"));
                 case "contract" -> out.addAll(List.of("list", "post", "accept", "deliver", "done", "confirm", "cancel"));
                 case "spy" -> out.addAll(List.of("intel", "siphon", "mole"));
+                case "bank" -> out.addAll(List.of("open", "vault", "book", "applications", "apply", "approve", "counter",
+                        "decline", "confirmapp", "loans", "loan", "prepay", "cure", "deposit", "withdraw", "sellloan",
+                        "credit", "execute", "waivecapital", "setrate", "guarantee", "microloans", "admin"));
+                default -> {
+                }
+            }
+        } else if (args.length == 3 && args[0].equalsIgnoreCase("bank")) {
+            switch (args[1].toLowerCase()) {
+                case "approve", "decline", "confirmapp", "waivecapital" ->
+                        bank().applications().values().forEach(a -> out.add(a.shortId()));
+                case "loan", "prepay", "cure", "sellloan", "execute" ->
+                        bank().loans().values().forEach(l -> out.add(l.shortId()));
+                case "apply", "deposit", "withdraw", "guarantee", "credit" ->
+                        manager().companies().values().forEach(c -> out.add(c.name()));
+                case "admin" -> out.addAll(List.of("audit", "freeze", "thaw", "courtorder", "execute",
+                        "foundingloan", "setnpc", "ceiling", "forcestate", "service"));
+                case "microloans" -> out.addAll(List.of("on", "off"));
                 default -> {
                 }
             }

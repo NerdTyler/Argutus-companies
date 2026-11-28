@@ -13,7 +13,8 @@ import org.bukkit.plugin.java.JavaPlugin;
  *
  * Types: founded, dissolved, pushout, strike_start, strike_end,
  * takeover, debt_buyout, nationalized, collectivized, evicted,
- * charter_revoked, requisition. This class is the ONLY emitter - keep
+ * charter_revoked, requisition, bank_freeze, bank_thaw, loan_default,
+ * grievance, capital_waiver. This class is the ONLY emitter - keep
  * the format stable.
  */
 public final class CompanyEvents {
