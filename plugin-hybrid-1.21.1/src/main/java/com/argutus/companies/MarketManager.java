@@ -2,6 +2,7 @@ package com.argutus.companies;
 
 import com.argutus.companies.hook.CompanyEvents;
 import com.argutus.companies.hook.FactionsHook;
+import com.argutus.companies.hook.NpcsHook;
 import com.argutus.companies.logic.MarketMath;
 import com.argutus.companies.model.Company;
 import com.argutus.companies.model.Loan;
@@ -42,11 +43,22 @@ public final class MarketManager {
     private final CompanyManager manager;
     private final MarketStore store;
     private final Map<UUID, MarketListing> listings = new HashMap<>();
+    /** The citizen purse rail (19.15): set by the plugin on enable. */
+    private NpcsHook npcs;
 
     public MarketManager(ArgutusCompanies plugin, CompanyManager manager, MarketStore store) {
         this.plugin = plugin;
         this.manager = manager;
         this.store = store;
+    }
+
+    public void setNpcsHook(NpcsHook npcs) {
+        this.npcs = npcs;
+    }
+
+    /** True when citizen purses can actually be reached (ArgutusNPCs present). */
+    public boolean citizenRailAvailable() {
+        return npcs != null && npcs.available();
     }
 
     public MarketMath.Config cfg() {
@@ -232,6 +244,9 @@ public final class MarketManager {
                 yield f.rankLevelOfCaller() >= 2
                         ? null : "Only faction leadership (Officer+) trade the faction's shares.";
             }
+            // Citizens act only through ArgutusNPCs (19.15): no player
+            // may trade, claim or exercise for a citizen, ever.
+            case CITIZEN -> "Citizens trade only through ArgutusNPCs - no player can act for a citizen.";
         };
     }
 
@@ -243,6 +258,7 @@ public final class MarketManager {
                 yield co == null ? 0 : co.treasury();
             }
             case FACTION -> manager.factions() == null ? 0 : manager.factions().treasuryBalance(h.id());
+            case CITIZEN -> npcs == null ? 0 : npcs.citizenPurseBalance(h.id());
         };
     }
 
@@ -257,6 +273,7 @@ public final class MarketManager {
                 yield co != null && co.treasuryWithdraw(amount);
             }
             case FACTION -> manager.factions() != null && manager.factions().treasuryWithdraw(h.id(), amount);
+            case CITIZEN -> npcs != null && npcs.citizenPurseWithdraw(h.id(), amount);
         };
     }
 
@@ -277,6 +294,11 @@ public final class MarketManager {
                     manager.factions().treasuryDeposit(h.id(), amount);
                 }
             }
+            case CITIZEN -> {
+                if (npcs != null) {
+                    npcs.citizenPurseDeposit(h.id(), amount);
+                }
+            }
         }
     }
 
@@ -290,6 +312,10 @@ public final class MarketManager {
             case FACTION -> {
                 FactionsHook.FactionInfo f = manager.factions() == null ? null : manager.factions().byId(h.id(), null);
                 yield f == null ? h.id().toString().substring(0, 8) : f.name();
+            }
+            case CITIZEN -> {
+                String n = npcs == null ? null : npcs.citizenName(h.id());
+                yield n == null ? "Citizen " + h.id().toString().substring(0, 8) : n;
             }
         };
     }
@@ -344,6 +370,27 @@ public final class MarketManager {
         return null;
     }
 
+    /** The squeeze-out quote for the delist flow (19.3, F1): what a
+     *  delist would force-buy, at the close price. Null when unlisted. */
+    public MarketMath.SqueezeQuote squeezeQuote(Company co) {
+        MarketListing l = listings.get(co.id());
+        if (l == null || !l.listed()) {
+            return null;
+        }
+        String ceoKey = new MarketMath.Holder(MarketMath.HolderType.PLAYER, co.ceo()).key();
+        return MarketMath.squeezeQuote(l.holdings(), ceoKey, l.lastPrice());
+    }
+
+    /**
+     * Delist (19.3, F1): a plain act when the CEO already holds every
+     * non-escrow share; otherwise a SQUEEZE-OUT - the CEO force-buys
+     * every minority share at the close price out of his PERSONAL
+     * balance (never the treasury). If he cannot fund the full
+     * buyback the delist fails and nothing moves. Forced sellers get
+     * the full close price (no spread - they did not choose to
+     * trade); bought shares transfer to the CEO; escrowed pledge
+     * shares are not bought out and survive delisting per section 18.
+     */
     public String delistCompany(Player actor, Company co) {
         if (co.roleOf(actor.getUniqueId()) != Role.CEO) {
             return "Only the CEO delists the company.";
@@ -353,17 +400,127 @@ public final class MarketManager {
             return co.name() + " is not listed.";
         }
         String ceoKey = new MarketMath.Holder(MarketMath.HolderType.PLAYER, co.ceo()).key();
-        for (Map.Entry<String, Integer> e : l.holdings().entrySet()) {
-            if (e.getValue() > 0 && !e.getKey().equals(ceoKey)) {
-                return "Delisting requires the CEO to hold every non-escrow share - "
-                        + co.name() + " has outside holders.";
+        MarketMath.SqueezeQuote q = MarketMath.squeezeQuote(l.holdings(), ceoKey, l.lastPrice());
+        if (q.minorityShares() > 0) {
+            // A citizen minority is paid on the NPCs purse rail; if that
+            // rail cannot pay them (NPCs down, or the citizen is dead or
+            // departed) the payout would have nowhere to land, so the
+            // squeeze waits rather than destroying a citizen's money.
+            for (String key : q.payouts().keySet()) {
+                MarketMath.Holder h = MarketMath.Holder.parse(key);
+                boolean citizenUnpayable = h != null
+                        && h.type() == MarketMath.HolderType.CITIZEN
+                        && (!citizenRailAvailable() || !npcs.citizenReceivable(h.id()));
+                if (citizenUnpayable) {
+                    return "A citizen holds minority shares in " + co.name()
+                            + " and the citizen purse rail (ArgutusNPCs) cannot pay them right now - "
+                            + "the squeeze-out waits until it can.";
+                }
             }
+            double balance = manager.balance(co.ceo());
+            if (balance < q.totalCost() - 1e-9) {
+                return "Delisting " + co.name() + " means a squeeze-out: force-buying "
+                        + q.minorityShares() + " minority shares from " + q.holderCount()
+                        + " holder(s) at the close price costs " + CompanyManager.money(q.totalCost())
+                        + " of YOUR OWN money - you have " + CompanyManager.money(balance) + ".";
+            }
+            if (!manager.withdraw(co.ceo(), q.totalCost())) {
+                return "The squeeze-out payment could not be drawn - delist aborted, nothing moved.";
+            }
+            for (Map.Entry<String, Double> e : q.payouts().entrySet()) {
+                MarketMath.Holder h = MarketMath.Holder.parse(e.getKey());
+                if (h != null) {
+                    pay(h, e.getValue());
+                }
+            }
+            l.applySqueezeOut(ceoKey);
+            manager.announce(co, "SQUEEZE-OUT: " + actor.getName() + " force-bought "
+                    + q.minorityShares() + " minority shares for " + CompanyManager.money(q.totalCost())
+                    + " of personal funds at the close price.");
+            CompanyEvents.emit(plugin, "market_squeezeout", co, actor.getName(),
+                    co.name() + " squeeze-out: " + q.minorityShares() + " shares bought out for "
+                            + CompanyManager.money(q.totalCost()));
         }
         l.setListed(false);
         manager.announce(co, co.name() + " has delisted from the stock market. Pledge escrows are unaffected.");
         CompanyEvents.emit(plugin, "market_delisted", co, actor.getName(), co.name() + " delisted");
         save();
         return null;
+    }
+
+    /** Aggregate citizen stake line for the info surfaces (19.15), or null when no citizen holds shares. */
+    public String citizenStakeLine(MarketListing l) {
+        int holders = 0;
+        int shares = 0;
+        for (Map.Entry<String, Integer> e : l.holdings().entrySet()) {
+            MarketMath.Holder h = MarketMath.Holder.parse(e.getKey());
+            if (h != null && h.type() == MarketMath.HolderType.CITIZEN && e.getValue() > 0) {
+                holders++;
+                shares += e.getValue();
+            }
+        }
+        if (holders == 0) {
+            return null;
+        }
+        return "Citizen investors: " + holders + " citizen(s) hold " + shares + " shares";
+    }
+
+    // ---------- citizen investor API (19.15: consumed by ArgutusNPCs) ----------
+
+    public boolean isListed(UUID companyId) {
+        MarketListing l = listings.get(companyId);
+        return l != null && l.listed();
+    }
+
+    /** The published close price of a listed company, 0 when unlisted/unknown. */
+    public double marketPrice(UUID companyId) {
+        MarketListing l = listings.get(companyId);
+        return l == null || !l.listed() ? 0 : l.lastPrice();
+    }
+
+    public List<UUID> listedCompanyIds() {
+        List<UUID> out = new ArrayList<>();
+        for (Company co : listedCompanies()) {
+            out.add(co.id());
+        }
+        return out;
+    }
+
+    public int citizenShares(UUID citizenId, UUID companyId) {
+        MarketListing l = listings.get(companyId);
+        if (l == null) {
+            return 0;
+        }
+        return l.sharesOf(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizenId).key());
+    }
+
+    /**
+     * A citizen buys through the SAME core trade path as every holder
+     * (19.15): same close price, same spread burned, same daily cap.
+     * The citizen's purse is drawn on the NPCs rail. Returns an error
+     * string, or null on success (house style). No Player actor exists
+     * for this call - ArgutusNPCs is the actor, and authorization for
+     * citizens lives there; players can never reach this path.
+     */
+    public String citizenBuy(UUID citizenId, UUID companyId, int shares) {
+        Company co = manager.byId(companyId);
+        if (co == null) {
+            return "No such company.";
+        }
+        TradeResult r = coreBuy(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizenId),
+                co, shares, false);
+        return r.error();
+    }
+
+    /** A citizen sells through the same core path (redemption floor and all). */
+    public String citizenSell(UUID citizenId, UUID companyId, int shares) {
+        Company co = manager.byId(companyId);
+        if (co == null) {
+            return "No such company.";
+        }
+        TradeResult r = coreSell(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizenId),
+                co, shares);
+        return r.error();
     }
 
     public double debtOf(Company co) {
@@ -594,10 +751,13 @@ public final class MarketManager {
 
     /**
      * Escrow a listed borrower company's equity pledge as real shares.
-     * Drawn from ONE source - the CEO's free holding first (the
-     * controlling holder), then the company's own holding - capped at
-     * that source's balance; the section 18 percent record remains the
-     * backstop for any shortfall. Returns the shares escrowed.
+     * Drawn PRO-RATA across ALL free holders (19.8, F2 - Rulings Pass
+     * 2): the pledge is the company's act, so every stake
+     * collateralizes it in proportion. The listing records the
+     * per-holder source split, and a release restores each holder
+     * exactly. A pledge larger than the free float escrows the whole
+     * float; the section 18 percent record remains the backstop for
+     * any shortfall. Returns the shares escrowed.
      */
     public int escrowForLoan(Loan loan) {
         if (loan == null || loan.collateralType() != Loan.CollateralType.EQUITY
@@ -619,27 +779,23 @@ public final class MarketManager {
         if (wanted <= 0) {
             return 0;
         }
-        String ceoKey = new MarketMath.Holder(MarketMath.HolderType.PLAYER, co.ceo()).key();
-        String selfKey = new MarketMath.Holder(MarketMath.HolderType.COMPANY, co.id()).key();
-        String source = l.sharesOf(ceoKey) > 0 ? ceoKey : selfKey;
-        int take = Math.min(wanted, l.sharesOf(source));
+        Map<String, Integer> draw = MarketMath.proRataDraw(l.holdings(), wanted);
+        int take = l.applyEscrowDraw(loan.id(), draw);
         if (take <= 0) {
             plugin.getLogger().warning("ArgutusCompanies: equity pledge on listed " + co.name()
-                    + " could not escrow shares (pledgor holds none free); the percent record stands.");
+                    + " could not escrow shares (no free float); the percent record stands.");
             return 0;
         }
         if (take < wanted) {
             plugin.getLogger().warning("ArgutusCompanies: equity pledge on listed " + co.name()
-                    + " escrowed " + take + " of " + wanted + " shares (pledgor balance); percent record stands for the rest.");
+                    + " escrowed " + take + " of " + wanted + " shares (the whole free float); "
+                    + "percent record stands for the rest.");
         }
-        l.addShares(source, -take);
-        l.escrows().put(loan.id(), take);
-        l.escrowPledgors().put(loan.id(), source);
         save();
         return take;
     }
 
-    /** Cure/completion: the escrow returns to the pledgor (19.8). */
+    /** Cure/completion: the escrow dissolves back to its source holders, exactly (19.8, F2). */
     public void releaseEscrow(Loan loan) {
         if (loan == null) {
             return;
@@ -648,15 +804,12 @@ public final class MarketManager {
         if (l == null) {
             return;
         }
-        Integer shares = l.escrows().remove(loan.id());
-        String pledgor = l.escrowPledgors().remove(loan.id());
-        if (shares != null && shares > 0 && pledgor != null) {
-            l.addShares(pledgor, shares);
+        if (!l.releaseEscrowToSources(loan.id()).isEmpty()) {
             save();
         }
     }
 
-    /** Court-ordered execution: the escrow TRANSFERS to the creditor in this registry (19.8). */
+    /** Court-ordered execution: the escrow pool TRANSFERS to the creditor in this registry (19.8). */
     public int transferEscrowToCreditor(Loan loan) {
         if (loan == null) {
             return 0;
@@ -665,9 +818,8 @@ public final class MarketManager {
         if (l == null) {
             return 0;
         }
-        Integer shares = l.escrows().remove(loan.id());
-        l.escrowPledgors().remove(loan.id());
-        if (shares == null || shares <= 0) {
+        int shares = l.transferEscrow(loan.id());
+        if (shares <= 0) {
             return 0;
         }
         MarketMath.HolderType type = switch (loan.creditorType()) {
@@ -767,15 +919,9 @@ public final class MarketManager {
             return;
         }
         Map<String, Integer> splitBase = new HashMap<>(l.holdings());
-        // Escrowed shares pay their pledgor while the loan performs (18.4/19.7).
-        Map<String, Integer> escrowByPledgor = new HashMap<>();
-        for (Map.Entry<UUID, Integer> e : l.escrows().entrySet()) {
-            String pledgor = l.escrowPledgors().get(e.getKey());
-            if (pledgor != null) {
-                escrowByPledgor.merge(pledgor, e.getValue(), Integer::sum);
-            }
-        }
-        for (Map.Entry<String, Integer> e : escrowByPledgor.entrySet()) {
+        // Escrowed shares pay the holders they were drawn FROM, in the
+        // same pro-rata split, while the loans perform (18.4/19.7/F2).
+        for (Map.Entry<String, Integer> e : l.escrowDividendBase().entrySet()) {
             splitBase.merge(e.getKey(), e.getValue(), Integer::sum);
         }
         // The company's own holding earns nothing from itself.
@@ -785,6 +931,18 @@ public final class MarketManager {
         for (Map.Entry<String, Double> e : split.entrySet()) {
             MarketMath.Holder h = MarketMath.Holder.parse(e.getKey());
             if (h == null || e.getValue() <= 0) {
+                continue;
+            }
+            if (h.type() == MarketMath.HolderType.CITIZEN) {
+                // Deposit-FIRST: the purse seam refuses the dead and the
+                // departed, and a refused dividend must stay in the
+                // treasury, never burn (19.15). The withdraw that follows
+                // cannot fail - the pool was clamped against this treasury
+                // and the split sums to at most the pool.
+                if (citizenRailAvailable() && npcs.citizenPurseDeposit(h.id(), e.getValue())
+                        && co.treasuryWithdraw(e.getValue())) {
+                    paid += e.getValue();
+                }
                 continue;
             }
             if (co.treasuryWithdraw(e.getValue())) {

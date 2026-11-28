@@ -274,4 +274,132 @@ class MarketMathTest {
         assertEquals(a, parsed.id());
         assertNull(MarketMath.Holder.parse("not-a-key"));
     }
+
+    // ---------- F2 (Rulings Pass 2): the pro-rata pledge draw (19.8) ----------
+
+    private static String key(MarketMath.HolderType t) {
+        return new MarketMath.Holder(t, UUID.randomUUID()).key();
+    }
+
+    @Test
+    void proRataDrawIsExactAndProportional() {
+        Map<String, Integer> holdings = new LinkedHashMap<>();
+        String a = key(MarketMath.HolderType.PLAYER);
+        String b = key(MarketMath.HolderType.COMPANY);
+        String c = key(MarketMath.HolderType.CITIZEN);
+        holdings.put(a, 333);
+        holdings.put(b, 333);
+        holdings.put(c, 334);
+        Map<String, Integer> draw = MarketMath.proRataDraw(holdings, 100);
+        // Conservation: the escrowed total equals the pledge amount to the share.
+        assertEquals(100, draw.values().stream().mapToInt(Integer::intValue).sum());
+        // Proportional within one share for every holder (floor + largest remainder).
+        assertTrue(Math.abs(draw.get(a) - 33) <= 1, "a ~33.3 -> " + draw.get(a));
+        assertTrue(Math.abs(draw.get(b) - 33) <= 1, "b ~33.3 -> " + draw.get(b));
+        assertTrue(Math.abs(draw.get(c) - 33) <= 1, "c ~33.4 -> " + draw.get(c));
+        // Nobody is ever drawn past their balance.
+        draw.forEach((k, v) -> assertTrue(v <= holdings.get(k)));
+        // A full-float pledge draws everyone exactly.
+        Map<String, Integer> all = MarketMath.proRataDraw(holdings, 1000);
+        assertEquals(holdings, all);
+    }
+
+    @Test
+    void proRataDrawPartialWhenPledgeExceedsFloat() {
+        Map<String, Integer> holdings = new LinkedHashMap<>();
+        String a = key(MarketMath.HolderType.PLAYER);
+        String b = key(MarketMath.HolderType.FACTION);
+        holdings.put(a, 30);
+        holdings.put(b, 70);
+        // Pledge wants 250 but only 100 float exists: the whole float is
+        // drawn proportionally (= exactly), the percent record backstops the rest.
+        Map<String, Integer> draw = MarketMath.proRataDraw(holdings, 250);
+        assertEquals(100, draw.values().stream().mapToInt(Integer::intValue).sum());
+        assertEquals(30, draw.get(a));
+        assertEquals(70, draw.get(b));
+        // Edges: nothing wanted, nothing held, zero balances contribute nothing.
+        assertTrue(MarketMath.proRataDraw(holdings, 0).isEmpty());
+        assertTrue(MarketMath.proRataDraw(Map.of(), 10).isEmpty());
+        Map<String, Integer> withZero = new LinkedHashMap<>();
+        withZero.put(a, 0);
+        withZero.put(b, 50);
+        assertEquals(Map.of(b, 50), MarketMath.proRataDraw(withZero, 50));
+        // A single holder takes the whole draw.
+        assertEquals(Map.of(b, 40), MarketMath.proRataDraw(Map.of(b, 50), 40));
+    }
+
+    // ---------- F1 (Rulings Pass 2): squeeze-out delisting (19.3) ----------
+
+    @Test
+    void squeezeQuoteBuysEveryMinorityAtFullClosePrice() {
+        String ceo = key(MarketMath.HolderType.PLAYER);
+        String minority = key(MarketMath.HolderType.PLAYER);
+        String citizen = key(MarketMath.HolderType.CITIZEN);
+        Map<String, Integer> holdings = new LinkedHashMap<>();
+        holdings.put(ceo, 600);
+        holdings.put(minority, 250);
+        holdings.put(citizen, 150);
+        MarketMath.SqueezeQuote q = MarketMath.squeezeQuote(holdings, ceo, 4.0);
+        assertEquals(400, q.minorityShares());
+        assertEquals(2, q.holderCount());
+        // FULL close price, no spread: a squeezed holder did not choose to trade.
+        assertEquals(1000.0, q.payouts().get(minority), 0.001);
+        assertEquals(600.0, q.payouts().get(citizen), 0.001);
+        // The CEO's funding check and the payouts are the same number by construction.
+        assertEquals(1600.0, q.totalCost(), 0.001);
+        assertEquals(q.payouts().values().stream().mapToDouble(Double::doubleValue).sum(),
+                q.totalCost(), 0.001);
+        // The CEO's own shares are never quoted; a sole-holder company quotes zero.
+        assertFalse(q.payouts().containsKey(ceo));
+        MarketMath.SqueezeQuote none = MarketMath.squeezeQuote(Map.of(ceo, 1000), ceo, 4.0);
+        assertEquals(0, none.minorityShares());
+        assertEquals(0, none.totalCost(), 0.001);
+    }
+
+    @Test
+    void intradayTradingCannotMoveTheSqueezePrice() {
+        // F1's manipulation bound: the squeeze executes at the CLOSE price,
+        // which is a pure function of window-averaged closes and measured
+        // earnings. A controller wash-trading all day changes neither the
+        // closes nor the earnings (issuance/redemption are capital flows),
+        // so the price he squeezes at is bit-for-bit the price he faced at
+        // dawn - there is no dip to manufacture and squeeze into.
+        List<Double> closes = List.of(2000.0, 2000.0, 2000.0, 2000.0, 2000.0, 2000.0, 2000.0);
+        List<Double> earnings = List.of(50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0);
+        double cap = MarketMath.marketCap(MarketMath.average(closes), false, 0, 0,
+                MarketMath.average(earnings), 0, cfg);
+        double dawnPrice = MarketMath.price(cap, 1000, cfg);
+        // A day of maximal wash volume at that price (quotes only - the
+        // ledger rules that move money; none of them touch closes/earnings).
+        for (int i = 0; i < 50; i++) {
+            MarketMath.buyQuote(dawnPrice, 100, cfg);
+            MarketMath.sellQuote(dawnPrice, 100, cfg);
+        }
+        double duskPrice = MarketMath.price(MarketMath.marketCap(MarketMath.average(closes),
+                false, 0, 0, MarketMath.average(earnings), 0, cfg), 1000, cfg);
+        assertEquals(dawnPrice, duskPrice, 0.001);
+        String ceo = key(MarketMath.HolderType.PLAYER);
+        Map<String, Integer> holdings = Map.of(ceo, 600, key(MarketMath.HolderType.PLAYER), 400);
+        assertEquals(MarketMath.squeezeQuote(holdings, ceo, dawnPrice).totalCost(),
+                MarketMath.squeezeQuote(holdings, ceo, duskPrice).totalCost(), 0.001);
+    }
+
+    // ---------- F3 (Rulings Pass 2): citizen holders (19.15) ----------
+
+    @Test
+    void citizenHolderKeysRoundTripAndDividendsIncludeCitizens() {
+        UUID citizenId = UUID.randomUUID();
+        MarketMath.Holder h = new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizenId);
+        MarketMath.Holder parsed = MarketMath.Holder.parse(h.key());
+        assertEquals(MarketMath.HolderType.CITIZEN, parsed.type());
+        assertEquals(citizenId, parsed.id());
+        // A citizen is a holder like any other in the dividend split:
+        // pro-rata, floored to the cent, pool conserved.
+        Map<String, Integer> holdings = new LinkedHashMap<>();
+        holdings.put(key(MarketMath.HolderType.PLAYER), 500);
+        holdings.put(h.key(), 500);
+        Map<String, Double> split = MarketMath.dividendSplit(100.0, holdings, 1000);
+        assertEquals(50.0, split.get(h.key()), 0.001);
+        assertTrue(split.values().stream().mapToDouble(Double::doubleValue).sum() <= 100.0);
+    }
 }

@@ -1379,6 +1379,17 @@ Ownership has teeth through the EXISTING governance machinery —
 there is exactly ONE equity registry (§19.2) and ONE ownership
 model: the registry §18.4(c) pledges against is this one.
 
+**RULINGS PASS 2 (Tyler, 2026-11-27 22:40 EST): "npcs can be
+investors, do all 3."** All three forks the 1.2.0 build left open
+were ruled AGAINST the builder's keep-as-built recommendations,
+and this chapter is amended accordingly: **F1** — squeeze-out
+delisting is IN (§19.3): a CEO may force-buy every minority share
+at the close price out of his own purse. **F2** — pledge escrows
+draw PRO-RATA across all holders (§19.8), replacing the
+single-source draw. **F3** — citizen investors are IN (§19.15):
+NPC citizens hold shares on the NPCs plugin's own purse rails.
+Built as Companies 1.3.0.
+
 ### 19.1 The pool — the company is the counterparty
 
 - **Buy** = primary issuance: new shares leave the company's
@@ -1395,8 +1406,11 @@ model: the registry §18.4(c) pledges against is this one.
 
 `market.yml` holds, per listed company: authorized shares,
 outstanding shares, the holder ledger (holder type PLAYER /
-COMPANY / FACTION + id → share count), pledge escrows (loan id →
-shares locked), the earnings ring (§19.5), treasury-close history,
+COMPANY / FACTION / CITIZEN + id → share count; CITIZEN keys a
+citizen of ArgutusNPCs by record id, §19.15), pledge escrows
+(loan id → shares locked, with the per-holder source split the
+pro-rata draw took them from, §19.8), the earnings ring (§19.5),
+treasury-close history,
 the last close price, the dividend payout ratio, and control
 bookkeeping (§19.8). **This registry is the equity registry of
 the whole stack.** §17.5(b)'s stake language and §18.4(c)'s
@@ -1417,10 +1431,26 @@ stay percent records, exactly as §18 built them.
   the company converts at listing — the pledged percent of the
   founder allocation moves into that loan's escrow (§19.8). No
   pledge is ever silently dropped by a listing.
-- **Delisting** requires the CEO to hold every non-escrow share
-  (a company that was never really floated can unlist; a floated
-  one cannot strand its holders). Escrows survive delisting —
-  the loan book is untouched.
+- **Delisting** (F1, Rulings Pass 2 — squeeze-out IN): if the
+  CEO already holds every non-escrow share, delisting is a plain
+  act, as in 1.2.0. Otherwise the CEO may delist by **squeeze-
+  out**: force-buying ALL minority (non-escrowed) shares at the
+  last close price, **funded from the CEO's personal balance** —
+  never the treasury (a treasury-funded squeeze would spend the
+  minorities' own company on buying them out). If the CEO cannot
+  fund the full buyback, the delist fails and nothing moves.
+  Forced sellers receive the FULL close price — no spread: the
+  spread is the price of choosing to trade, and a squeezed
+  holder did not choose. Bought shares transfer to the CEO (they
+  do not return to the pool); after a squeeze-out the company is
+  unlisted with the CEO as sole free holder. The squeeze is not
+  a pool trade: it is exempt from the §19.6 daily trade cap, and
+  it cannot be priced by the squeezer — the price is the close
+  price, which moves only at the close, only from measured
+  fundamentals (§19.4/§19.5); intraday trading of any size moves
+  it not at all, so there is no dip to squeeze into. Escrowed
+  (pledged) shares are NOT bought out — pledges survive
+  delisting per §18, and the loan book is untouched.
 
 ### 19.4 The price — fundamentals, repriced at the close only
 
@@ -1481,7 +1511,9 @@ operatingResult = (treasuryClose - treasuryAtLastClose)
   players (personal Vault), companies (treasury; CEO/board of
   the buying company authorize), factions (treasury via the
   Factions rails; the faction leader authorizes in person, the
-  Director by §19.9's step).
+  Director by §19.9's step), citizens (their purse on the
+  NPCs plugin's rails, acting only through ArgutusNPCs —
+  §19.15; no player may trade for a citizen).
 - **Spread** (`stock-market.spread-percent`, default 5): on a
   buy the buyer pays value x (1 + spread); the value enters the
   treasury and the spread is DESTROYED. On a sell the treasury
@@ -1516,9 +1548,10 @@ pool = payoutRatio x max(0, avgDailyEarnings)
   in §8 debt pays NO dividend (creditors before shareholders).
 - Paid pro-rata per share to every holder of record — players
   to Vault, companies to treasuries, factions to faction
-  treasuries. Escrowed shares' dividends pay to the PLEDGOR
-  while the loan performs (the pledge is collateral, not a
-  transfer — §18.4). Rounding dust stays in the treasury; the
+  treasuries, citizens to their NPCs purse (§19.15). Escrowed
+  shares' dividends pay to the holders the escrow was drawn
+  FROM, in the same pro-rata split (the pledge is collateral,
+  not a transfer — §18.4). Rounding dust stays in the treasury; the
   sum paid never exceeds the pool. Dividends are distributions
   (capital flows in §19.5's bookkeeping), never minted, never
   counted as the payer's operating loss or the receiver's
@@ -1543,12 +1576,23 @@ pool = payoutRatio x max(0, avgDailyEarnings)
   faction holder names a player).
 - **Pledge composition (ONE model):** an §18 EQUITY pledge on a
   LISTED company escrows real shares at loan confirmation —
-  pledged percent x outstanding, taken from the borrower's
-  controlling holder (the CEO's founder allocation pre-float;
-  the borrowing company's recorded pledgor thereafter). Cure or
-  completion releases the escrow back. Default + Justice court
-  order + `bank execute` TRANSFERS the escrow to the creditor
-  in this registry, and the existing R11 effect then applies:
+  pledged percent x outstanding, drawn **PRO-RATA across ALL
+  free holders** (F2, Rulings Pass 2 — replacing 1.2.0's
+  single-source draw from the controlling holder: a pledge is
+  the company's act, so every holder's stake collateralizes it
+  in proportion, and no CEO can pledge only other people's
+  shares or shield his own). The draw is exact: each holder
+  contributes floor(their pro-rata share), the rounding units
+  go to the largest remainders, the escrowed total equals the
+  pledge amount to the share, and no holder is ever drawn below
+  zero. If the pledge exceeds the free float, the draw takes
+  the whole float proportionally (partial) and the §18 percent
+  record remains the backstop for the shortfall, exactly as
+  before. The registry records the per-holder source split:
+  cure or completion restores EACH holder exactly what was
+  drawn from them. Default + Justice court order + `bank
+  execute` TRANSFERS the whole escrow pool to the creditor in
+  this registry, and the existing R11 effect then applies:
   the creditor installs the CEO. If the transfer itself crosses
   the control threshold, the creditor's position is an ordinary
   majority with §19.8 rights — one model, no special case.
@@ -1643,6 +1687,16 @@ radius; the audit's job is to measure what remains.
   tab completion (listed companies, amounts). Console/RCON
   admin: `market admin close|npctrader|ceiling|audit` — the
   house admin pattern (§18.12).
+- **Squeeze-out parity (F1):** the delist flow shows the SAME
+  squeeze quote on both surfaces before anything moves — GUI:
+  the listing desk's confirm screen names the minority shares,
+  holder count and the CEO's personal cost at the close price;
+  text: `/company market delist` prints the quote and requires
+  `/company market delist confirm` to execute. The company
+  info surface (GUI head + `market info`) names citizen
+  holders in aggregate (count + shares) alongside the
+  controller/majority lines, so a citizen stake is visible to
+  anyone inspecting the company.
 - Theater: listings, control exercises and pledge executions
   post as `COMPANY_EVENT`s on the existing rails (§11).
 
@@ -1681,10 +1735,55 @@ close, dividends, machine step and control in a new
 BankManager. §18 integration is three hooks, no surgery: equity
 pledges escrow/transfer in the registry when the borrower is
 listed; loan principal flows are noted as capital; contract
-completions note related-party flows. Holders in v1 are players,
-companies and factions — the money rails that exist in this
-plugin; citizen (NPC-person) holdings ride the NPCs plugin's
-rails and are out of scope here.
+completions note related-party flows. Holders in v1 were
+players, companies and factions; Rulings Pass 2 (1.3.0) adds
+CITIZEN holders on the NPCs plugin's rails (§19.15), squeeze-
+out delisting (§19.3) and the pro-rata pledge draw (§19.8) —
+the escrow bookkeeping moved onto MarketListing as a per-loan
+source split so the draw/restore arithmetic is unit-testable
+without Bukkit.
+
+### 19.15 Citizen investors (F3, Rulings Pass 2)
+
+Tyler's words: "npcs can be investors." NPC citizens — persons
+owned by ArgutusNPCs — hold shares in this registry like any
+other holder, under a CITIZEN holder key (the citizen's record
+id). The seam is drawn so each plugin keeps its own money:
+
+- **Companies owns the registry and the trade.** It exposes a
+  small public surface on MarketManager for the NPCs side:
+  listed-company ids, the published price, a citizen's share
+  balance, and citizen buy/sell executed through the SAME
+  core trade path as every other holder — same close price,
+  same spread burned, same daily trade cap, same redemption
+  floor. There is no citizen lane and no citizen price.
+- **NPCs owns the citizen's money.** A citizen's balance is
+  their purse (NPCs §16's closed loop: wages in, spending and
+  tax out) and it never leaves that plugin's store. Companies
+  reaches it only through ArgutusNPCs' public citizen-purse
+  API (balance / withdraw / deposit / name), reflectively, the
+  house hook pattern. If ArgutusNPCs is absent, citizen rails
+  report unavailable: citizen buys fail cleanly and citizen
+  dividends are skipped at the close (the money stays in the
+  paying treasury — nothing is ever destroyed by a missing
+  rail).
+- **Citizens act only through NPCs.** No player can trade,
+  claim a board seat or exercise control for a citizen holder
+  (authorization refuses, structurally). A citizen's stake
+  counts for board/control thresholds in the registry math
+  like any holding — but a citizen never exercises those
+  rights in v1; a citizen majority is a fact the info surface
+  shows, not a takeover that fires itself.
+- **The decision to invest is NPCs-side and simple** (NPCs
+  config, `citizen-investing:`): on the NPCs daily cycle, a
+  citizen whose purse exceeds a savings threshold may spend a
+  fraction of the EXCESS on shares of a listed company at the
+  published price. Buy-and-hold: dividends land back in the
+  purse at the Companies close. Citizens do not day-trade,
+  do not sell in v1 (their exit is the purse waterfall /
+  inheritance on the NPCs side), and never invest a purse
+  they need — the threshold is the whole strategy, stated
+  plainly so the audit can attack it.
 
 ## Provenance
 Designed in chat 2026-11-26/27 from the Armada #general-chat riffing

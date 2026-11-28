@@ -339,6 +339,10 @@ public final class Menus implements Listener {
             head.add("Treasury " + CompanyManager.money(co.treasury()) + " · avg daily earnings " + CompanyManager.money(avgE));
             head.add("Debt " + CompanyManager.money(market().debtOf(co)) + " · dividend payout ratio " + l.payoutRatio());
             head.add("Controller: " + market().holderName(MarketMath.Holder.parse(market().controllerKey(co))));
+            String citizens = market().citizenStakeLine(l);
+            if (citizens != null) {
+                head.add(citizens + " (via ArgutusNPCs)");
+            }
             int mine = l.sharesOf(mh.key());
             head.add("As " + market().holderName(mh) + " you hold " + mine + " shares"
                     + (MarketMath.isControl(mine, l.outstanding(), market().cfg()) ? " (CONTROL)" : ""));
@@ -367,8 +371,14 @@ public final class Menus implements Listener {
                 inv.setItem(40, item(Material.WRITABLE_BOOK, "&aList this company",
                         List.of("Founder allocation + pledge conversion (SPEC 19.3)"), "mk-list"));
             } else {
-                inv.setItem(40, item(Material.BARRIER, "&cDelist this company",
-                        List.of("You must hold every non-escrowed share"), "mk-delist"));
+                MarketMath.SqueezeQuote sq = market().squeezeQuote(co);
+                List<String> delistLore = sq != null && sq.minorityShares() > 0
+                        ? List.of("Squeeze-out: force-buy " + sq.minorityShares() + " minority shares",
+                                "Costs YOU " + CompanyManager.money(sq.totalCost()) + " personally at the close price",
+                                "Escrowed pledge shares are unaffected")
+                        : List.of("You hold every non-escrowed share",
+                                "Escrowed pledge shares are unaffected");
+                inv.setItem(40, item(Material.BARRIER, "&cDelist this company", delistLore, "mk-delist"));
                 inv.setItem(42, item(Material.GOLD_NUGGET, "&eDividend policy",
                         List.of("Payout ratio now " + l.payoutRatio() + " of measured average daily profit"), "mk-dividend"));
             }
@@ -1448,9 +1458,21 @@ public final class Menus implements Listener {
                     Holder backTo = new Holder("market-company");
                     backTo.companyId = co.id();
                     backTo.purpose = holder.purpose;
-                    confirm(player, "Delist " + co.name() + "?",
-                            List.of("You must hold every non-escrowed share yourself.",
-                                    "Escrowed pledge shares are unaffected."),
+                    // The SAME squeeze quote the text surface prints (19.12/F1).
+                    MarketMath.SqueezeQuote sq = market().squeezeQuote(co);
+                    List<String> lines = new ArrayList<>();
+                    if (sq != null && sq.minorityShares() > 0) {
+                        lines.add("SQUEEZE-OUT: force-buy " + sq.minorityShares() + " minority shares from "
+                                + sq.holderCount() + " holder(s)");
+                        lines.add("At the close price " + CompanyManager.money(sq.price()) + "/share");
+                        lines.add("You pay " + CompanyManager.money(sq.totalCost())
+                                + " from YOUR OWN balance (no spread - forced sellers get the full price)");
+                        lines.add("Escrowed pledge shares are NOT bought out and survive delisting.");
+                    } else {
+                        lines.add("You hold every non-escrowed share yourself.");
+                        lines.add("Escrowed pledge shares are unaffected.");
+                    }
+                    confirm(player, "Delist " + co.name() + "?", lines,
                             () -> {
                                 String err = market().delistCompany(player, co);
                                 result(player, err, backTo);

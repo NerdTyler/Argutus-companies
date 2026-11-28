@@ -94,9 +94,26 @@ public final class MarketStore {
                         int shares = es.getInt("shares", 0);
                         if (shares > 0) {
                             l.escrows().put(loanId, shares);
-                            String pledgor = es.getString("pledgor", null);
-                            if (pledgor != null) {
-                                l.escrowPledgors().put(loanId, pledgor);
+                            Map<String, Integer> sources = new java.util.HashMap<>();
+                            ConfigurationSection src = es.getConfigurationSection("sources");
+                            if (src != null) {
+                                for (String hk : src.getKeys(false)) {
+                                    int n = src.getInt(hk, 0);
+                                    if (n > 0) {
+                                        sources.put(hk, n);
+                                    }
+                                }
+                            }
+                            if (sources.isEmpty()) {
+                                // Legacy (pre-F2) escrows recorded ONE pledgor:
+                                // the whole escrow restores to them.
+                                String pledgor = es.getString("pledgor", null);
+                                if (pledgor != null) {
+                                    sources.put(pledgor, shares);
+                                }
+                            }
+                            if (!sources.isEmpty()) {
+                                l.escrowSources().put(loanId, sources);
                             }
                         }
                     }
@@ -142,9 +159,11 @@ public final class MarketStore {
             }
             for (Map.Entry<UUID, Integer> e : l.escrows().entrySet()) {
                 yml.set(p + "escrows." + e.getKey() + ".shares", e.getValue());
-                String pledgor = l.escrowPledgors().get(e.getKey());
-                if (pledgor != null) {
-                    yml.set(p + "escrows." + e.getKey() + ".pledgor", pledgor);
+                Map<String, Integer> sources = l.escrowSources().get(e.getKey());
+                if (sources != null) {
+                    for (Map.Entry<String, Integer> s : sources.entrySet()) {
+                        yml.set(p + "escrows." + e.getKey() + ".sources." + s.getKey(), s.getValue());
+                    }
                 }
             }
             yml.set(p + "earnings-ring", new ArrayList<>(l.earningsRing()));

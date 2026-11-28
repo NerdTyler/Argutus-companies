@@ -6,6 +6,7 @@ import com.argutus.companies.gui.Prompts;
 import com.argutus.companies.hook.BlueMapHook;
 import com.argutus.companies.hook.CoreHook;
 import com.argutus.companies.hook.FactionsHook;
+import com.argutus.companies.hook.NpcsHook;
 import com.argutus.companies.listener.PerksListener;
 import com.argutus.companies.listener.ProtectionListener;
 import com.argutus.companies.listener.WorkListener;
@@ -62,6 +63,7 @@ public final class ArgutusCompanies extends JavaPlugin {
         getLogger().info("Banking ledger loaded: " + bankManager.loans().size() + " loan(s), "
                 + bankManager.applications().size() + " open application(s).");
         marketManager = new MarketManager(this, manager, new MarketStore(getDataFolder(), getLogger()));
+        marketManager.setNpcsHook(new NpcsHook(getLogger()));
         marketManager.load();
         getLogger().info("Stock market registry loaded: " + marketManager.listings().size() + " listing record(s).");
         blueMapHook = new BlueMapHook(getLogger());

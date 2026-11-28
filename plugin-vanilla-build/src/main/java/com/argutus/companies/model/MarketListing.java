@@ -12,11 +12,15 @@ import java.util.UUID;
  * MarketManager and MarketMath.
  *
  * The holder ledger maps holder keys ("PLAYER:&lt;uuid&gt;",
- * "COMPANY:&lt;uuid&gt;", "FACTION:&lt;uuid&gt;") to FREE share
- * counts. Pledged shares are NOT in the ledger - they sit in the
- * escrow map keyed by loan id, untradable and counted for no one's
- * control position until a court-ordered execution transfers them
- * (section 19.8). Outstanding = free holdings + escrowed shares.
+ * "COMPANY:&lt;uuid&gt;", "FACTION:&lt;uuid&gt;",
+ * "CITIZEN:&lt;uuid&gt;") to FREE share counts. Pledged shares are
+ * NOT in the ledger - they sit in the escrow map keyed by loan id,
+ * untradable and counted for no one's control position until a
+ * court-ordered execution transfers them (section 19.8). Since
+ * Rulings Pass 2 (F2) the escrow draw is pro-rata across ALL
+ * holders, so each escrow also records its per-holder SOURCE
+ * split: a release restores every holder exactly what was drawn
+ * from them. Outstanding = free holdings + escrowed shares.
  */
 public final class MarketListing {
 
@@ -28,8 +32,9 @@ public final class MarketListing {
     private final Map<String, Integer> holdings = new HashMap<>();
     /** loan id -> shares locked as that loan's equity collateral. */
     private final Map<UUID, Integer> escrows = new HashMap<>();
-    /** loan id -> holder key the escrow returns to on release / pays dividends to. */
-    private final Map<UUID, String> escrowPledgors = new HashMap<>();
+    /** loan id -> (holder key -> shares drawn from that holder). The release
+     *  split and the dividend base for escrowed shares (19.8, F2). */
+    private final Map<UUID, Map<String, Integer>> escrowSources = new HashMap<>();
     /** Daily operating results, oldest to newest, capped at the earnings window. */
     private final List<Double> earningsRing = new ArrayList<>();
     /** Daily treasury closes, oldest to newest, capped at the earnings window. */
@@ -64,7 +69,101 @@ public final class MarketListing {
 
     public Map<String, Integer> holdings() { return holdings; }
     public Map<UUID, Integer> escrows() { return escrows; }
-    public Map<UUID, String> escrowPledgors() { return escrowPledgors; }
+    public Map<UUID, Map<String, Integer>> escrowSources() { return escrowSources; }
+
+    /**
+     * Move a computed draw (holder key -> shares) out of the free
+     * ledger into a loan's escrow, recording the source split.
+     * Returns the total shares escrowed. Outstanding is conserved:
+     * shares move between the ledger and the escrow, never appear
+     * or vanish.
+     */
+    public int applyEscrowDraw(UUID loanId, Map<String, Integer> draw) {
+        int total = 0;
+        Map<String, Integer> sources = new HashMap<>();
+        for (Map.Entry<String, Integer> e : draw.entrySet()) {
+            int n = Math.min(Math.max(0, e.getValue()), sharesOf(e.getKey()));
+            if (n <= 0) {
+                continue;
+            }
+            addShares(e.getKey(), -n);
+            sources.put(e.getKey(), n);
+            total += n;
+        }
+        if (total > 0) {
+            escrows.merge(loanId, total, Integer::sum);
+            Map<String, Integer> existing = escrowSources.computeIfAbsent(loanId, k -> new HashMap<>());
+            sources.forEach((k, v) -> existing.merge(k, v, Integer::sum));
+        }
+        return total;
+    }
+
+    /**
+     * Cure/completion: the escrow dissolves and every source holder
+     * gets back exactly the shares drawn from them (19.8, F2).
+     * Returns the restored split (empty when the loan had no escrow).
+     */
+    public Map<String, Integer> releaseEscrowToSources(UUID loanId) {
+        Integer total = escrows.remove(loanId);
+        Map<String, Integer> sources = escrowSources.remove(loanId);
+        if (total == null || sources == null) {
+            return Map.of();
+        }
+        Map<String, Integer> restored = new HashMap<>();
+        for (Map.Entry<String, Integer> e : sources.entrySet()) {
+            if (e.getValue() > 0) {
+                addShares(e.getKey(), e.getValue());
+                restored.put(e.getKey(), e.getValue());
+            }
+        }
+        return restored;
+    }
+
+    /**
+     * Court-ordered execution: the escrow pool leaves the book
+     * (the manager credits it to the creditor). Returns the shares
+     * transferred; the source split is discarded - the shares are
+     * the creditor's now, not a loan against their old holders.
+     */
+    public int transferEscrow(UUID loanId) {
+        Integer total = escrows.remove(loanId);
+        escrowSources.remove(loanId);
+        return total == null ? 0 : Math.max(0, total);
+    }
+
+    /** Escrowed shares by source holder, summed over all loans: the
+     *  dividend base for escrowed shares (they pay their sources
+     *  while the loans perform, 19.7). */
+    public Map<String, Integer> escrowDividendBase() {
+        Map<String, Integer> out = new HashMap<>();
+        for (Map<String, Integer> sources : escrowSources.values()) {
+            sources.forEach((k, v) -> {
+                if (v > 0) {
+                    out.merge(k, v, Integer::sum);
+                }
+            });
+        }
+        return out;
+    }
+
+    /**
+     * Squeeze-out (19.3, F1): every free share not held by the CEO
+     * moves to the CEO. Escrows are untouched. Returns the moved
+     * split (holder key -> shares) the manager pays out on.
+     */
+    public Map<String, Integer> applySqueezeOut(String ceoKey) {
+        Map<String, Integer> moved = new HashMap<>();
+        for (Map.Entry<String, Integer> e : new HashMap<>(holdings).entrySet()) {
+            int n = Math.max(0, e.getValue());
+            if (n == 0 || e.getKey().equals(ceoKey)) {
+                continue;
+            }
+            addShares(e.getKey(), -n);
+            addShares(ceoKey, n);
+            moved.put(e.getKey(), n);
+        }
+        return moved;
+    }
 
     public int sharesOf(String holderKey) {
         return Math.max(0, holdings.getOrDefault(holderKey, 0));

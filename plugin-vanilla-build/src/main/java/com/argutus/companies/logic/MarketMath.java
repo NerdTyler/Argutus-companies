@@ -1,5 +1,7 @@
 package com.argutus.companies.logic;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -37,8 +39,9 @@ public final class MarketMath {
     }
 
     /** Who can hold shares (section 19.2). Escrow is NOT a holder type:
-     *  pledged shares leave the holder ledger entirely (19.8). */
-    public enum HolderType { PLAYER, COMPANY, FACTION }
+     *  pledged shares leave the holder ledger entirely (19.8). CITIZEN
+     *  keys an ArgutusNPCs citizen by record id (19.15, Rulings Pass 2). */
+    public enum HolderType { PLAYER, COMPANY, FACTION, CITIZEN }
 
     /** A registry holder: a money-rail identity in this plugin. */
     public record Holder(HolderType type, UUID id) {
@@ -257,6 +260,103 @@ public final class MarketMath {
     public static boolean isControl(int shares, int outstanding, Config cfg) {
         return outstanding > 0 && shares > 0
                 && shares * 100.0 > cfg.controlPercent() * outstanding + 1e-9;
+    }
+
+    // ---------- pledge escrow draw (19.8, F2: pro-rata across ALL holders) ----------
+
+    /**
+     * The pro-rata escrow draw: {@code wanted} shares taken from the
+     * free holdings in exact proportion to what each holder holds.
+     * Exact integer arithmetic - every holder contributes
+     * floor(take x held / total), the leftover units go one each to
+     * the largest remainders (ties: larger holding, then key, so the
+     * draw is deterministic). Guarantees: the draw sums to exactly
+     * min(wanted, total free), no holder is drawn past their balance,
+     * and a pledge larger than the float takes the whole float
+     * proportionally (the section 18 percent record backstops the
+     * shortfall). Holders with zero free shares contribute nothing.
+     */
+    public static Map<String, Integer> proRataDraw(Map<String, Integer> holdings, int wanted) {
+        Map<String, Integer> out = new LinkedHashMap<>();
+        if (holdings == null || wanted <= 0) {
+            return out;
+        }
+        long total = 0;
+        for (int v : holdings.values()) {
+            total += Math.max(0, v);
+        }
+        if (total <= 0) {
+            return out;
+        }
+        long take = Math.min((long) wanted, total);
+        record Part(String key, int held, long rem) {
+        }
+        List<Part> parts = new ArrayList<>();
+        Map<String, Long> draw = new LinkedHashMap<>();
+        long floored = 0;
+        for (Map.Entry<String, Integer> e : holdings.entrySet()) {
+            int held = Math.max(0, e.getValue());
+            if (held == 0) {
+                continue;
+            }
+            long num = take * held;
+            draw.put(e.getKey(), num / total);
+            floored += num / total;
+            parts.add(new Part(e.getKey(), held, num % total));
+        }
+        long leftover = take - floored;
+        parts.sort(Comparator.comparingLong(Part::rem).reversed()
+                .thenComparing(Comparator.comparingInt(Part::held).reversed())
+                .thenComparing(Part::key));
+        for (Part p : parts) {
+            if (leftover <= 0) {
+                break;
+            }
+            if (draw.get(p.key()) < p.held()) {
+                draw.merge(p.key(), 1L, Long::sum);
+                leftover--;
+            }
+        }
+        for (Map.Entry<String, Long> e : draw.entrySet()) {
+            if (e.getValue() > 0) {
+                out.put(e.getKey(), e.getValue().intValue());
+            }
+        }
+        return out;
+    }
+
+    // ---------- squeeze-out delisting (19.3, F1) ----------
+
+    /**
+     * A squeeze-out quote: every free share NOT held by the CEO is
+     * force-bought at the close price, in full - no spread, because
+     * a squeezed holder did not choose to trade. Escrowed shares are
+     * not in the holdings map and are never quoted. The total cost
+     * is the exact sum of the per-holder payouts (each rounded to
+     * the cent), so the CEO's funding check and the payouts can
+     * never disagree by rounding.
+     */
+    public record SqueezeQuote(double price, int minorityShares, int holderCount,
+                               Map<String, Double> payouts, double totalCost) {
+    }
+
+    public static SqueezeQuote squeezeQuote(Map<String, Integer> holdings, String ceoKey, double price) {
+        Map<String, Double> payouts = new LinkedHashMap<>();
+        int shares = 0;
+        double total = 0;
+        if (holdings != null) {
+            for (Map.Entry<String, Integer> e : holdings.entrySet()) {
+                int n = Math.max(0, e.getValue());
+                if (n == 0 || e.getKey().equals(ceoKey)) {
+                    continue;
+                }
+                double pay = round2(Math.max(0, price) * n);
+                payouts.put(e.getKey(), pay);
+                shares += n;
+                total += pay;
+            }
+        }
+        return new SqueezeQuote(price, shares, payouts.size(), payouts, round2(total));
     }
 
     /** Largest free holder's key, or null when the registry is empty. */

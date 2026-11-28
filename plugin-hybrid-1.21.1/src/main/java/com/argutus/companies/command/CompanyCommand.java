@@ -680,6 +680,22 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 Company co = manager().companyOf(player.getUniqueId());
                 if (co == null) {
                     tell(sender, "&cYou have no company to delist.");
+                    return;
+                }
+                // Squeeze-out parity (19.12/F1): the text surface shows the
+                // SAME quote the GUI confirm screen shows, and a money-moving
+                // delist needs the explicit confirm step on both surfaces.
+                boolean confirm = args.length >= 3 && args[2].equalsIgnoreCase("confirm");
+                MarketMath.SqueezeQuote q = market().squeezeQuote(co);
+                if (!confirm && q != null && q.minorityShares() > 0) {
+                    tell(sender, "Delisting " + co.name() + " is a SQUEEZE-OUT (SPEC 19.3):");
+                    tell(sender, " - Force-buy " + q.minorityShares() + " minority shares from "
+                            + q.holderCount() + " holder(s) at the close price "
+                            + CompanyManager.money(q.price()) + "/share");
+                    tell(sender, " - You pay " + CompanyManager.money(q.totalCost())
+                            + " from YOUR OWN balance (no spread - forced sellers get the full price)");
+                    tell(sender, " - Escrowed pledge shares are NOT bought out and survive delisting.");
+                    tell(sender, "Run /company market delist confirm to execute.");
                 } else {
                     err(sender, market().delistCompany(player, co));
                 }
@@ -737,6 +753,10 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             MarketMath.Holder h = MarketMath.Holder.parse(majority);
             tell(sender, "Majority holder: " + (h == null ? majority : market().holderName(h))
                     + " (" + l.sharesOf(majority) + " shares)");
+        }
+        String citizens = market().citizenStakeLine(l);
+        if (citizens != null) {
+            tell(sender, citizens + " (via ArgutusNPCs)");
         }
     }
 
@@ -1498,6 +1518,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             switch (args[1].toLowerCase()) {
                 case "info", "buy", "sell", "control", "boardclaim" ->
                         market().listedCompanies().forEach(c -> out.add(c.name()));
+                case "delist" -> out.add("confirm");
                 case "portfolio" -> out.addAll(List.of("self", "company", "faction"));
                 case "admin" -> out.addAll(List.of("close", "npctrader", "ceiling", "audit"));
                 default -> {

@@ -210,3 +210,70 @@ conserves the pool to the cent (sum ≤ pool, dust stays).
   (vanilla had players online; hybrid was mid-restart by another
   coordinator's deploy). Gated deploy chains land them at verified
   empty windows.
+
+## Rulings Pass 2 — the three forks (SPEC §19.3/§19.8/§19.15), 2026-11-27
+
+Version **1.3.0** (vanilla) / **1.3.0-hybrid1** (hybrid), built + tested +
+staged ONLY — not deployed. Tyler's rulings (2026-11-27 22:40 EST):
+"npcs can be investors, do all 3" — all three alternatives adopted over
+the 1.2.0 builder's keep-as-built recommendations. SPEC §19 amended
+first (Rulings Pass 2 header, §19.2/19.3/19.6/19.7/19.8/19.12/19.14,
+new §19.15).
+
+### Built
+- **F1 — Squeeze-out delisting (§19.3):** a CEO with outside holders
+  delists by force-buying ALL minority (non-escrowed) shares at the
+  last close price, funded from his PERSONAL balance (never the
+  treasury); if he cannot fund it, the delist fails and nothing
+  moves. Full close price, no spread (forced sellers did not choose
+  to trade); shares transfer to the CEO; escrows are NOT bought out
+  and survive. `MarketMath.squeezeQuote` is the single quote both
+  surfaces show: GUI listing-desk confirm lines + text
+  `/company market delist` prints the quote and requires
+  `delist confirm`. A citizen minority blocks the squeeze while the
+  purse rail cannot pay them (money is never destroyed by a
+  missing/refusing rail).
+- **F2 — Pro-rata pledge escrow (§19.8):** equity pledges on listed
+  companies now escrow shares drawn PRO-RATA across ALL free
+  holders (`MarketMath.proRataDraw`, exact integer arithmetic:
+  floors + largest remainders, deterministic; total equals the
+  pledge amount to the share; pledge > float takes the whole float,
+  §18 percent record backstops the rest). The registry records the
+  per-holder source split on MarketListing (`escrowSources`,
+  persisted in market.yml with legacy single-pledgor migration):
+  release restores EACH holder exactly; execution transfers the
+  whole pool to the creditor as before; escrowed shares' dividends
+  pay their source holders pro-rata.
+- **F3 — Citizen investors (§19.15):** CITIZEN holder type in the
+  registry. Companies exposes the citizen API on MarketManager
+  (`isListed`, `marketPrice`, `listedCompanyIds`, `citizenShares`,
+  `citizenBuy`, `citizenSell`) running the SAME core trade path
+  (same price/spread/caps/floor); citizen money moves only through
+  the new `NpcsHook` into ArgutusNPCs' purse seam family
+  (`citizenPurse` / `withdrawCitizenPurse` / `depositCitizenPurse` /
+  `citizenReceivable` / `citizenName` on NpcManager). Players can
+  never act for a citizen (authorization refuses structurally).
+  Dividends to citizens are deposit-first: a refused dividend
+  (dead/departed citizen, rail down) stays in the treasury.
+  The NPCs side (ArgutusNpcs 1.3.1) holds the decision logic:
+  `CitizenInvestor` daily pass + `CitizenInvestMath` + `MarketHook`,
+  config under `citizen-investing:`.
+
+### Tests
+JUnit, house style. Vanilla: **63 run, 0 failures** (54 baseline +
+5 new MarketMathTest + 4 new MarketListingTest). Hybrid: **63 run,
+0 failures**. New coverage: pro-rata draw exactness/proportionality/
+partial-over-float; escrow conservation (outstanding invariant),
+release restores every holder exactly across two loans, execution
+pool transfer + dividend base; squeeze quote at full price with the
+CEO excluded and conservation on application; the F1 attack bound
+(intraday wash volume cannot move the close price a squeeze executes
+at); citizen holder keys + dividend split inclusion.
+
+### Known scope notes (flagged, never silent)
+- Citizen shares persist under the citizen's registry key after
+  death/departure; estate/exit handling for shareholdings is NPCs-side
+  future work (the purse waterfall covers cash only).
+- Citizens never exercise board/control rights in v1 (no player may
+  act for them, and the NPCs pass only buys); a citizen majority is
+  shown on the info surfaces, it does not fire a takeover itself.
