@@ -343,10 +343,29 @@ public final class CompanyStore {
 
     private void write(File file, YamlConfiguration yml) {
         try {
-            file.getParentFile().mkdirs();
-            yml.save(file);
+            saveAtomic(file, yml);
         } catch (IOException e) {
             logger.severe("Failed to save " + file.getName() + ": " + e.getMessage());
         }
     }
+
+    /**
+     * Audit MED-8 (1.3.3): atomic save - write a temp file in the same
+     * directory, then atomic-rename over the live file, so a crash or
+     * power loss mid-save can never corrupt the only copy of the data.
+     */
+    static void saveAtomic(File file, YamlConfiguration yml) throws IOException {
+        file.getParentFile().mkdirs();
+        File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
+        yml.save(tmp);
+        try {
+            java.nio.file.Files.move(tmp.toPath(), file.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+            java.nio.file.Files.move(tmp.toPath(), file.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
 }

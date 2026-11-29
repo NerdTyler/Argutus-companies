@@ -1633,8 +1633,15 @@ public final class CompanyManager {
         }
         if (fill.stateTax() > 0 && factions != null) {
             FactionsHook.FactionInfo owner = factions.claimOwnerAt(player.getLocation(), player.getUniqueId());
-            if (owner != null) {
-                factions.treasuryDeposit(owner.id(), fill.stateTax());
+            if (owner != null && !factions.treasuryDeposit(owner.id(), fill.stateTax())) {
+                // Audit LOW-6: the tax slice was already withdrawn from
+                // the company treasury as part of treasurySpent - a
+                // failed deposit must not destroy it. Refund the slice
+                // to the company treasury (seller and sale stay whole;
+                // the fundedFill invariant held on the success legs).
+                co.treasuryDeposit(fill.stateTax());
+                plugin.getLogger().warning("State tax deposit of " + money(fill.stateTax()) + " to faction "
+                        + owner.name() + " failed - refunded to " + co.name() + "'s treasury (audit LOW-6).");
             }
         }
         save();

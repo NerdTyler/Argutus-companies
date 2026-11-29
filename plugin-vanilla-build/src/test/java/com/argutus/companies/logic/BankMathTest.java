@@ -151,6 +151,34 @@ class BankMathTest {
     }
 
     @Test
+    void garnishmentDrawsStackFromTheRemainder() {
+        // Audit LOW-7: two defaulted loans at the 0.10 floor share draw
+        // against ONE landing of 1000: the first takes 10% of 1000 =
+        // 100, the second takes 10% of the 900 REMAINDER = 90 - not
+        // another 100 off the full amount.
+        assertArrayEquals(new double[]{100, 90},
+                BankMath.garnishmentDraws(1000, new double[]{0.10, 0.10}), 1e-9);
+        // A single loan is unchanged (the pre-fix behaviour for one loan).
+        assertArrayEquals(new double[]{20},
+                BankMath.garnishmentDraws(200, new double[]{0.10}), 1e-9);
+        // No loans, no landing: nothing draws.
+        assertArrayEquals(new double[]{}, BankMath.garnishmentDraws(1000, new double[]{}), 1e-9);
+        assertArrayEquals(new double[]{0}, BankMath.garnishmentDraws(0, new double[]{0.5}), 1e-9);
+    }
+
+    @Test
+    void garnishmentDrawsKeepTheRepublicCarveOut() {
+        // The R10 carve-out is locked: garnishmentShare still zeroes a
+        // forbidding Republic's component, and a zeroed share draws 0
+        // while leaving the remainder WHOLE for the next loan (LOW-7's
+        // remainder arithmetic must not resurrect or dilute it).
+        double republicShare = BankMath.garnishmentShare(0.25, true, "republic", cfg);
+        assertEquals(0, republicShare, 1e-9);
+        assertArrayEquals(new double[]{0, 100},
+                BankMath.garnishmentDraws(1000, new double[]{republicShare, 0.10}), 1e-9);
+    }
+
+    @Test
     void lockoutAndValuationReads() {
         assertTrue(BankMath.creditLockedOut(true));
         assertFalse(BankMath.creditLockedOut(false));

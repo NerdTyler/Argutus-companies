@@ -47,6 +47,8 @@ public final class NpcsHook {
     private final Logger logger;
     private boolean resolved;
     private boolean ok;
+    private boolean absentWarned;
+    private boolean notReadyWarned;
     private Object manager;
     private Method balanceM, withdrawM, depositM, receivableM, nameM;
     private boolean heirResolved;
@@ -60,27 +62,60 @@ public final class NpcsHook {
         if (resolved) {
             return ok;
         }
-        resolved = true;
-        try {
-            Plugin plugin = Bukkit.getPluginManager().getPlugin("ArgutusNPCs");
-            if (plugin == null) {
-                logger.info("ArgutusNPCs not present - citizen share holders cannot trade or be paid.");
-                return false;
+        // Audit HIGH-1 (1.3.3), the ArgutusNPCs 1.4.2 pattern: TRANSIENT
+        // outcomes (plugin absent, not yet enabled, manager not yet
+        // built) are NEVER cached - the next call retries. Only a
+        // genuine post-enable SIGNATURE failure hard-caches, with a
+        // distinguishing log line.
+        Plugin plugin = Bukkit.getPluginManager().getPlugin("ArgutusNPCs");
+        if (plugin == null || !plugin.isEnabled()) {
+            if (!absentWarned) {
+                absentWarned = true;
+                logger.info("ArgutusNPCs not present (yet) - citizen share holders cannot trade or be paid for now, will retry.");
             }
-            manager = plugin.getClass().getMethod("manager").invoke(plugin);
+            return false;
+        }
+        Object mgrObj;
+        try {
+            mgrObj = plugin.getClass().getMethod("manager").invoke(plugin);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            if (!notReadyWarned) {
+                notReadyWarned = true;
+                logger.info("ArgutusNPCs present but its manager is not ready yet - will retry.");
+            }
+            return false;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            resolved = true;
+            ok = false;
+            logger.warning("ArgutusNPCs signature failure (hard-cached, will not retry): "
+                    + e.getMessage() + " - citizen share rails OFF.");
+            return false;
+        }
+        if (mgrObj == null) {
+            if (!notReadyWarned) {
+                notReadyWarned = true;
+                logger.info("ArgutusNPCs present but its manager is not built yet - will retry.");
+            }
+            return false;
+        }
+        try {
+            manager = mgrObj;
             Class<?> mc = manager.getClass();
             balanceM = mc.getMethod("citizenPurse", UUID.class);
             withdrawM = mc.getMethod("withdrawCitizenPurse", UUID.class, double.class);
             depositM = mc.getMethod("depositCitizenPurse", UUID.class, double.class);
             receivableM = mc.getMethod("citizenReceivable", UUID.class);
             nameM = mc.getMethod("citizenName", UUID.class);
+            resolved = true;
             ok = true;
             logger.info("ArgutusNPCs hooked - citizen investors live (SPEC 19.15).");
             return true;
         } catch (ReflectiveOperationException | RuntimeException e) {
-            logger.warning("ArgutusNPCs citizen purse seam not found (" + e.getMessage()
-                    + ") - citizen share rails OFF.");
+            resolved = true;
             ok = false;
+            manager = null;
+            logger.warning("ArgutusNPCs citizen purse signature failure (hard-cached, will not retry): "
+                    + e.getMessage() + " - citizen share rails OFF.");
             return false;
         }
     }
@@ -141,15 +176,22 @@ public final class NpcsHook {
         if (heirResolved) {
             return recordsM != null;
         }
-        heirResolved = true;
+        // Audit HIGH-1 (1.3.3): a not-yet-resolved base seam is
+        // TRANSIENT - it must not latch the heir lookup off for the
+        // session. Only a genuine records() signature failure against
+        // the resolved manager hard-caches.
         if (!resolve()) {
             return false;
         }
         try {
             recordsM = manager.getClass().getMethod("records");
+            heirResolved = true;
             return true;
         } catch (ReflectiveOperationException | RuntimeException e) {
+            heirResolved = true;
             recordsM = null;
+            logger.warning("ArgutusNPCs records() signature failure (hard-cached, will not retry): "
+                    + e.getMessage() + " - citizen heir lookups off.");
             return false;
         }
     }

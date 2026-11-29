@@ -547,6 +547,7 @@ public final class MarketManager {
         manager.announce(co, co.name() + " has delisted from the stock market. Pledge escrows are unaffected.");
         CompanyEvents.emit(plugin, "market_delisted", co, actor.getName(), co.name() + " delisted");
         save();
+        manager.save(); // audit LOW-8: the squeeze-out legs moved Vault money and company treasuries (companies.yml ledgers)
         return null;
     }
 
@@ -751,6 +752,7 @@ public final class MarketManager {
         l.addShares(buyer.key(), shares);
         l.tradedToday().merge(buyer.key(), shares, Integer::sum);
         save();
+        manager.save(); // audit LOW-8: the draw/value legs moved Vault money and company treasuries (companies.yml ledgers)
         return TradeResult.ok(shares, q.value(), q.spreadBurned(), q.totalCost());
     }
 
@@ -803,6 +805,7 @@ public final class MarketManager {
         l.addShares(seller.key(), -fill);
         l.tradedToday().merge(seller.key(), fill, Integer::sum);
         save();
+        manager.save(); // audit LOW-8: the proceeds leg moved Vault money / a company treasury (companies.yml ledger)
         return TradeResult.ok(fill, q.value(), q.spreadBurned(), q.sellerReceives());
     }
 

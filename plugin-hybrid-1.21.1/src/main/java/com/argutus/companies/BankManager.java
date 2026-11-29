@@ -695,24 +695,51 @@ public final class BankManager {
      * holder's share is 0 and nothing is drawn.
      */
     public void applyGarnishment(UUID playerId, double wage) {
+        // Audit LOW-7: collect this player's garnished defaulted loans
+        // first, then draw IN ORDER - each loan's draw is computed from
+        // the remainder of the landing amount after earlier loans drew
+        // (BankMath.garnishmentDraws), never each from the full amount.
+        // Shares come from loan.garnishmentShare() exactly as locked
+        // (the R10 Republic carve-out zeroed them at signing time).
+        List<Loan> targets = new ArrayList<>();
         for (Loan loan : loans.values()) {
             if (loan.borrowerType() == Loan.PartyType.PLAYER && loan.borrowerId().equals(playerId)
                     && loan.state() == Loan.State.DEFAULTED && loan.garnishmentActive()) {
-                double amt = BankMath.garnishmentAmount(wage, loan.garnishmentShare());
-                if (amt > 0 && manager.withdraw(playerId, amt)) {
-                    pay(loan.creditorType(), loan.creditorId(), amt);
-                    loan.addPaid(amt);
-                    reduceDefaultEntry(loan, amt);
-                    if (loan.remaining() <= 0 && loan.missedAmount() <= 0) {
-                        loan.setState(Loan.State.CLOSED);
-                        loan.setGarnishmentActive(false);
-                        settleDefaultEntry(loan, 0);
-                        addCredit(Loan.PartyType.PLAYER, playerId, loan.borrowerName(), CreditEntry.Kind.CURE,
-                                loan.id(), 0, "Default satisfied through garnishment");
-                    }
-                    save();
-                }
+                targets.add(loan);
             }
+        }
+        if (targets.isEmpty()) {
+            return;
+        }
+        double[] shares = new double[targets.size()];
+        for (int i = 0; i < targets.size(); i++) {
+            shares[i] = targets.get(i).garnishmentShare();
+        }
+        double[] draws = BankMath.garnishmentDraws(wage, shares);
+        boolean drew = false;
+        for (int i = 0; i < targets.size(); i++) {
+            Loan loan = targets.get(i);
+            double amt = draws[i];
+            if (amt > 0 && manager.withdraw(playerId, amt)) {
+                pay(loan.creditorType(), loan.creditorId(), amt);
+                loan.addPaid(amt);
+                reduceDefaultEntry(loan, amt);
+                if (loan.remaining() <= 0 && loan.missedAmount() <= 0) {
+                    loan.setState(Loan.State.CLOSED);
+                    loan.setGarnishmentActive(false);
+                    settleDefaultEntry(loan, 0);
+                    addCredit(Loan.PartyType.PLAYER, playerId, loan.borrowerName(), CreditEntry.Kind.CURE,
+                            loan.id(), 0, "Default satisfied through garnishment");
+                }
+                drew = true;
+                save();
+            }
+        }
+        if (drew) {
+            // Audit LOW-8: a COMPANY creditor's pay() leg mutated a
+            // company treasury (an in-memory ledger in companies.yml) -
+            // persist it now, not at the next periodic save.
+            manager.save();
         }
     }
 

@@ -8,6 +8,24 @@ industries), BlueMap (HQ markers), MC Bridge event feed (theater).
 Companies are a parallel layer to factions: a player can belong to a faction
 AND a company at once.
 
+## 1.3.3 audit-fix note (2026-11-28)
+
+Built + tested + staged only, not deployed. HIGH-8: the dead
+Jobs-counter seam in `CoreHook` is RETIRED (no caller existed; the
+treasury-funded exchange of §12/1.3.2 is the only sell path). HIGH-1:
+Core/Factions/NPCs hooks follow the NPCs 1.4.2 transient-never-cached
+discipline. LOW-6: a failed state-tax treasury deposit on an exchange
+sale refunds the slice to the company treasury (never destroyed).
+LOW-7: garnishment draws stack from the landing remainder
+(`BankMath.garnishmentDraws`); garnishment SHARES and the R10 Republic
+carve-out are unchanged. MED-15: Companies-side contract completion
+verified escrow-exactly-once (state-guarded); the unguarded reflective
+completion entry point lives in ArgutusNPCs and is that lane's fix.
+LOW-8/MED-8: prompt saves after Vault/ledger legs on the market trade,
+squeeze-out and garnishment paths; all stores save atomically
+(temp + rename). LOW-13: pom/plugin.yml aligned at 1.3.3. Full detail
+in BUILD_LOG.md.
+
 ## 1. The company
 - A player founds a company (name) and becomes its **CEO**.
 - Roles: **CEO** (owner powers) · **Board members** (appointed by the CEO,

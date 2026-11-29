@@ -248,6 +248,26 @@ public final class BankMath {
         return round2(Math.max(0, wage) * Math.max(0, Math.min(1, share)));
     }
 
+    /**
+     * Per-loan garnishment draws against ONE landing amount (audit
+     * LOW-7): loans draw in order, each from the REMAINDER left after
+     * the earlier loans drew - never each from the full landing, which
+     * stacked the combined draw past one loan's court share. The
+     * SHARES are exactly as locked (garnishmentShare and the R10
+     * Republic carve-out above are untouched - a zeroed share draws 0
+     * and leaves the remainder whole for the next loan); only the base
+     * each subsequent draw is computed from changes.
+     */
+    public static double[] garnishmentDraws(double landingAmount, double[] shares) {
+        double[] out = new double[shares.length];
+        double remaining = Math.max(0, landingAmount);
+        for (int i = 0; i < shares.length; i++) {
+            out[i] = garnishmentAmount(remaining, shares[i]);
+            remaining = round2(remaining - out[i]);
+        }
+        return out;
+    }
+
     // ---------- credit record / lockout (18.6, 18.14) ----------
 
     /** Server-wide credit lockout: an open (uncured) default blocks all new credit, everywhere. */

@@ -33,6 +33,8 @@ public final class FactionsHook {
     private final Logger logger;
     private boolean resolved;
     private boolean ok;
+    private boolean absentWarned;
+    private boolean notReadyWarned;
     private Object manager;
     private Method claimOwnerAtMethod;
     private Method factionOfMethod;
@@ -50,14 +52,46 @@ public final class FactionsHook {
         if (resolved) {
             return ok;
         }
-        resolved = true;
-        try {
-            Plugin plugin = Bukkit.getPluginManager().getPlugin("ArgutusFactions");
-            if (plugin == null) {
-                logger.info("ArgutusFactions not present - companies run stateless (no tenancy/government layer).");
-                return false;
+        // Audit HIGH-1 (1.3.3), the ArgutusNPCs 1.4.2 pattern: TRANSIENT
+        // outcomes (plugin absent, not yet enabled, manager not yet
+        // built) are NEVER cached - the next call retries. Only a
+        // genuine post-enable SIGNATURE failure hard-caches, with a
+        // distinguishing log line. (The treasury/members sub-resolvers
+        // below were already success-only and stay that way.)
+        Plugin plugin = Bukkit.getPluginManager().getPlugin("ArgutusFactions");
+        if (plugin == null || !plugin.isEnabled()) {
+            if (!absentWarned) {
+                absentWarned = true;
+                logger.info("ArgutusFactions not present (yet) - companies run stateless for now, will retry.");
             }
-            manager = plugin.getClass().getMethod("manager").invoke(plugin);
+            return false;
+        }
+        Object mgrObj;
+        try {
+            mgrObj = plugin.getClass().getMethod("manager").invoke(plugin);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            // manager() exists but threw - target mid-enable: transient.
+            if (!notReadyWarned) {
+                notReadyWarned = true;
+                logger.info("ArgutusFactions present but its manager is not ready yet - will retry.");
+            }
+            return false;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            resolved = true;
+            ok = false;
+            logger.warning("ArgutusFactions signature failure (hard-cached, will not retry): "
+                    + e.getMessage() + " - government layer off.");
+            return false;
+        }
+        if (mgrObj == null) {
+            if (!notReadyWarned) {
+                notReadyWarned = true;
+                logger.info("ArgutusFactions present but its manager is not built yet - will retry.");
+            }
+            return false;
+        }
+        try {
+            manager = mgrObj;
             Class<?> mgr = manager.getClass();
             claimOwnerAtMethod = mgr.getMethod("claimOwnerAt", Location.class);
             factionOfMethod = mgr.getMethod("factionOf", UUID.class);
@@ -70,14 +104,17 @@ public final class FactionsHook {
             fLeader = factionClass.getMethod("leader");
             fMembers = factionClass.getMethod("members");
             fTreasury = factionClass.getMethod("treasury");
-            Object probe = null;
             // treasury methods live on TreasuryLedger; resolve lazily via a live faction if one exists.
+            resolved = true;
             ok = true;
             logger.info("ArgutusFactions hooked - tenancy and government layer live.");
             return true;
-        } catch (ReflectiveOperationException e) {
-            logger.warning("ArgutusFactions hook failed (" + e.getMessage() + ") - government layer off.");
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            resolved = true;
             ok = false;
+            manager = null;
+            logger.warning("ArgutusFactions signature failure (hard-cached, will not retry): "
+                    + e.getMessage() + " - government layer off.");
             return false;
         }
     }

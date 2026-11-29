@@ -1,5 +1,83 @@
 # BUILD_LOG — ArgutusCompanies
 
+## Audit-fix sweep — 1.3.3, 2026-11-28
+
+Version **1.3.3** (vanilla) / **1.3.3-hybrid1** (hybrid), built + tested +
+staged ONLY — not deployed. Fixes from the 2026-11-28 codebase audit
+(`~/workspace/argutus-audit-2026-11-28.md`). No locked number moved:
+exchange math, contract math, squeeze/escrow math and garnishment
+SHARES are byte-for-byte the 1.3.2 rules; the Republic garnishment
+carve-out (`BankMath.garnishmentShare`, R10) is behaviorally identical
+and covered by a dedicated regression test.
+
+- **HIGH-8 RESOLVED (retired) — dead Jobs-counter seam removed:**
+  `CoreHook`'s `resolveJobsCounter` / `counterAvailable` /
+  `routeThroughCounter` probed method names matching nothing Core
+  exposes, latched on first probe, and promised a fail-closed cap
+  discipline that did not exist. A tree-wide grep across BOTH variants
+  verified NO caller of the seam exists (the counter routing was
+  removed from the sell path in 1.3.2 under the realism directive), so
+  the seam and its misleading comments are deleted, with a retirement
+  note in the class javadoc. Retirement chosen over repair: wiring it
+  to Core's real `earnThroughDailyCounter` API would resurrect a
+  routing Tyler deliberately removed, for zero callers.
+- **HIGH-1 FIXED — hook cache-first disease (Companies hooks):**
+  `CoreHook` skills seam, `FactionsHook` and `NpcsHook` (base seam +
+  heir lookup latch) now follow the proven ArgutusNPCs 1.4.2 pattern:
+  transients (target absent / not yet enabled / manager not yet built)
+  are NEVER cached and retry on the next call; only genuine post-enable
+  signature failures hard-cache, with a distinguishing log line.
+  FactionsHook's treasury/members sub-resolvers were already
+  success-only and are unchanged; FaithHook and BlueMapHook's
+  API-not-ready branch were audit-cited exemplars and are unchanged.
+- **LOW-6 FIXED — exchange tax slice can no longer burn:**
+  `sellIndustryGoods` ignored the state-tax `treasuryDeposit` result
+  after the treasury withdraw; a failed deposit destroyed the tax
+  amount. The result is now checked: on failure the slice is refunded
+  to the company treasury and the failure is logged. The success path
+  is untouched (playerNet + stateTax == treasurySpent == grossFunded).
+- **LOW-7 FIXED — garnishment stacking:** `applyGarnishment` computed
+  every defaulted loan's draw from the FULL landing amount. Loans now
+  draw in order from the remainder (new pure
+  `BankMath.garnishmentDraws`), so the combined draw can no longer
+  exceed the shares applied sequentially to what actually landed.
+  Shares themselves — including the Republic carve-out zeroing — are
+  computed exactly as before.
+- **MED-15 RESOLVED — NOT a Companies defect (NPCs-side guard owed):**
+  Companies-side completion consumes the held escrow exactly once:
+  escrow is withdrawn at post and exists only as the contract record;
+  `completeContract` sets COMPLETED first and is reachable only from
+  state-guarded paths (`deliverContract` / `confirmContract` require
+  ACCEPTED), and refunds fire only from OPEN/ACCEPTED
+  (`cancelContract`, `contractTick`) — a completed contract can
+  neither pay nor refund again through Companies. The residual hole is
+  in ArgutusNPCs' reflective `CompaniesHook.npcCompleteDelivery`
+  (NPCs tree, another lane): it sets COMPLETED and deposits a
+  caller-supplied reward with NO state/acceptor check of its own, so
+  its exactly-once property rests entirely on its single caller's
+  accept-guard sequencing. The NPCs fix: re-read the live contract,
+  require state == ACCEPTED and acceptorCompany == the paying
+  company, and pay the reward read from the live record. (Also noted
+  for that lane: the NPC path pays the full reward with none of
+  Companies' contract tax / Junta premium / discount handling.)
+- **LOW-8 MITIGATED — crash-window Vault/ledger skew:** the paths
+  that moved Vault money or company-treasury ledgers without a prompt
+  companies.yml save now save immediately: market `coreBuy` /
+  `coreSell`, the `delistCompany` squeeze-out, and `applyGarnishment`
+  (company-creditor leg). All other Vault-affecting paths were audited
+  and already save promptly (interactive treasury/contract/deposit
+  paths save in-method; payday/upkeep/bank-service/market-close daily
+  cycles save in their tick wrappers). Residual exposure is only the
+  Factions-treasury legs, whose ledger lives in ArgutusFactions' own
+  store (outside this plugin's save reach).
+- **MED-8 FIXED — atomic saves:** all three Companies stores
+  (companies/contracts, banking, market) now write a temp file and
+  atomic-rename over the live file; a crash mid-save can no longer
+  corrupt the only copy.
+- **LOW-13 FIXED — version alignment:** pom.xml was stale at 1.1.0
+  while plugin.yml shipped 1.3.2; both files now carry 1.3.3 /
+  1.3.3-hybrid1 in both variants.
+
 ## Realism-directive pass — 1.3.2, 2026-11-27
 
 Version **1.3.2** (vanilla) / **1.3.2-hybrid1** (hybrid), built + tested +
