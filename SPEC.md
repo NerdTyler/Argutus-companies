@@ -2651,6 +2651,54 @@ id). The seam is drawn so each plugin keeps its own money:
   heir probe reads as "no heir" — shares are never moved on a
   guess beyond the verified death.
 
+## 1.3.15 delivery-item guard hotfix (2026-11-30)
+
+Built + tested + staged only, not deployed. LIVE DEFECT: a
+Director-materials contract was posted with item id `WOOL`, which
+is not a real Bukkit material in MC 26.3 (only the concrete
+colours — WHITE_WOOL etc.), making the contract undeliverable;
+the hauler discovered it only at delivery time. Guard rail so no
+poster can ever create such a contract again:
+
+1. **One rule, one wording** — `Contract.deliverableItem(String)`
+   (resolves via `Material.matchMaterial`; null/blank never
+   deliver) and `Contract.unknownItemMessage(String)` (names the
+   offending id). Only DELIVERY contracts are guarded; SERVICE
+   contracts carry no item and are untouched.
+2. **Chokepoint: the Contract constructor.** Every creation path
+   funnels through it, so it throws `IllegalArgumentException`
+   (message naming the item) for an unresolvable DELIVERY item:
+   - `CompanyManager.postContract` (the player command + GUI
+     wizard) PRE-checks with the same predicate before any escrow
+     moves: the poster gets the refusal as the normal error
+     string, a warning naming the item is logged, and no record
+     is created.
+   - The NPCs Director/shortfall hook does NOT use postContract —
+     its `CompaniesHook.postDeliveryContract` constructs Contract
+     reflectively and inserts it into the manager's contract map.
+     The constructor throw makes that `newInstance` fail: the
+     hook logs the failure and returns null, and every NPCs call
+     site already refunds its escrow on null. No record created.
+   - The store load path catches `IllegalArgumentException` per
+     record, so a pre-existing bad record is skipped at load with
+     a log line naming the item — the rest of the board loads.
+3. **Pre-existing bad records on accept/deliver.** Accept never
+   resolved the material (a bad contract could be silently
+   accepted, trapping the acceptor): `acceptContract` now refuses
+   an unresolvable DELIVERY item, naming it. Deliver already
+   failed cleanly (no throw) but with a message that named
+   nothing: it now names the item via the shared wording. The
+   delivery-chest listener already handled a null material
+   without throwing and its messages already name the item — no
+   change there.
+4. **No shipped behaviour moved:** every existing flow posts
+   concrete ids (command/GUI uppercase the typed name; NPCs posts
+   BREAD and template material keys). Pinned by
+   `ContractItemGuardTest` (7 tests): WOOL/unknown/null refused
+   naming the item, WHITE_WOOL + BREAD/OAK_LOG/STONE succeed,
+   SERVICE untouched, and the reflective hook constructor refuses
+   WOOL / accepts WHITE_WOOL. 203 → 210 tests per variant.
+
 ## Provenance
 Designed in chat 2026-11-26/27 from the Armada #general-chat riffing
 (all4mario's "Ecological Logging and Forestry Guild / E.L.F.", Mr.Finch's

@@ -1,5 +1,7 @@
 package com.argutus.companies.model;
 
+import org.bukkit.Material;
+
 import java.util.UUID;
 
 /**
@@ -55,9 +57,45 @@ public final class Contract {
     private String originTown;
     private String deliveryPoint;
 
+    /**
+     * The delivery-item guard (1.3.15): true only when the id resolves
+     * to a real Bukkit material via {@link Material#matchMaterial}.
+     * The live defect: a Director-materials contract posted with item
+     * "WOOL" — no such material exists in MC 26.3 (only WHITE_WOOL and
+     * the other concrete colours) — was undeliverable, and the hauler
+     * only found out at delivery time. Null/blank never deliver.
+     */
+    public static boolean deliverableItem(String item) {
+        return item != null && !item.isBlank() && Material.matchMaterial(item) != null;
+    }
+
+    /** The one refusal wording for an undeliverable item id, naming the id. */
+    public static String unknownItemMessage(String item) {
+        return "Unknown item '" + item + "' - not a real material"
+                + " (use a concrete material name, e.g. WHITE_WOOL).";
+    }
+
     public Contract(UUID id, PosterType posterType, UUID posterId, String posterName, String posterGov,
                     Kind kind, String item, int amount, String description, double reward,
                     boolean openToIndividuals, long createdAt, long expiresAt) {
+        // 1.3.15 guard rail, at the ONE chokepoint every creation path
+        // funnels through: CompanyManager.postContract (player command
+        // + GUI wizard), the NPCs Director/shortfall hook (which builds
+        // this model reflectively and inserts it into the manager's
+        // contract map, bypassing postContract entirely), and the
+        // store's load path. A DELIVERY contract whose item cannot
+        // resolve can never be delivered, so it is refused HERE, at
+        // construction: postContract pre-checks and returns the refusal
+        // as a normal error before any escrow moves; the reflective
+        // hook's newInstance fails (its caller logs the failure and
+        // gets null, so its escrow-refund path runs); the store load
+        // catches IllegalArgumentException per record and skips only
+        // the bad record, with a log line naming the item. SERVICE
+        // contracts carry no item and are untouched.
+        if (kind == Kind.DELIVERY && !deliverableItem(item)) {
+            throw new IllegalArgumentException(unknownItemMessage(item)
+                    + " Delivery contract not created.");
+        }
         this.id = id;
         this.posterType = posterType;
         this.posterId = posterId;

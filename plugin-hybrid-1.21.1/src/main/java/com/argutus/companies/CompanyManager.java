@@ -1337,6 +1337,19 @@ public final class CompanyManager {
     public String postContract(Player poster, Contract.PosterType type, Contract.Kind kind,
                                String item, int amount, String description, double reward,
                                boolean openToIndividuals, long expiryHours) {
+        // 1.3.15 guard rail: a DELIVERY contract for an item id that
+        // cannot resolve to a real Bukkit material (e.g. "WOOL") could
+        // never be delivered - refuse BEFORE any escrow moves, loudly:
+        // the poster gets this error string (command + GUI both surface
+        // postContract's return) and the refusal is logged naming the
+        // item. The Contract constructor enforces the same rule as a
+        // backstop for creation paths that bypass this method (the
+        // NPCs reflective hook), so no record is created either way.
+        if (kind == Contract.Kind.DELIVERY && !Contract.deliverableItem(item)) {
+            plugin.getLogger().warning("Contract posting refused for "
+                    + poster.getName() + ": " + Contract.unknownItemMessage(item));
+            return Contract.unknownItemMessage(item) + " Contract not posted.";
+        }
         if (reward <= 0) {
             return "The reward must be positive.";
         }
@@ -1439,6 +1452,14 @@ public final class CompanyManager {
         if (ct.state() != Contract.State.OPEN) {
             return "That contract is not open.";
         }
+        // 1.3.15: a pre-existing DELIVERY record with an unresolvable
+        // item (posted before the guard, or inserted by an old hook)
+        // must not silently trap an acceptor - refuse, naming the item.
+        // (New bad records cannot be created: see Contract's guard.)
+        if (ct.kind() == Contract.Kind.DELIVERY && !Contract.deliverableItem(ct.item())) {
+            return Contract.unknownItemMessage(ct.item())
+                    + " This contract can never be delivered and cannot be accepted.";
+        }
         Company co = companyOf(actor.getUniqueId());
         boolean asCompany = co != null && co.roleOf(actor.getUniqueId()).atLeast(Role.BOARD);
         if (!asCompany && !ct.openToIndividuals()) {
@@ -1481,7 +1502,11 @@ public final class CompanyManager {
         }
         Material mat = Material.matchMaterial(ct.item() == null ? "" : ct.item());
         if (mat == null) {
-            return "Unknown contract material.";
+            // 1.3.15: name the offending id - "Unknown contract
+            // material." alone left the hauler guessing which record
+            // was broken and why (the WOOL defect surfaced here).
+            return Contract.unknownItemMessage(ct.item())
+                    + " This contract can never be delivered.";
         }
         int remaining = ct.amount() - ct.delivered();
         int have = 0;
