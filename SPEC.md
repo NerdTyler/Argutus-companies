@@ -766,6 +766,30 @@ No locked number moved; no existing surface changed except the
 additive contract `gift-declared` persisted key and the new
 WRITE_OFF credit kind.
 
+**Wave 1 audit-fix addendum (2026-11-30, still 1.3.14, staged
+only, not deployed).** Three SMALL display/flow fixes from the
+fresh audit of the seams above; no money behaviour changed.
+SMALL-1: the text `/company bank forgive <loanId>` leg now
+matches the GUI's confirm-first flow via repeat-to-confirm —
+the first run quotes the exact write-off value
+(`DonationMath.writeOffValue`, owed − paid) and the borrower
+and arms a confirm (pure `logic/RepeatConfirm`: one arm per
+player, keyed by the loan's full id so it cannot leak across
+loans, 30-second expiry); only a repeat of the same command
+inside the window calls the same `BankManager.forgiveLoan`.
+SMALL-2: the text contracts board now prints `GIFT-DECLARED`
+(`DonationMath.GIFT_DECLARED_MARKER`) for gift-declared
+contracts, matching the GUI lore — item 2's "prints as
+GIFT-DECLARED on both legs" claim is now true on both legs.
+SMALL-3: `CompanyManager.applyDelivery` no longer announces
+"Delivery complete - contract paid out." after a gift-declared
+completion (nothing was paid out; `completeContract`'s waiver
+announce is the whole story), gated by the pure
+`DonationMath.deliveryPaidOutApplies(giftDeclared)` check on
+the contract's flag; non-gift deliveries keep the exact line.
+Tests 195 → 203 per variant (new `RepeatConfirmTest`, 6 pins;
+`DonationMathTest` +2).
+
 ## 1.3.3 audit-fix note (2026-11-28)
 
 Built + tested + staged only, not deployed. HIGH-8: the dead

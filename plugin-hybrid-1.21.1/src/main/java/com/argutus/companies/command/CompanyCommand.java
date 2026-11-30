@@ -6,9 +6,11 @@ import com.argutus.companies.CompanyManager;
 import com.argutus.companies.MarketManager;
 import com.argutus.companies.gui.Menus;
 import com.argutus.companies.logic.BankMath;
+import com.argutus.companies.logic.DonationMath;
 import com.argutus.companies.logic.Industries;
 import com.argutus.companies.logic.MarketMath;
 import com.argutus.companies.logic.MemberRecords;
+import com.argutus.companies.logic.RepeatConfirm;
 import com.argutus.companies.model.Company;
 import com.argutus.companies.model.Contract;
 import com.argutus.companies.model.CreditEntry;
@@ -43,6 +45,13 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
 
     /** Quoted text market trades awaiting their confirm run (SPEC 19.12/F1 parity). */
     private final Map<UUID, String> pendingTrades = new HashMap<>();
+
+    /**
+     * Armed repeat-to-confirm state for the text bank forgive leg
+     * (audit-fix SMALL-1): one armed confirm per player, keyed by
+     * the loan's full id, expiring after RepeatConfirm's window.
+     */
+    private final Map<UUID, RepeatConfirm.Armed> pendingForgives = new HashMap<>();
 
     public CompanyCommand(ArgutusCompanies plugin) {
         this.plugin = plugin;
@@ -540,6 +549,12 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 String line = " - [" + ct.id().toString().substring(0, 8) + "] " + ct.state() + " · "
                         + ct.kind() + " · " + CompanyManager.money(ct.reward()) + " · " + ct.description()
                         + " · by " + ct.posterName();
+                // Audit-fix SMALL-2: the §71 gift flag prints on the
+                // text board too, matching the GUI lore's wording
+                // (SPEC §71.6 note item 2 claims both legs).
+                if (ct.giftDeclared()) {
+                    line += " · " + DonationMath.GIFT_DECLARED_MARKER;
+                }
                 // Full-audit V-04: expiry rides the board line — the
                 // GUI lore prints "Expires in Nh" (contractLore) and
                 // the text leg had it nowhere.
@@ -1229,11 +1244,29 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 // §71 (1.3.14): the text twin of the loan panel's
                 // Forgive action — one BankManager act (creditor CEO,
                 // FACTION borrower only; the gift books fail-soft).
+                // Audit-fix SMALL-1: the GUI leg confirms first,
+                // quoting the exact write-off value and borrower; the
+                // text leg now does the same via repeat-to-confirm —
+                // the first run arms (keyed by this loan's full id,
+                // short expiry) and quotes, only a repeat of the same
+                // command inside the window executes.
                 Loan l = args.length >= 3 ? bank().loanByShortId(args[2]) : null;
                 if (l == null) {
                     tell(sender, "&cNo loan with that id. Usage: /company bank forgive <loanId>");
-                } else {
+                } else if (RepeatConfirm.matches(pendingForgives.get(player.getUniqueId()),
+                        l.id().toString(), System.currentTimeMillis())) {
+                    pendingForgives.remove(player.getUniqueId());
                     err(sender, bank().forgiveLoan(player, l));
+                } else {
+                    pendingForgives.put(player.getUniqueId(),
+                            RepeatConfirm.arm(l.id().toString(), System.currentTimeMillis()));
+                    tell(sender, "&eForgive loan [" + l.shortId() + "] (§71 gift): this writes off "
+                            + CompanyManager.money(DonationMath.writeOffValue(
+                                    l.totalOwedLocked(), l.paidTotal()))
+                            + " owed by " + l.borrowerName()
+                            + " - the debt dies, the gift books. This cannot be undone.");
+                    tell(sender, "&eRepeat /company bank forgive " + args[2] + " within "
+                            + (RepeatConfirm.WINDOW_MILLIS / 1000) + " seconds to execute.");
                 }
             }
             case "deposit" -> {

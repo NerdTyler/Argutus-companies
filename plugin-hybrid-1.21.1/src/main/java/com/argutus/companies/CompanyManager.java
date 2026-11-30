@@ -1514,7 +1514,15 @@ public final class CompanyManager {
         ct.setDelivered(ct.delivered() + give);
         if (ct.delivered() >= ct.amount()) {
             completeContract(ct);
-            announceAcceptor(ct, "Delivery complete - contract paid out.");
+            // Audit-fix SMALL-3: a gift-declared completion was NOT
+            // paid out (completeContract already announced the
+            // waiver) — the paid-out line fires only for non-gift
+            // deliveries, exactly as before. The contract's
+            // giftDeclared flag is still readable here; no money
+            // behaviour changes.
+            if (DonationMath.deliveryPaidOutApplies(ct.giftDeclared())) {
+                announceAcceptor(ct, "Delivery complete - contract paid out.");
+            }
         }
         save();
     }
