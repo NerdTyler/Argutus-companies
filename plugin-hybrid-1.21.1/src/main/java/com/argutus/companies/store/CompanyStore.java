@@ -307,6 +307,9 @@ public final class CompanyStore {
                 }
                 ct.setAcceptedAt(c.getLong("accepted-at", 0));
                 ct.setCompletionRequested(c.getBoolean("completion-requested", false));
+                ct.setGiftDeclared(c.getBoolean("gift-declared", false));
+                ct.setOriginTown(c.getString("origin-town"));
+                ct.setDeliveryPoint(c.getString("delivery-point"));
                 out.add(ct);
             } catch (IllegalArgumentException e) {
                 logger.warning("Skipping malformed contract entry " + key + ": " + e.getMessage());
@@ -337,6 +340,9 @@ public final class CompanyStore {
             yml.set(p + "expires-at", ct.expiresAt());
             yml.set(p + "accepted-at", ct.acceptedAt());
             yml.set(p + "completion-requested", ct.completionRequested());
+            yml.set(p + "gift-declared", ct.giftDeclared());
+            yml.set(p + "origin-town", ct.originTown());
+            yml.set(p + "delivery-point", ct.deliveryPoint());
         }
         write(contractsFile, yml);
     }

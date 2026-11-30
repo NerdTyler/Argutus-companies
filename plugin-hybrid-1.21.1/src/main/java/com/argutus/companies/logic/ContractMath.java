@@ -15,6 +15,23 @@ public final class ContractMath {
     private ContractMath() {
     }
 
+    /**
+     * The one contract-description limit (SPEC 6 parity): the GUI wizard
+     * used to truncate at 48 chars while the text post took the whole
+     * line. The limit now lives here and is enforced once, inside
+     * CompanyManager.postContract, so every surface stores the same
+     * description for the same input.
+     */
+    public static final int MAX_DESCRIPTION_LENGTH = 48;
+
+    public static String normalizeDescription(String description) {
+        if (description == null) {
+            return "";
+        }
+        return description.length() > MAX_DESCRIPTION_LENGTH
+                ? description.substring(0, MAX_DESCRIPTION_LENGTH) : description;
+    }
+
     /** Gross payout before tax: reward adjusted by the poster government's rate. */
     public static double grossPayout(double reward, boolean stateContract, double contractRate) {
         if (!stateContract) {

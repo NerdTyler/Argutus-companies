@@ -7,6 +7,7 @@ import com.argutus.companies.hook.BlueMapHook;
 import com.argutus.companies.hook.CoreHook;
 import com.argutus.companies.hook.FactionsHook;
 import com.argutus.companies.hook.NpcsHook;
+import com.argutus.companies.listener.DeliveryChestListener;
 import com.argutus.companies.listener.PerksListener;
 import com.argutus.companies.listener.ProtectionListener;
 import com.argutus.companies.listener.WorkListener;
@@ -63,7 +64,11 @@ public final class ArgutusCompanies extends JavaPlugin {
         getLogger().info("Banking ledger loaded: " + bankManager.loans().size() + " loan(s), "
                 + bankManager.applications().size() + " open application(s).");
         marketManager = new MarketManager(this, manager, new MarketStore(getDataFolder(), getLogger()));
-        marketManager.setNpcsHook(new NpcsHook(getLogger()));
+        // One shared NPCs hook: the market's citizen rail (§19.15) and
+        // the §71 company-gift record seam (1.3.14) resolve through it.
+        NpcsHook npcsHook = new NpcsHook(getLogger());
+        marketManager.setNpcsHook(npcsHook);
+        manager.setNpcsHook(npcsHook);
         marketManager.load();
         getLogger().info("Stock market registry loaded: " + marketManager.listings().size() + " listing record(s).");
         blueMapHook = new BlueMapHook(getLogger());
@@ -71,6 +76,7 @@ public final class ArgutusCompanies extends JavaPlugin {
                 + manager.contracts().size() + " open contract(s).");
 
         getServer().getPluginManager().registerEvents(new ProtectionListener(this), this);
+        getServer().getPluginManager().registerEvents(new DeliveryChestListener(this), this);
         getServer().getPluginManager().registerEvents(new WorkListener(this), this);
         getServer().getPluginManager().registerEvents(new PerksListener(this), this);
 

@@ -53,6 +53,8 @@ public final class NpcsHook {
     private Method balanceM, withdrawM, depositM, receivableM, nameM;
     private boolean heirResolved;
     private Method recordsM, recIdM, recParentAM, recParentBM, recStateM;
+    private boolean giftResolved;
+    private Method giftM;
 
     public NpcsHook(Logger logger) {
         this.logger = logger;
@@ -253,6 +255,56 @@ public final class NpcsHook {
             return best;
         } catch (ReflectiveOperationException | RuntimeException e) {
             return null;
+        }
+    }
+
+    // ---------- §71 company-gift record seam (1.3.14) ----------
+
+    /**
+     * Resolve NpcManager.recordCompanyGift(UUID, UUID, double, String)
+     * SEPARATELY from the citizen-purse chain (the stampDelivery
+     * pattern): a pre-§71 NPCs jar must not hard-fail the purse rail,
+     * and a missing record seam only means no honour books — the
+     * Companies act that called it still completes (§71.6: money
+     * never waits on recognition).
+     */
+    private boolean resolveGift() {
+        if (giftResolved) {
+            return giftM != null;
+        }
+        if (!resolve()) {
+            return false; // transient: base seam not up yet, retry next call
+        }
+        try {
+            giftM = manager.getClass().getMethod("recordCompanyGift",
+                    UUID.class, UUID.class, double.class, String.class);
+            giftResolved = true;
+            return true;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            giftResolved = true;
+            giftM = null;
+            logger.info("ArgutusNPCs predates §71 (no recordCompanyGift) - company gifts will not book honour.");
+            return false;
+        }
+    }
+
+    /**
+     * Book a completed company gift into NPCs' §71 company-donor
+     * ledger: recordCompanyGift(factionId, companyId, amount, form),
+     * form one of DonationMath.FORM_* ("WRITE_OFF" / "WAIVER" /
+     * "COIN"). Returns true only when NPCs recorded it; false means
+     * NPCs is absent or pre-§71 — the caller completes its act
+     * regardless and says so on its result line.
+     */
+    public boolean recordCompanyGift(UUID factionId, UUID companyId, double amount, String form) {
+        if (factionId == null || companyId == null || amount <= 0 || form == null || !resolveGift()) {
+            return false;
+        }
+        try {
+            Object r = giftM.invoke(manager, factionId, companyId, amount, form);
+            return !(r instanceof Boolean b) || b;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return false;
         }
     }
 

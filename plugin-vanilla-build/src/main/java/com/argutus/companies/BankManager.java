@@ -4,6 +4,7 @@ import com.argutus.companies.hook.CompanyEvents;
 import com.argutus.companies.hook.FactionsHook;
 import com.argutus.companies.hook.FaithHook;
 import com.argutus.companies.logic.BankMath;
+import com.argutus.companies.logic.DonationMath;
 import com.argutus.companies.model.Company;
 import com.argutus.companies.model.CreditEntry;
 import com.argutus.companies.model.DepositAccount;
@@ -586,6 +587,54 @@ public final class BankManager {
         return null;
     }
 
+    /**
+     * §71 loan write-off (1.3.14): the creditor company's CEO forgives
+     * a FACTION-borrower loan outright. Gift value = the outstanding
+     * balance off the loan record (totalOwedLocked − paidTotal,
+     * DonationMath.writeOffValue). The debt dies (loan CLOSED,
+     * collateral released, any default entry settled), the borrower's
+     * permanent credit record gains a WRITE_OFF entry, and the gift
+     * books into NPCs' §71 ledger through the record seam — fail-soft:
+     * NPCs unavailable ⇒ the write-off still completes and the result
+     * line says no honour booked (§71.6). No money moves: forgiving a
+     * balance is the gift.
+     */
+    public String forgiveLoan(Player actor, Loan loan) {
+        if (!loan.open()) {
+            return "That loan is already closed.";
+        }
+        if (loan.borrowerType() != Loan.PartyType.FACTION) {
+            return "Only a faction-borrower loan can be forgiven as a gift (§71).";
+        }
+        if (loan.creditorType() != Loan.PartyType.COMPANY) {
+            return "Only a company creditor can forgive a loan as a gift (§71).";
+        }
+        Company bank = manager.byId(loan.creditorId());
+        if (bank == null) {
+            return "The creditor company no longer exists.";
+        }
+        if (!actor.getUniqueId().equals(bank.ceo())) {
+            return "Only the creditor company's CEO can forgive this loan (§71).";
+        }
+        double value = DonationMath.writeOffValue(loan.totalOwedLocked(), loan.paidTotal());
+        if (value <= 0) {
+            return "Nothing is owed on that loan.";
+        }
+        if (loan.state() == Loan.State.DEFAULTED) {
+            settleDefaultEntry(loan, 0);
+        }
+        loan.setGarnishmentActive(false);
+        closeLoan(loan, CreditEntry.Kind.WRITE_OFF,
+                "Loan forgiven as a gift (§71): " + CompanyManager.money(value) + " written off by " + bank.name());
+        boolean booked = manager.bookCompanyGift(loan.borrowerId(), loan.creditorId(), value, DonationMath.FORM_WRITE_OFF);
+        manager.announce(bank, "Loan [" + loan.shortId() + "] forgiven: " + CompanyManager.money(value)
+                + " written off as a gift to " + loan.borrowerName()
+                + (booked ? "." : " (NPCs unavailable - no honour booked)."));
+        save();
+        manager.save();
+        return null;
+    }
+
     /** Loan sale (18.3): buyer pays the price to the seller; borrower terms never change. */
     public String sellLoan(Player actor, Loan loan, Company buyerBank, double price) {
         if (loan.creditorType() != Loan.PartyType.COMPANY) {
@@ -845,10 +894,17 @@ public final class BankManager {
     }
 
     public void runDailyService() {
+        // 1.3.13 (quality pass): one cfg() snapshot for the whole cycle.
+        // cfg() rebuilds the 21-field record from config on every call
+        // (~44us measured against the real YamlConfiguration); the old
+        // shape rebuilt it per serviced loan plus again per default.
+        // Config cannot change mid-cycle (single main thread), so the
+        // snapshot is the value every rebuild would have produced.
+        BankMath.Config cfg = cfg();
         npcLendStep();
         for (Loan loan : new ArrayList<>(loans.values())) {
             if (loan.open() && loan.state() != Loan.State.DEFAULTED) {
-                serviceLoan(loan);
+                serviceLoan(loan, cfg);
             }
         }
         payDepositInterest();
@@ -861,8 +917,7 @@ public final class BankManager {
         }
     }
 
-    private void serviceLoan(Loan loan) {
-        BankMath.Config cfg = cfg();
+    private void serviceLoan(Loan loan, BankMath.Config cfg) {
         loan.setDaysElapsed(loan.daysElapsed() + 1);
         double installment = BankMath.installment(loan.totalOwedLocked(), loan.termDays(), loan.installmentsPaid());
         double dueToday = installment + loan.missedAmount() + loan.penaltyAccrued();
@@ -914,7 +969,7 @@ public final class BankManager {
                 loan.setPenaltyAccrued(loan.penaltyAccrued() + BankMath.dailyPenalty(loan.missedAmount(), cfg));
                 notifyParty(loan.borrowerType(), loan.borrowerId(), "Loan [" + loan.shortId() + "] is DELINQUENT - penalty accruing.");
             }
-            case DEFAULT -> declareDefault(loan);
+            case DEFAULT -> declareDefault(loan, cfg);
             case CURRENT -> {
                 // partial draw covered the installment; nothing to ladder
             }
@@ -924,10 +979,10 @@ public final class BankManager {
         //  because the cycle draws the full installment from the faction treasury at this step.)
     }
 
-    private void declareDefault(Loan loan) {
+    private void declareDefault(Loan loan, BankMath.Config cfg) {
         loan.setState(Loan.State.DEFAULTED);
         double outstanding = loan.remaining() + loan.missedAmount() + loan.penaltyAccrued();
-        boolean citizenSmall = loan.borrowerType() == Loan.PartyType.CITIZEN && outstanding < cfg().citizenJusticeFloor();
+        boolean citizenSmall = loan.borrowerType() == Loan.PartyType.CITIZEN && outstanding < cfg.citizenJusticeFloor();
         if (!citizenSmall) {
             loan.setJusticeFiled(true); // Justice case opens automatically; collateral executes only on court order
         }

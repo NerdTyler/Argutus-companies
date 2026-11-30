@@ -33,6 +33,27 @@ public final class Contract {
     private long acceptedAt;
     /** SERVICE contracts: acceptor says the work is done, poster must confirm. */
     private boolean completionRequested;
+    /**
+     * §71 gift-flag (1.3.14): declared at ACCEPTANCE by the performing
+     * company's CEO on a faction-posted contract (irrevocable — there
+     * is deliberately no unset path). On completion the escrow refunds
+     * to the poster's treasury instead of paying the company, and the
+     * waived payout books as a gift through the NPCs record seam.
+     */
+    private boolean giftDeclared;
+    /**
+     * Origin/destination stamp (1.3.4): the posting town's display name
+     * and the designated delivery chest, in the NPCs TownStore location
+     * format "world;x;y;z". Stamped at post time by the NPCs/Director
+     * rail via {@link #stampDelivery} (reflective seam, same pattern as
+     * the other setters the NPCs hook drives); null on contracts posted
+     * through Companies' own flows, which have no town store. Listings
+     * surface both fields so a hauler can plan the run before accepting,
+     * and the delivery point is what the deposit-only chest guard keys
+     * on. Never parsed for game logic beyond block matching.
+     */
+    private String originTown;
+    private String deliveryPoint;
 
     public Contract(UUID id, PosterType posterType, UUID posterId, String posterName, String posterGov,
                     Kind kind, String item, int amount, String description, double reward,
@@ -79,4 +100,59 @@ public final class Contract {
     public void setAcceptedAt(long v) { this.acceptedAt = v; }
     public boolean completionRequested() { return completionRequested; }
     public void setCompletionRequested(boolean v) { this.completionRequested = v; }
+    public boolean giftDeclared() { return giftDeclared; }
+    public void setGiftDeclared(boolean v) { this.giftDeclared = v; }
+    public String originTown() { return originTown; }
+    public void setOriginTown(String v) { this.originTown = v; }
+    public String deliveryPoint() { return deliveryPoint; }
+    public void setDeliveryPoint(String v) { this.deliveryPoint = v; }
+
+    /** NPCs hook seam (1.3.4): stamp origin town + delivery chest at post time. */
+    public void stampDelivery(String originTown, String deliveryPoint) {
+        this.originTown = originTown;
+        this.deliveryPoint = deliveryPoint;
+    }
+
+    /**
+     * The listing's origin segment, shared by the GUI lore and the text
+     * board so the two surfaces cannot drift: "Capital · Argutus" when
+     * the town stamp exists, else the poster's name alone.
+     */
+    public String originLine() {
+        return originTown != null ? originTown + " · " + posterName : posterName;
+    }
+
+    /**
+     * The listing's destination segment: "Capital chest · world 123, 64,
+     * -45" when a delivery point is stamped, else null (unstamped
+     * contracts name no chest; delivery runs through the command/GUI
+     * flow as before).
+     */
+    public String deliveryLine() {
+        String[] p = pointParts();
+        if (p == null) {
+            return null;
+        }
+        String place = originTown != null ? originTown : posterName;
+        return place + " chest · " + p[0] + " " + p[1] + ", " + p[2] + ", " + p[3];
+    }
+
+    /** The stamped point as {world, x, y, z} strings, or null when absent/malformed. */
+    public String[] pointParts() {
+        if (deliveryPoint == null) {
+            return null;
+        }
+        String[] p = deliveryPoint.split(";");
+        if (p.length != 4) {
+            return null;
+        }
+        try {
+            Integer.parseInt(p[1]);
+            Integer.parseInt(p[2]);
+            Integer.parseInt(p[3]);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        return p;
+    }
 }

@@ -9,7 +9,7 @@ import java.util.UUID;
  */
 public final class CreditEntry {
 
-    public enum Kind { COMPLETION, CURE, DEFAULT, WAIVER, SETTLEMENT }
+    public enum Kind { COMPLETION, CURE, DEFAULT, WAIVER, SETTLEMENT, WRITE_OFF }
 
     private final Loan.PartyType borrowerType;
     private final UUID borrowerId;
@@ -41,5 +41,4 @@ public final class CreditEntry {
     public void setOutstandingDefault(double v) { this.outstandingDefault = Math.max(0, v); }
     public String detail() { return detail; }
     public long at() { return at; }
-    public String borrowerKey() { return borrowerType + "|" + borrowerId; }
 }

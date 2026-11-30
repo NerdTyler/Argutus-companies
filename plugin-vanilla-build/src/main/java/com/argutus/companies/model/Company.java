@@ -97,7 +97,6 @@ public final class Company {
 
     public UUID id() { return id; }
     public String name() { return name; }
-    public void setName(String name) { this.name = name; }
     public UUID ceo() { return ceo; }
     public void setCeo(UUID ceo) { this.ceo = ceo; }
     public Set<UUID> board() { return board; }
@@ -166,6 +165,15 @@ public final class Company {
     public Map<String, UUID> claimLandlords() { return claimLandlords; }
     public Map<String, Long> evictionDeadlines() { return evictionDeadlines; }
     public String hqKey() { return hqKey; }
+
+    /**
+     * §71 seam (1.3.14): the HQ claim key under the name the NPCs
+     * hook resolves — NPCs' CompaniesHook.CompanyInfo gains this
+     * field so NPCs can resolve claim → town/government through
+     * Factions (the §71.3 home-town reading). Null when the company
+     * has no HQ claim (homeless for §71: voluntary rows only).
+     */
+    public String hqClaimKey() { return hqKey; }
     public void setHqKey(String hqKey) { this.hqKey = hqKey; }
 
     public boolean hasHome() { return hasHome; }

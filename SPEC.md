@@ -8,6 +8,764 @@ industries), BlueMap (HQ markers), MC Bridge event feed (theater).
 Companies are a parallel layer to factions: a player can belong to a faction
 AND a company at once.
 
+## 1.3.4 board-parity + delivery-chest note (2026-11-29)
+
+Built + tested + staged only, not deployed (rides the §65+§66
+release train). Three fixes, all on the contracts board (§6/§13A/§16
+interface law — GUI + text, full parity):
+
+1. **Hub parity.** The Contracts board button existed only in the
+   company-member branch of the /company hub; a player with no
+   company — including a faction leader whose own Director posts the
+   contracts — had NO GUI path to the board while /company contract
+   list showed it in full. Root cause: the board's ENTRY POINT was
+   gated to company members; the board itself and the text list read
+   the same store and were never broken. The hub layout is now data
+   (Menus.hubSlots, consumed by screenHub) and the company-less
+   branch carries the same button at the same slot 23, lore: "You do
+   not need to belong to a company to work the board." Parity rule
+   restored: every public board is reachable from both hub branches.
+   Pinned by HubLayoutParityTest (fails on 1.3.3, passes here).
+2. **Listings name origin + destination.** A contract may carry an
+   origin/destination stamp: the posting town and the designated
+   delivery chest ("world;x;y;z", the NPCs TownStore format), set at
+   post time through the reflective seam Contract.stampDelivery —
+   the Contract constructor is UNCHANGED (NPCs resolves it by exact
+   signature). The stamp renders identically on the GUI board, the
+   text list, and the detail view (one source: Contract.originLine/
+   deliveryLine; the detail view reuses the board lore). Purpose
+   rides the description as before. Unstamped contracts (Companies'
+   own post flows have no town store) show poster + purpose only and
+   name no chest. NPCs-side follow-up, routed separately: the
+   Director's postDeliveryContract call sites stamp the town name +
+   the town's material/food store string — both already in scope
+   there; until it lands, Director contracts list without a chest.
+3. **Deposit-only delivery chests.** A hauler with an ACCEPTED
+   stamped contract gets deposit-only access to that one chest:
+   open (a HIGHEST-priority rescue lifts Factions' HIGH claim
+   refusal for exactly that block and that acceptor) and place the
+   contract's item — including inside faction-claimed land. Nothing
+   withdraws; the access reads live contract state, so it ends on
+   completion, cancellation, or expiry. Applies to free agents and
+   company haulers under the same acceptor test the deliver command
+   runs. Deposits credit the SAME delivered counter and completion
+   payout as /company contract deliver — physical chest and command
+   are two doors into one verification; the command path is
+   unchanged. Drags into the chest are refused (their per-slot split
+   cannot be credited exactly); click and shift-click deposits
+   remain. **Junk rule, decided:** the chest accepts ONLY the
+   contract's item from that hauler — the permission exists to
+   fulfil one contract, so it carries exactly that item; junk cannot
+   be dumped through it, and every placed unit is a verifiable unit.
+   Non-acceptor players are untouched: the town's own people use
+   their chest as before. Click classification + capacity math are
+   pure (DeliveryChestMath, unit-pinned), following the deposit-only
+   precedent ProtectionListener set for company storage (§12).
+
+## 1.3.5 interface-parity note (2026-11-29)
+
+Built + tested + staged only, not deployed (rides the same release
+train as 1.3.4). The full interface-parity audit found 17 SMALL
+violations in Companies (0 LARGE); V-01 (contracts board entry) was
+fixed in 1.3.4 above. 1.3.5 fixes the remaining 16 — same data, same
+rules, both legs; the stricter leg wins on gates. Pinned where the
+codebase has a seam (ParityFixesTest, ContractDescriptionParityTest,
+MarketTradeParseTest; 118 → 132 tests per variant):
+
+1. **Bank counter (GUI leg added).** The bank screen promised
+   "Approve / counter / decline" and the text leg had all three, but
+   the application item only approved/declined. Right/middle-click now
+   counters (rate prompt, then term prompt) through the same
+   BankManager.counter; the click-mode decision is data
+   (Menus.bankAppClick).
+2. **Capital waiver (GUI leg added).** A faction application pledging
+   its capital claim (R12) shows a "Waive capital claim" button beside
+   its confirm button on the borrower screen, running
+   BankManager.recordCapitalWaiver behind a confirm screen.
+3. **Deposit guarantee (GUI leg added).** The state-target screen
+   offers "Guarantee deposits (R8)" on bank targets to Officer+
+   viewers, running BankManager.setGuarantee (which still enforces
+   leadership + own-charter itself).
+4. **Faction-borrower confirm filter (bug fix).** The borrower
+   screen's pending-confirmation filter matched only the player's UUID
+   or their company id, so a FACTION application's confirm button
+   could never render — though authorizeBorrower signs faction
+   applications and the apply wizard offers faction borrowing. The
+   filter is now Menus.borrowerAppVisible: player, own company, or
+   own faction, mirroring the manager's signer set.
+5. **Wage 0.** The GUI wage prompt accepts 0 ("0 disables payday"),
+   matching text `wage set 0`. The acceptance rule is shared data
+   (Menus.amountAccepted): wage allows zero, every money-moving
+   prompt stays positive-only.
+6. **Member roster (text leg added).** `/company members` prints the
+   Members screen's roster — every member, name + role, same order
+   (role, then name) — from the same allMembers() data.
+7. **Claims list (text leg added).** `/company claims` prints the
+   Claims screen's rows: key, chunk, ★HQ, landlord faction, eviction
+   deadlines, from the same three maps.
+8. **Browse picker filter unified.** The browse picker removed your
+   own company (in two duplicated branches) while text `list`
+   includes it. UNIFIED ON INCLUDE for browse — the browse screen is
+   the list's twin; state/spy/mole pickers still exclude your own
+   company (Menus.pickerIncludesOwn).
+9. **Text info field set completed.** `/company info` now prints the
+   info screen's seven conditional lines under the same conditions:
+   monopoly grant + expiry, Theocracy blessing, vassal status,
+   Technocracy certification, expansion freeze, trade suspension,
+   parent company.
+10. **Credit lookup resolver unified.** The GUI lookup resolves
+    player → company → faction exactly like text `bank credit`
+    (faction branch added) and prints the same fields (entry count,
+    lockout, outstanding debt incl. outstanding-default suffixes).
+    The My-credit screen now aggregates all four borrower identities
+    the viewer carries: PLAYER, CITIZEN, own COMPANY, own FACTION.
+11. **Loan-apply bank picker paged.** The wizard's bank list was
+    hard-capped at 18 (slots 9-26) with the footer's page arrows
+    ignored. It now pages at 18 per page (Menus.bankPickerSlice).
+12. **Tab completion depth 3+.** Contract short-ids for
+    accept|deliver|done|confirm|cancel; `bank counter` app-ids;
+    player names for board add|remove and pushout call; job ids for
+    industry set; company names for tenancy|charter grant|revoke,
+    collectivize call, spy intel|siphon|mole, debt buyout;
+    seize|dissolve + appointee names for debt buyout; mode
+    (self|company|faction) + nominee names at depth 4+ for market
+    buy|sell|control|boardclaim. Depth-2 collectivize now offers only
+    call|vote (tenancy/charter only grant|revoke).
+13. **Help lists disband.** One line: `disband confirm` (CEO), plus
+    the new members/claims verbs.
+14. **State-target rank display.** The header prints the caller's
+    real rank (Menus.factionRankLabel: Leader/Officer+/Member/
+    Recruit from the hook's rank level) instead of labelling every
+    non-leader "Officer+"; below Officer+ the tenancy/guarantee
+    buttons are replaced by a note naming the gate (the managers'
+    gates are unchanged and identical on both legs).
+15. **Contract description limit unified.** The wizard truncated at
+    48 chars, the text post stored unlimited. ONE limit now lives in
+    ContractMath (MAX_DESCRIPTION_LENGTH = 48) and is enforced inside
+    postContract itself; the wizard no longer truncates locally.
+    POLICY CHOICE (Tyler may reverse): the existing 48-char cap won
+    over no cap — the wizard's prompt asks for a "Short contract
+    description", so the cap reads as designed intent.
+16. **Market buy/sell quote-and-confirm on both legs.** The GUI
+    quoted (MarketMath.buyQuote/sellQuote) and confirmed before
+    executing; text `market buy|sell` executed immediately. POLICY
+    CHOICE (Tyler may reverse): confirm on BOTH legs, following the
+    house precedent set by the text delist squeeze-out (19.12/F1).
+    The text trade now prints the GUI confirm screen's exact quote
+    lines and executes only when the identical trade is repeated
+    with a trailing `confirm` (grammar pinned by MarketTradeParseTest);
+    execution still runs the same MarketManager.buy/sell at the live
+    price, exactly as the GUI confirm does.
+
+No overlap with the 1.3.4 delivery-chest/board work: hubSlots, the
+contract board screens, and the delivery-chest paths are untouched.
+
+## 1.3.6 re-audit mop-up note (2026-11-29)
+
+Built + tested + staged only, not deployed (rides the same release
+train). The interface-parity RE-audit verified all 17 original
+Companies violations closed and the 1.3.4/1.3.5 surfaces clean, but
+found 2 NEW SMALL violations — the only two GUI handlers in the
+codebase that mutate state through a bare field set whose twin text
+leg gates at execution while the GUI gated only at render:
+
+1. **Wage (N-01).** The GUI wage handler ran `co.setWage` with no
+   role check; the BOARD+ condition existed only where the treasury
+   screen renders the button. Text `wage set` refuses at execution
+   ("Only the CEO and board set wages."). The handler now consults
+   the shared predicate Menus.wageAllowed (role at least BOARD) at
+   dispatch and again inside the amount callback, where setWage
+   runs, refusing with the text leg's exact sentence.
+2. **Dividend policy (N-02).** The GUI mk-dividend handler ran
+   `l.setPayoutRatio` with no CEO check; the CEO condition existed
+   only where the market screen renders the button. Text
+   `market dividend` refuses at execution ("Only the CEO sets the
+   dividend policy."). The handler now consults the shared predicate
+   Menus.dividendAllowed (role is CEO) at dispatch and again inside
+   the prompt callback, before setPayoutRatio, refusing with the
+   text leg's exact sentence.
+
+Neither act has a manager method in either leg (both legs set the
+field directly), so the predicates live as pure Menus seams and are
+pinned by ExecutionGateParityTest (132 → 134 tests per variant).
+No other behavior changed; the 1.3.4 delivery-chest/board work and
+the 1.3.5 fixes are untouched.
+
+## 1.3.7 pre-deploy fix-wave note (2026-11-29)
+
+Built + tested + staged only, not deployed (rides the same release
+train). The pre-deploy parity audit of 1.3.6 (89 surfaces) found 4
+NEW SMALL violations; all four are fixed here. The wave's original
+builder completed the source work in the vanilla tree but ended
+before syncing, staging, or reporting; a finisher cross-checked
+every item against the code, synced the hybrid tree (byte-identical
+to vanilla except the plugin.yml version string, as at baseline),
+ran both suites, and staged.
+
+1. **Disband gate (NEW-1).** The GUI disband handler was the one
+   bare-mutation handler the 1.3.6 mop-up missed: the CEO condition
+   existed only where the governance screen renders the button, the
+   dispatch checked nothing, `confirm-yes` ran the stored Runnable
+   unvalidated, and `CompanyManager.disbandCompany` had no actor
+   gate — while text `disband` refuses at execution ("Only the CEO
+   can disband the company."). The gate now lives in the manager:
+   `CompanyManager.disbandByCeo` checks CEO and refuses with the
+   text leg's exact sentence; the text leg routes through it too.
+   The GUI dispatch checks the mirror predicate
+   (Menus.disbandAllowed) at the act, and the confirm callback runs
+   the manager gate itself, so a role change between render and
+   confirm is honoured. Internal dissolutions (nationalize, debt
+   buyout, admin) still call disbandCompany directly, gated by
+   their own paths.
+2. **Borrower confirm row (NEW-2).** screenBorrower's
+   pending-confirmation row ran a bare counter from slot 27 over
+   every matching application: with 19+ pending, confirm buttons
+   overwrote the fixed Apply/Deposit/My-credit buttons, landed
+   under the footer, and wrote outside the 54-slot inventory. The
+   row now owns slots 27-44 only and pages on the pure window
+   Menus.confirmRowRange (Holder.subPage, arrows at 48/52):
+   applications stay whole — a confirm and its capital-waiver
+   button never split across pages — and a page past the end
+   clamps to the last page. Pinned by BorrowerConfirmRowTest
+   against the real layout seam.
+3. **Info field sets (NEW-3).** The browse view (screenView)
+   showed only CEO / industry / members / claims / tier / HQ
+   government, hiding treasury, wage, debt and the conditional
+   state lines text `info` prints for the same company; screenInfo
+   also omitted the ON STRIKE line. Both GUI info screens now
+   render the full text field set from the same reads, with the
+   eight conditional state lines (monopoly, blessing, vassal,
+   certification, freeze, suspension, parent, strike) drawn from
+   one shared builder (Menus.stateLines) under the same
+   conditions, in the same order, as the text printer.
+4. **Completion truth (NEW-4).** Tab completion hid accepted
+   tokens at six positions; all are now offered: `wage` → `set`
+   and `disband` → `confirm` at depth 2; `contract post` offers
+   the poster type (player|company|faction), the kind
+   (delivery|service), and open|closed at exactly the positions
+   the parser reads them; `spy mole` offers the `end` token
+   beside company names; `bank credit` offers all three target
+   kinds the resolver accepts (online players, companies,
+   factions — via the new FactionsHook.factionNames read); and
+   the `admin` family is offered only to senders holding
+   argutuscompanies.admin, at depth 1 and in the bank/market
+   depth-2 lists, matching what the handlers would accept.
+
+134 → 142 tests per variant (ExecutionGateParityTest gains the
+disband pin; BorrowerConfirmRowTest is new). No other behavior
+changed; the 1.3.4/1.3.5 surfaces and the 1.3.6 wage/dividend
+gates are untouched.
+
+## 1.3.8 full-audit fix-wave note (2026-11-29)
+
+Built + tested + staged only, not deployed (rides the same release
+train). Tyler's ruling B on the FULL parity audit of the final
+1.3.7 tree (95 surfaces, 81 clean): fix all 11 SMALL violations.
+All 11 are fixed here; no gate, price, or rule changed anywhere —
+every fix aligns a render, a readout, a list, or a completion with
+the leg that was already correct.
+
+1. **Own-info employees count (V-01).** screenInfo's Members line
+   was the only one of the three info legs missing the employees
+   figure; it now prints "(board B, employees E)" like text info
+   and the browse view.
+2. **Member-screen Fire render (V-02).** The Fire button rendered
+   for any BOARD+ viewer against any non-CEO target, including
+   board targets the manager refuses ("Only the CEO can fire a
+   board member."). The render now follows the pure predicate
+   Menus.fireOffered, which mirrors the manager's rule exactly;
+   the manager gate itself is unchanged.
+3. **Monopoly completion (V-03).** `monopoly` gains its depth-2
+   token (grant) and its depth-3 company names, like the
+   tenancy/charter siblings it was missing beside.
+4. **Contract expiry on text (V-04).** The text board line now
+   prints "expires in Nh" — the datum the GUI's contractLore has
+   always carried and the text leg had nowhere.
+5. **Borrower loans truncation (V-05).** screenBorrower's loans
+   rendered via pageSlice (45) from slot 0, and the NEW-2
+   confirmation row then overwrote slots 27-44: loans 28-45 of
+   page 1 appeared on no page. The loans now page at 27
+   (Menus.BORROWER_LOAN_PAGE) on the shared pure window
+   Menus.windowRange, clamped to the last page; the row's own
+   subPage pager is untouched.
+6. **Borrower pending set on text (V-06).** New verb `bank
+   pending`: the GUI borrower screen's confirmation set as a text
+   list — the signer set is the GUI's own predicate
+   (Menus.borrowerAppVisible, now public so both legs share it:
+   the player, their company, their faction) over the row's
+   states (AWAITING_CONFIRM, COUNTERED), with the capital-waiver
+   prerequisite named inline where Menus.capitalWaiverOffered
+   holds. `bank applications` remains the bank-side queue.
+   Completion for confirmapp/waivecapital is scoped to the same
+   signer set for player senders (console keeps the full set);
+   approve/decline/counter keep the bank-side full set.
+7. **Bank-apply borrower flags documented (V-07).** The
+   --company/--faction/--citizen flags the parser scans for were
+   in no usage, help, or completion. Both apply usage strings and
+   the help's bank line now name them, and completion offers the
+   three flags at every apply depth (the parser scans the whole
+   argument list, so every depth is truthful). Defaults unchanged:
+   personal on both legs.
+8. **Market page field set (V-08).** The GUI market company page
+   gains text market info's two missing fields: window-avg
+   treasury (folded into the Treasury line) and the Majority
+   holder line, from the same reads the text printer uses.
+9. **Portfolio truncation (V-09).** screenMarketPortfolio dropped
+   every holding past the 36th while its total line still summed
+   them. Holdings now page at 36 (Menus.PORTFOLIO_PAGE) on
+   Menus.windowRange; the total still sums every holding, and the
+   footer arrows reach them all, like text portfolio.
+10. **Admin completion depth (V-10).** The three admin families
+    stopped completing at the family word. Now, for
+    argutuscompanies.admin holders only: `/company admin` offers
+    its verbs at depth 2 and its targets at depth 3 (found →
+    players; disband/setceo → companies), with setceo's player at
+    depth 4+; `bank admin` offers freeze/thaw/setnpc company
+    names, courtorder/forcestate loan ids, execute's loan id and
+    new-CEO player, foundingloan's company and faction, and
+    ceiling's faction; `market admin` offers npctrader's company
+    and on|off, and ceiling's faction.
+11. **Bank sellloan / execute depth-4 targets (V-11).**
+    sellloan's buyer-bank name completes at every depth ≥4 (the
+    name is the remainder before the price — the same convention
+    debt buyout uses for its appointee), and execute's new-CEO
+    player completes at depth 4.
+
+NAMED CHOICES: (a) the V-06 list is a NEW verb, `bank pending`,
+rather than a mode of `bank applications` — the two sets are
+different audiences (borrower vs bank) and the standing usage
+lines keep them distinct; (b) V-03/V-10/V-11 completion offers
+multi-token names at every depth the parser reads a remainder,
+matching the debt-buyout precedent, instead of trying to detect
+where a name ends; (c) V-05/V-09 page on one shared pure window
+(Menus.windowRange) rather than two bespoke slices, clamped to
+the last page like confirmRowRange.
+
+142 → 146 tests per variant (FullAuditFixesTest is new: the
+window ranges for both bounded regions and the fireOffered
+matrix). The hybrid tree is byte-identical to vanilla except the
+plugin.yml version string, as at baseline. No other behavior
+changed; the 1.3.4-1.3.7 surfaces and gates are untouched.
+
+## 1.3.9 tail-fix note (2026-11-29)
+
+Built + tested + staged only, not deployed (rides the same release
+train). Tyler's ruling A on RE-AUDIT 2 of the 1.3.8 tree: fix the
+tail first, then ship. The audit's one NEW finding for Companies
+was N-1 — two bank-admin enumerable-token positions still
+completed wrongly inside the family V-10 had opened. Both are
+fixed here; completion-only, permission gate
+(argutuscompanies.admin) unchanged, no execution path touched.
+
+1. **setnpc on|off position (N-1).** The completer offered
+   company names at every depth ≥4, but the parser reads the
+   company as the remainder up to the LAST token and that last
+   token as the on|off flag — so at the flag position completion
+   over-offered companies and never offered on|off. setnpc now
+   discriminates by length exactly as market admin's npctrader
+   case already did: company names at args.length == 4, on|off
+   beyond.
+2. **forcestate state position (N-1).** The state token (the
+   parser reads Loan.State.valueOf on the token after the loan
+   id) offered nothing. It now offers every Loan.State name at
+   args.length == 5; the loan-id position at args.length == 4 is
+   unchanged.
+
+The decision is one pure helper,
+CompanyCommand.bankAdminFixedTokens(sub, argCount), returning the
+fixed tokens for a position or null where the position is
+data-driven; the completer consults it for both cases, so the
+market and bank admin on|off shapes now share one stated rule.
+
+146 → 152 tests per variant (BankAdminCompletionTest is new: six
+pins over both positions). The hybrid tree is byte-identical to
+vanilla except the plugin.yml version string, as at baseline. No
+other behavior changed; the 1.3.4-1.3.8 surfaces and gates are
+untouched.
+
+## 1.3.10 GUI-flow fix note (2026-11-29)
+
+Built + tested + staged only, NOT deployed — holds for Tyler's
+ship word. Tyler's ruling (B) on the 2026-11-29 GUI-flow audit:
+fix all 14 Companies findings (4 LARGE + 10 SMALL).
+
+**L1 — chat capture is now a pattern, not a trap (Prompts).**
+Every chat prompt in the plugin arms with a visible notice (the
+question, that typing "cancel" returns to the menu, and a
+120-second expiry), a working cancel that REOPENS the panel the
+prompt came from, expiry that stands the prompt down and reopens
+the panel, and a quit handler so nothing armed survives relog.
+Resolution is one pure table (Prompts.outcome): EXPIRED beats the
+text, "cancel" beats acceptance. Every money prompt in Menus now
+routes through askReturn / promptAmount with an explicit return
+panel, and a non-numeric amount reopens the panel it came from
+instead of stranding the player in chat.
+
+**L2 — member actions act on the record (NAMED CHOICE).**
+Fire / Appoint (boardAdd) / Remove-from-board (boardRemove) /
+pushout successor (pushoutCall) no longer require the member to
+be online: CompanyManager carries UUID overloads that act on the
+member's record, the GUI dispatch resolves the clicked member's
+UUID (never an online lookup), and the member screen states
+"Offline — appoint / remove / fire act on their record now".
+The Player overloads the text leg calls are unchanged.
+
+**L3 — state door in the no-company hub.** hubSlots' guest branch
+carries open:picker-state at slot 31, the same slot as the member
+branch — state actions resolve the actor's faction, never their
+company, so a company-less faction leader reaches tenancy,
+charters, nationalization and guarantees from the hub.
+
+**L4 — borrower footer collision closed.** The borrower screen's
+chrome is one slot table (Menus.borrowerSlots): Apply 45, deposit
+46, credit 47, confirm pager 48/52, Back 49, loan pager 50/53.
+The shared footer's Previous arrow no longer renders on this
+screen at all, so it can never overwrite Apply again; the loan
+pager's Previous shows only past page 0 and its Next only when a
+next page exists.
+
+**S1 — no blank pages, no phantom Next.** The shared footer
+renders Next only when a next page exists (Menus.hasNextPage
+over the list totals pageSlice and the windowed screens now
+record); pageSlice and bankPickerSlice clamp out-of-range pages
+to the last page. The V-12 pin that asserted an empty sublist for
+an out-of-range bank-picker page was updated to the clamped
+semantics — that empty page was the S1 bug.
+
+**S2 — Back remembers where you came from.** Holders carry a
+parent; the bank-loan screen's Back returns to the screen that
+opened it (borrower page or Loan book), and the borrower screen's
+Back returns to its opener (bank screen or hub).
+
+**S3 — contract detail gates on the poster.** Confirm completion
+and Cancel render only for the contract's poster (the new
+CompanyManager.isContractPoster, the same test execution
+enforces); Cancel also renders only while OPEN or ACCEPTED — it
+previously rendered for every viewer in every state.
+
+**S4 — no blank screens.** Governance explains itself when
+nothing is live for the viewer; Espionage explains the board's
+watching role (previously a bare back-bar for BOARD); an empty
+deposit ledger says so.
+
+**S5 — Back keeps the list page.** Back navigation returns the
+parent holder itself (page, filters and ids intact) wherever a
+parent exists, instead of minting a fresh page-0 holder.
+
+**S6 — player-picker Back returns to its flow.** The picker's
+Back follows the parent holder, so the buyout-appointee pick
+returns to the buyout flow, not the hub.
+
+**S7 — market power acts use picker + confirm.** Exercise-control
+and claim-board-seat pick their nominee in the heads picker
+(purpose mk-control:<mode> / mk-board:<mode>) and confirm on the
+shared confirm screen — no more name-typed-in-chat with no
+confirmation. The manager calls are unchanged.
+
+**S8 — renders match the gates.** Industry items offer the set
+action only to the CEO (lore states the gate for everyone else);
+Set deposit rate renders only for bank officers (CEO/board).
+NAMED CHOICE: the credit lookup and the citizen-microloan toggle
+stay offered to every bank member — both legs let every member
+run them today (no role gate in the manager or the text leg), so
+hiding them in the GUI alone would break leg parity instead of
+fixing a refusal.
+
+**S9 — the wizard tells the truth.** The POST button renders
+ready (emerald) or not-ready (grey, listing what is missing via
+Menus.postMissing); the "Paying as" cycle lands only on poster
+types the player actually has (COMPANY needs a company, FACTION
+needs a faction — Menus.nextPosterType skips the rest).
+
+**S10 — contract acts land on the detail.** Accept, Mark-done
+and Confirm now reopen the contract detail like Deliver always
+did; Cancel still lands on the board (the contract is gone).
+
+152 → 171 tests per variant (GuiFlowFixesTest is new: 19 pins
+over the four LARGE seams and the S1/S3/S7/S8/S9 pure seams; one
+V-12 pin updated per S1 above). The hybrid tree is byte-identical
+to vanilla except the plugin.yml version string, as at baseline.
+
+## 1.3.11 GUI-flow tail fix note (2026-11-29)
+
+Built + tested + staged only, NOT deployed — ships with the flow
+train on Tyler's ruling (A): fix the re-audit tail, then ship.
+The 1.3.10 re-audit left Companies at 13/14 closed with S2
+PARTIAL and two NEW SMALLs, both in seams the fix wave itself
+introduced. All three are closed here.
+
+**S2 completed — the loan detail's exits are parent-aware.**
+bk-prepay's prompt and bk-cure's confirm hardcoded a fresh
+borrower page as their return, so a bank officer who opened the
+loan from the Loan book landed on their personal borrower page
+after acting. Both now return through Menus.loanReturn: the
+exact parent holder the screen's own Back uses (Loan book or
+borrower page, page intact), with the borrower page kept only
+for cold opens. bk-execute — the loan detail's third exit with
+the same hardcoded return — follows them (same-screen
+extension, named here). To carry bk-cure, the shared confirm
+screen now stores the exact back holder alongside the back
+screen name and reopens it on Confirm/Cancel; call sites that
+pass a fresh holder see no change, because that object is the
+fresh copy.
+
+**NEW-1 — no dead Next arrow (NAMED CHOICE: suppress, don't
+paginate).** The footer's unnoted-screen fallback rendered a
+permanent no-op "Next page →" on the two non-list screens that
+use it — the loan detail and the market company page. Rather
+than invent pagination for screens with nothing to page, both
+now note an EMPTY list (the bank screen's existing precedent),
+so the arrow never renders; Back keeps its footer slot. The
+footer's decision is one pure seam (Menus.nextArrowShown):
+unnoted screens keep the historical always-render, a noted
+empty list draws nothing, a noted list draws exactly when a
+next page exists.
+
+**NEW-2 — prompt returns keep the list page.** The parent
+mechanism covered clicks but not prompts: prompt callbacks
+reopened fresh holders and reset the page. The bank-apps
+counter chain (both chained prompts and the final reopen) and
+the bank-apply wizard's field prompts (amount, days, rate,
+equity percent, collateral reference, purpose), its bank pick
+and its borrower cycle now thread the LIVE holder through, so
+an officer countering from page 2 of the applications queue —
+or paging the wizard's bank picker — stays on that page. The
+bank-apps approve/decline confirms and the borrower screen's
+own exits (bk-deposit-pick, bk-confirmapp, bk-waive) take the
+same threading (same-pattern extension, named here); the
+wizard's Submit still ends on the borrower page by design —
+the application is filed and the wizard discarded.
+
+171 → 174 tests per variant (three new pins in
+GuiFlowFixesTest: the nextArrowShown truth table, loanReturn's
+parent identity, and its cold-open borrower fallback). The
+hybrid tree is byte-identical to vanilla except the plugin.yml
+version string, as at baseline. No other behavior changed.
+
+## 1.3.12 shipped-code audit fix note (2026-11-29)
+
+Built + tested + staged only, NOT deployed — ships on Tyler's
+word after the re-audit of the fixed code. The full audit of the
+shipped flow train (parity + flow lenses, fresh readers) left
+Companies with two NEW findings; both are closed here.
+
+**NEW-1 (LARGE) — the text leg manages member records, like
+the GUI.** The 1.3.10 L2 fix gave the GUI record-based member
+management (CompanyManager's UUID overloads), but the text
+handlers still resolved their targets through
+Bukkit.getPlayerExact, so /company fire, /company board
+add|remove and /company pushout call all failed on an offline
+member with "Player X is not online." The three handlers now
+resolve the typed name against the company's own member
+RECORDS — the pure seam logic/MemberRecords, an exact
+case-insensitive match under the byName convention — and call
+the same UUID overloads the GUI calls, so the manager's role
+and scope gates judge the resolved record exactly as they
+judge a menu click (a non-employee named for the board still
+hears "must be an employee of the company first", a non-board
+name still hears "not on the board"). Two records carrying
+one display name resolve to a refusal that names the GUI,
+never a silent pick. Tab completion mirrors the reach: fire
+and board offer the company's own record names (offline
+included), pushout call offers the board's record names (the
+GUI candidates screen's set); invite stays online-only on
+both legs, as an invite needs its target present. NAMED
+COURTESY in the rewritten fire handler: a missing player
+argument now prints its usage line, where the old handler
+silently did nothing (the board handler's existing pattern).
+
+**NEW-2 (SMALL) — bk-sell's exits honour the parent holder.**
+bk-sell was the loan detail's one exit the 1.3.11 tail fix
+did not move: its prompt reopened a rebuilt loan holder and
+completion opened a FRESH bank-book holder, so an officer who
+opened the loan from the book's page N landed on page 1, and
+a borrower-page user landed on the book at all. The sale now
+routes every exit — prompt cancel, format error, completion —
+through Menus.loanReturn like bk-prepay / bk-cure /
+bk-execute: the loan screen's exact parent (Loan book or
+borrower page, page intact), the borrower page only on a
+cold open. The sale itself (bank().sellLoan, its format /
+buyer / price errors) is untouched.
+
+174 → 182 tests per variant (eight new pins in
+logic/MemberRecordsTest: exact and case-insensitive
+resolution, trim, not-found, blank/null, the ambiguous-name
+refusal, and the completion-name set). The hybrid tree is
+byte-identical to vanilla except the plugin.yml version
+string, as at baseline. No other behavior changed.
+
+## 1.3.13 code-quality note (2026-11-29)
+
+Built + tested + staged only, not deployed. Behaviour-preserving
+pass (Tyler: "optimize the code and make it legible for agents
+and humans") — no design number, rule, surface, config key, or
+persisted key changed. 182 → 182 tests per variant (no test
+added or removed; GuiFlowFixesTest's type references renamed
+with the class below).
+
+Optimized, each measured before touching it (primitives priced
+on this VM against the real libraries; call-count reductions
+counted in the code):
+
+1. **Upkeep landlord resolution (CompanyManager.runUpkeep).**
+   factions.byId is a reflective call into ArgutusFactions that
+   builds a FactionInfo per call (~180–200 ns for the bare invoke
+   vs ~20 ns for a map get, before the FactionInfo construction).
+   It ran once per CLAIM plus once more per landlord for tribute.
+   Now each distinct landlord's government is resolved once per
+   company per run into a local map (nulls cached via
+   containsKey); the tribute loop reads the same map. Reflective
+   calls per company: (claims + distinct landlords) → (distinct
+   landlords).
+2. **Market close listing scan (MarketManager.runClose).** The
+   four close steps each called listedCompanies() afresh — a full
+   scan of every company plus a name sort per step. At 500
+   companies the scan+sort costs ~0.6–1.5 ms, so a close paid it
+   four times. The listed set is now computed once and shared by
+   all four steps; no step changes a company's listed status, so
+   each step iterates the identical list it would have rebuilt.
+3. **Config snapshots (BankManager, Menus market screens).**
+   cfg() rebuilds a ~21-field record from YamlConfiguration on
+   every call — measured ~44 µs per rebuild. The bank daily cycle
+   rebuilt it per serviced loan (plus per default); it now
+   snapshots once in runDailyService and threads the record
+   through serviceLoan/declareDefault. The portfolio screen
+   rebuilt the market cfg twice per rendered holding and the
+   company market page per use; each render now snapshots once.
+   Config cannot change mid-pass or mid-render (single main
+   thread), so a snapshot is the value every rebuild would have
+   produced. Single cfg() calls on click/command paths are
+   unchanged — one rebuild per user action is not waste.
+
+Legibility:
+
+4. **gui.Holder renamed to gui.MenuHolder.** The bare name
+   collided with MarketMath.Holder (a share holder — a different
+   concept), and the two met constantly in Menus (a
+   marketHolder(MenuHolder) returns a MarketMath.Holder). The
+   qualified name follows ArgutusCore's <Feature>Holder
+   convention (JobsHolder, SkillsHolder). Runtime GUI state
+   only, never persisted — no saved data touched. GuiFlowFixesTest
+   references renamed to match (the only test change).
+5. **ARCHITECTURE.md added at repo root:** entry points, the
+   manager map, pure-logic inventory, where state lives, the
+   reflective seams (inbound and outbound), and the SPEC
+   section → code map, completing §-traceability.
+
+Removed, each with grep proof (declaration was the ONLY
+occurrence in the whole workspace — no production caller, no
+test caller, no reflective/string consumer):
+
+6. **CreditEntry.borrowerKey()** — a "type|id" string nothing
+   ever built or read.
+7. **Company.setName(String)** — no company-rename feature
+   exists anywhere; the name is set at construction only.
+8. **Prompts.disarm(Player)** — the quit handler inlines the
+   same map removal; no caller ever used the convenience.
+
+Deliberately left alone:
+
+- **MarketManager's citizen API (§19.15)** — citizenSell,
+  isListed, indicativePrice have no caller TODAY, but they are
+  the designed reflective surface the locked spec draws
+  ("citizen buy/sell … through the SAME core trade path");
+  NPCs' MarketHook already resolves four sibling methods by
+  name. Deleting spec'd seam surface as "dead code" would break
+  the seam's designed half. Kept, and ARCHITECTURE.md says why.
+- **Test-only pure seams** (BankMath.bridgeLoanAllowed,
+  MarketMath.proRataDraw, MarketListing.reclaimOrphanShares) —
+  the codebase's established pattern: pure rules pinned by tests
+  ahead of/alongside their wiring. Removing them would cut the
+  test count and the pins with it.
+- **Bukkit event handlers** (onEnable/onClick/onChat/…) — a
+  naive caller scan flags them; they are invoked by the server
+  via registration, not by code.
+- **The Director-cycle listedCompanies() call in
+  MarketManager** — per-faction and conditional (only when a
+  Director ceiling exists); not one of the close's four steps.
+- **Menus' remaining single cfg() calls** — one rebuild per
+  render or click, not per row; measured cost is one ~44 µs
+  snapshot per user action, and hoisting them further would
+  tangle the dispatch code for nothing.
+- **Menus itself (3,200 lines)** — large but single-responsibility
+  (every screen + click dispatch for one GUI); splitting it would
+  be churn against the house pattern, not clarity.
+
+## 1.3.14 §71 company-donations seams note (2026-11-30)
+
+Built + tested + staged only, not deployed. Companies' half of
+§71 (company donations; design brief:
+`argutus-npcs/COMPANY-DONATIONS-DESIGN.md`, ownership split
+§71.6). NPCs owns the policy table, the donor ledger, the coin
+verb, the assessment beat and every roll surface; Companies owns
+exactly the four seams below plus the booking call. All gates
+are pure (`logic/DonationMath`, unit-pinned); 182 → 195 tests
+per variant (DonationMathTest, DonationSeamsTest).
+
+1. **Loan write-off act** — `BankManager.forgiveLoan(Player,
+   Loan) : String` (null = success, house style). Creditor
+   company's CEO only; FACTION-borrower loans only; gift value =
+   `DonationMath.writeOffValue(totalOwedLocked, paidTotal)` =
+   owed − paid at the moment of forgiveness. The loan closes
+   (collateral released, an open default settles), the borrower's
+   permanent credit record gains a `CreditEntry.Kind.WRITE_OFF`
+   entry (new kind), and the gift books via seam 5. Surfaces
+   (§67 parity): text `/company bank forgive <loanId>` + the
+   loan panel's Forgive action (render gate
+   `DonationMath.writeOffSurface`: FACTION borrower, COMPANY
+   creditor, loan open; CEO enforced again in the manager).
+2. **Contract gift-flag at acceptance** —
+   `CompanyManager.acceptContract(Player, Contract, boolean
+   asGift) : String`; the one-arg accept delegates with `false`.
+   The pure gate `DonationMath.giftDeclarationAllowed(posterType,
+   companyAcceptor, actorIsCeo)`: faction-posted contracts only,
+   performing company only, its CEO only, declared at acceptance
+   and irrevocable (no unset path exists). The flag persists on
+   the contract record (`Contract.giftDeclared`, contracts.yml
+   key `gift-declared`) and prints as GIFT-DECLARED on both legs.
+   On completion the escrow refunds in full to the poster's
+   treasury, the company is paid nothing (no premium, no tax),
+   and the waived payout (= the escrowed reward) books via
+   seam 5 with form `WAIVER`. Surfaces: text
+   `/company contract accept <id> gift` + the contract detail's
+   Accept-as-GIFT action (faction-posted only, confirm-first).
+3. **State-levy seam** — `CompanyManager.stateLevy(UUID
+   companyId, String governmentId, double amount) : boolean`.
+   Withdraws from the company treasury and returns true, or moves
+   nothing and returns false. Gated by
+   `DonationMath.levyAllowed`: the government id (the NPCs policy
+   row, passed as the warrant — Companies does not decide
+   governments) must be `collective` (surplus sweep) or
+   `technocracy` (auto-debit assessment), case-insensitive, and
+   0 < amount ≤ treasury. EVERY other government is refused —
+   Fascist/Junta assessments are issued by NPCs, never taken —
+   so the seam is not a general debit backdoor. The withdrawn
+   coin is the caller's to land (pool / faction treasury).
+4. **HQ claim key exposure** — `Company.hqClaimKey() : String`
+   (mirrors `hqKey()`, the name NPCs' hook resolves) and
+   `CompanyManager.companyHqClaimKey(UUID companyId) : String`;
+   both return the HQ claim key ("world:x:z") or null (no HQ ⇒
+   homeless for §71). NPCs' `CompaniesHook.CompanyInfo` gains the
+   `hqClaimKey` field from these reads and resolves claim → town
+   through Factions.
+5. **Booking call (Companies → NPCs)** —
+   `CompanyManager.bookCompanyGift(UUID factionId, UUID
+   companyId, double amount, String form) : boolean`, delegating
+   to `NpcsHook.recordCompanyGift(UUID, UUID, double, String)`,
+   which resolves `NpcManager.recordCompanyGift(factionId,
+   companyId, amount, form)` reflectively and SEPARATELY from
+   the citizen-purse chain (a pre-§71 NPCs jar never hard-fails
+   the purse rail). Forms: `DonationMath.FORM_WRITE_OFF` /
+   `FORM_WAIVER` / `FORM_COIN`. Fail-soft per §71.6: NPCs
+   unavailable ⇒ the Companies act still completes (the debt
+   still dies, the escrow still refunds), no honour books, and
+   the act's result line says so. One shared NpcsHook instance
+   now serves the market citizen rail and this seam.
+
+No locked number moved; no existing surface changed except the
+additive contract `gift-declared` persisted key and the new
+WRITE_OFF credit kind.
+
 ## 1.3.3 audit-fix note (2026-11-28)
 
 Built + tested + staged only, not deployed. HIGH-8: the dead

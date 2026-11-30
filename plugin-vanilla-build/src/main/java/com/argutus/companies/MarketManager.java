@@ -1016,6 +1016,14 @@ public final class MarketManager {
     public void runClose() {
         MarketMath.Config cfg = cfg();
         int window = cfg.earningsWindowDays();
+        // 1.3.13 (quality pass): the listed set is computed ONCE for the
+        // whole close. Each step below used to call listedCompanies()
+        // afresh — a full scan of every company plus a name sort per
+        // step (4x per close). No step changes a company's listed
+        // status (estate settlement moves shares, closes/dividends/
+        // repricing mutate listing FIELDS only), so every step would
+        // have iterated the identical list.
+        List<Company> listed = listedCompanies();
         // (0) Estate settlement (audit C-6, refined by Tyler's
         // realism directive, 2026-11-27: inheritance BEFORE
         // escheat): shares of citizens the NPCs registry reports
@@ -1033,7 +1041,7 @@ public final class MarketManager {
         // unreadable heir probe reads as "no heir" (pool), never
         // as a confiscation beyond the verified death itself.
         if (citizenRailAvailable()) {
-            for (Company co : listedCompanies()) {
+            for (Company co : listed) {
                 MarketListing l = listings.get(co.id());
                 Map<String, String> settlement = new HashMap<>();
                 for (String key : l.holdings().keySet()) {
@@ -1076,7 +1084,7 @@ public final class MarketManager {
         // the gross close, sample the NET close (treasury - debt at
         // the same instant) - principal and debt cancel in the same
         // sample, so a loan around the close cannot depress the price.
-        for (Company co : listedCompanies()) {
+        for (Company co : listed) {
             MarketListing l = listings.get(co.id());
             double close = co.treasury();
             if (l.hasBaseline()) {
@@ -1102,7 +1110,7 @@ public final class MarketManager {
             l.resetRelatedParty();
         }
         // (2) Dividends - from measured profits, before repricing (19.7).
-        for (Company co : listedCompanies()) {
+        for (Company co : listed) {
             payDividends(co, listings.get(co.id()), cfg);
         }
         // (3) Reprice + control bookkeeping. The price reads the NET
@@ -1110,7 +1118,7 @@ public final class MarketManager {
         // sanity bound against LIVE fundamentals (audit C-7), then
         // recorded in the price history the squeeze-out MAX reads.
         long now = System.currentTimeMillis();
-        for (Company co : listedCompanies()) {
+        for (Company co : listed) {
             MarketListing l = listings.get(co.id());
             int n = Math.max(1, l.outstanding());
             double avgNet = MarketMath.average(l.netCloses());

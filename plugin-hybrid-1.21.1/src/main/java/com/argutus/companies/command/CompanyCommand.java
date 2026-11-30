@@ -4,8 +4,11 @@ import com.argutus.companies.ArgutusCompanies;
 import com.argutus.companies.BankManager;
 import com.argutus.companies.CompanyManager;
 import com.argutus.companies.MarketManager;
+import com.argutus.companies.gui.Menus;
 import com.argutus.companies.logic.BankMath;
+import com.argutus.companies.logic.Industries;
 import com.argutus.companies.logic.MarketMath;
+import com.argutus.companies.logic.MemberRecords;
 import com.argutus.companies.model.Company;
 import com.argutus.companies.model.Contract;
 import com.argutus.companies.model.CreditEntry;
@@ -23,7 +26,9 @@ import org.bukkit.entity.Player;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -35,6 +40,9 @@ import java.util.UUID;
 public final class CompanyCommand implements CommandExecutor, TabCompleter {
 
     private final ArgutusCompanies plugin;
+
+    /** Quoted text market trades awaiting their confirm run (SPEC 19.12/F1 parity). */
+    private final Map<UUID, String> pendingTrades = new HashMap<>();
 
     public CompanyCommand(ArgutusCompanies plugin) {
         this.plugin = plugin;
@@ -89,6 +97,55 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             tell(sender, "&cPlayer " + name + " is not online.");
         }
         return p;
+    }
+
+    /** A company's member records as UUID -> display name, built from the records themselves. */
+    private Map<UUID, String> recordNames(Company co, boolean boardOnly) {
+        Map<UUID, String> names = new HashMap<>();
+        for (UUID id : boardOnly ? co.board() : co.allMembers()) {
+            names.put(id, manager().playerName(id));
+        }
+        return names;
+    }
+
+    /**
+     * Resolve a typed name against a company's member RECORDS
+     * (1.3.12, shipped-code audit NEW-1): fire / board / pushout
+     * act on the record through CompanyManager's UUID overloads —
+     * the same reach the GUI member screen has — so an offline
+     * member is as manageable by text as by menu. The manager's
+     * own role and scope gates judge the resolved record, exactly
+     * as they judge the GUI's clicks. Null (with the refusal
+     * spoken) when no record carries the name, or when two do.
+     */
+    private UUID memberRecord(CommandSender sender, Company co, String name) {
+        MemberRecords.Resolution r = MemberRecords.resolve(recordNames(co, false), name);
+        switch (r.kind()) {
+            case FOUND -> {
+                return r.id();
+            }
+            case AMBIGUOUS -> {
+                tell(sender, "&cMore than one member record is named " + name
+                        + " - manage that member from the GUI, which addresses records directly.");
+                return null;
+            }
+            default -> {
+                tell(sender, "&c" + name + " is not in your company.");
+                return null;
+            }
+        }
+    }
+
+    /** Tab-completion offers for a record act: the company's own record names (offline included). */
+    private List<String> memberCompletion(CommandSender sender, boolean boardOnly) {
+        if (!(sender instanceof Player p)) {
+            return List.of();
+        }
+        Company co = manager().companyOf(p.getUniqueId());
+        if (co == null) {
+            return List.of();
+        }
+        return MemberRecords.completionNames(recordNames(co, boardOnly));
     }
 
     private Double amount(CommandSender sender, String text) {
@@ -159,7 +216,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                     } else if (args.length < 2 || !args[1].equalsIgnoreCase("confirm")) {
                         tell(sender, "&cThis dissolves " + co.name() + " permanently. Run /company disband confirm to proceed.");
                     } else {
-                        manager().disbandCompany(co, "disbanded by its CEO", player.getName());
+                        err(sender, manager().disbandByCeo(player, co));
                     }
                 }
             }
@@ -176,6 +233,18 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                             + " · " + co.claims().size() + " claims · treasury " + CompanyManager.money(co.treasury()));
                 }
             }
+            case "members" -> {
+                Company co = needOwn(player);
+                if (co != null) {
+                    roster(sender, co);
+                }
+            }
+            case "claims" -> {
+                Company co = needOwn(player);
+                if (co != null) {
+                    claimsList(sender, co);
+                }
+            }
             case "invite" -> {
                 Company co = needOwn(player);
                 Player target = args.length >= 2 ? online(sender, args[1]) : null;
@@ -187,22 +256,27 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             case "leave" -> err(sender, manager().leave(player));
             case "fire" -> {
                 Company co = needOwn(player);
-                Player target = args.length >= 2 ? online(sender, args[1]) : null;
-                if (co != null && target != null) {
-                    err(sender, manager().fire(player, co, target));
+                if (co != null) {
+                    if (args.length < 2) {
+                        tell(sender, "Usage: /company fire <player>");
+                    } else {
+                        UUID target = memberRecord(sender, co, args[1]);
+                        if (target != null) {
+                            err(sender, manager().fire(player, co, target));
+                        }
+                    }
                 }
             }
             case "board" -> {
                 Company co = needOwn(player);
-                if (co != null && args.length >= 3) {
-                    Player target = online(sender, args[2]);
+                if (co != null && args.length >= 3
+                        && (args[1].equalsIgnoreCase("add") || args[1].equalsIgnoreCase("remove"))) {
+                    UUID target = memberRecord(sender, co, args[2]);
                     if (target != null) {
                         if (args[1].equalsIgnoreCase("add")) {
                             err(sender, manager().boardAdd(player, co, target));
-                        } else if (args[1].equalsIgnoreCase("remove")) {
-                            err(sender, manager().boardRemove(player, co, target));
                         } else {
-                            tell(sender, "Usage: /company board add|remove <player>");
+                            err(sender, manager().boardRemove(player, co, target));
                         }
                     }
                 } else {
@@ -389,7 +463,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                     if (args[1].equalsIgnoreCase("vote")) {
                         err(sender, manager().pushoutVote(player, co));
                     } else if (args[1].equalsIgnoreCase("call") && args.length >= 3) {
-                        Player target = online(sender, args[2]);
+                        UUID target = memberRecord(sender, co, args[2]);
                         if (target != null) {
                             err(sender, manager().pushoutCall(player, co, target));
                         }
@@ -463,9 +537,21 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         if (args.length < 2 || args[1].equalsIgnoreCase("list")) {
             tell(sender, "Contracts board (" + manager().contracts().size() + "):");
             for (Contract ct : manager().contracts().values()) {
-                tell(sender, " - [" + ct.id().toString().substring(0, 8) + "] " + ct.state() + " · "
+                String line = " - [" + ct.id().toString().substring(0, 8) + "] " + ct.state() + " · "
                         + ct.kind() + " · " + CompanyManager.money(ct.reward()) + " · " + ct.description()
-                        + " · by " + ct.posterName());
+                        + " · by " + ct.posterName();
+                // Full-audit V-04: expiry rides the board line — the
+                // GUI lore prints "Expires in Nh" (contractLore) and
+                // the text leg had it nowhere.
+                line += " · expires in "
+                        + Math.max(0, (ct.expiresAt() - System.currentTimeMillis()) / 3_600_000) + "h";
+                if (ct.originTown() != null) {
+                    line += " · from " + ct.originLine();
+                }
+                if (ct.deliveryLine() != null) {
+                    line += " · deliver to " + ct.deliveryLine();
+                }
+                tell(sender, line);
             }
             return;
         }
@@ -522,7 +608,12 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             case "accept" -> {
                 Contract ct = shortContract(sender, args);
                 if (ct != null) {
-                    err(sender, manager().acceptContract(player, ct));
+                    // §71 (1.3.14): a trailing "gift" declares the
+                    // contract a gift at acceptance (CEO-only,
+                    // faction-posted only, irrevocable) — the text
+                    // twin of the GUI's Accept-as-GIFT toggle.
+                    boolean gift = args.length >= 4 && args[args.length - 1].equalsIgnoreCase("gift");
+                    err(sender, manager().acceptContract(player, ct, gift));
                 }
             }
             case "deliver" -> {
@@ -760,34 +851,122 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         }
     }
 
-    /** buy/sell grammar: market buy|sell <company...> <shares> [self|company|faction] - parsed from the end. */
+    /** Parsed text market-trade grammar: market buy|sell <company...> <shares> [mode] [confirm]. */
+    record TradeParse(boolean confirm, String mode, String sharesToken, String companyName) {
+    }
+
+    static TradeParse parseTradeArgs(String[] args) {
+        int end = args.length;
+        boolean confirm = false;
+        if (end > 2 && args[end - 1].equalsIgnoreCase("confirm")) {
+            confirm = true;
+            end--;
+        }
+        String mode = "self";
+        if (end > 2) {
+            String last = args[end - 1].toLowerCase();
+            if (last.equals("self") || last.equals("company") || last.equals("faction")) {
+                mode = last;
+                end--;
+            }
+        }
+        if (end < 4) {
+            return null;
+        }
+        return new TradeParse(confirm, mode, args[end - 1], joinRange(args, 2, end - 1));
+    }
+
+    /**
+     * Re-audit N-1: the fixed tokens bank admin's completer offers
+     * for setnpc / forcestate at a given full-command argument
+     * count, or null when that position takes a data-driven value
+     * (company names, loan ids) instead. setnpc's company name is
+     * the remainder up to the LAST token, which the parser reads
+     * as the on|off flag — so companies complete only while the
+     * name's first word is typed (args.length == 4, null here) and
+     * the flag completes beyond it, the same length discrimination
+     * market admin's npctrader case already made. forcestate reads
+     * Loan.State.valueOf on the token after the loan id, so the
+     * state names complete at args.length == 5. Pure, so
+     * BankAdminCompletionTest can pin both positions.
+     */
+    static List<String> bankAdminFixedTokens(String sub, int argCount) {
+        switch (sub.toLowerCase()) {
+            case "setnpc":
+                return argCount >= 5 ? List.of("on", "off") : null;
+            case "forcestate":
+                if (argCount != 5) {
+                    return null;
+                }
+                List<String> states = new ArrayList<>();
+                for (Loan.State s : Loan.State.values()) {
+                    states.add(s.name());
+                }
+                return states;
+            default:
+                return null;
+        }
+    }
+
+    /**
+     * buy/sell, quote-and-confirm on BOTH surfaces (SPEC 19.12/F1 parity,
+     * the same rule the text delist already follows): the first run
+     * prints the exact quote the GUI confirm screen shows and stores the
+     * trade; repeating it with a trailing "confirm" executes it. The
+     * GUI never executed a market trade on one click, so the text leg
+     * no longer executes on one command either.
+     */
     private void marketTrade(CommandSender sender, Player player, String[] args, boolean buy) {
         String verb = buy ? "buy" : "sell";
-        if (args.length < 4) {
-            tell(sender, "Usage: /company market " + verb + " <company> <shares> [self|company|faction]");
+        TradeParse parsed = parseTradeArgs(args);
+        if (parsed == null) {
+            tell(sender, "Usage: /company market " + verb + " <company> <shares> [self|company|faction] [confirm]");
             return;
-        }
-        int end = args.length;
-        String mode = "self";
-        String last = args[end - 1].toLowerCase();
-        if (last.equals("self") || last.equals("company") || last.equals("faction")) {
-            mode = last;
-            end--;
         }
         int shares;
         try {
-            shares = Integer.parseInt(args[end - 1]);
+            shares = Integer.parseInt(parsed.sharesToken());
         } catch (NumberFormatException e) {
             tell(sender, "&cShare count must be a whole number: /company market " + verb + " <company> <shares> [mode]");
             return;
         }
-        Company co = named(sender, joinRange(args, 2, end - 1));
+        Company co = named(sender, parsed.companyName());
         if (co == null) {
             return;
         }
-        MarketMath.Holder h = market().resolveHolder(player, mode);
+        MarketMath.Holder h = market().resolveHolder(player, parsed.mode());
         if (h == null) {
-            tell(sender, "&cYou have no " + mode + " to trade for.");
+            tell(sender, "&cYou have no " + parsed.mode() + " to trade for.");
+            return;
+        }
+        String key = verb + "|" + co.id() + "|" + shares + "|" + parsed.mode();
+        if (!parsed.confirm()) {
+            MarketListing l = market().listing(co);
+            if (l == null || !l.listed()) {
+                tell(sender, "&c" + co.name() + " is not listed on the stock market.");
+                return;
+            }
+            double price = l.lastPrice();
+            pendingTrades.put(player.getUniqueId(), key);
+            tell(sender, (buy ? "Buy " : "Sell ") + shares + " shares of " + co.name());
+            tell(sender, "At the close price " + CompanyManager.money(price) + "/share");
+            if (buy) {
+                var quote = MarketMath.buyQuote(price, shares, market().cfg());
+                tell(sender, "You pay " + CompanyManager.money(quote.totalCost()));
+                tell(sender, CompanyManager.money(quote.spreadBurned()) + " spread is burned (a sink, paid to no one)");
+            } else {
+                var quote = MarketMath.sellQuote(price, shares, market().cfg());
+                tell(sender, "You receive " + CompanyManager.money(quote.sellerReceives()));
+                tell(sender, CompanyManager.money(quote.spreadBurned()) + " spread is burned (a sink, paid to no one)");
+                tell(sender, "Partial fills happen if the treasury cannot redeem in full.");
+            }
+            tell(sender, "Acting as: " + market().holderName(h));
+            tell(sender, "Run /company market " + verb + " " + co.name() + " " + shares
+                    + (parsed.mode().equals("self") ? "" : " " + parsed.mode()) + " confirm to execute.");
+            return;
+        }
+        if (!key.equals(pendingTrades.remove(player.getUniqueId()))) {
+            tell(sender, "&cNo matching quote for that trade - run it without 'confirm' first to see the quote.");
             return;
         }
         MarketManager.TradeResult r = buy ? market().buy(player, h, co, shares) : market().sell(player, h, co, shares);
@@ -899,7 +1078,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
 
     private void bank(CommandSender sender, Player player, String[] args) {
         if (args.length < 2) {
-            tell(sender, "Usage: /company bank open|vault|book|applications|apply|approve|counter|decline|confirmapp|loans|loan|prepay|cure|deposit|withdraw|sellloan|credit|execute|waivecapital|setrate|guarantee|microloans");
+            tell(sender, "Usage: /company bank open|vault|book|applications|pending|apply|approve|counter|decline|confirmapp|loans|loan|prepay|cure|forgive|deposit|withdraw|sellloan|credit|execute|waivecapital|setrate|guarantee|microloans");
             return;
         }
         switch (args[1].toLowerCase()) {
@@ -928,6 +1107,41 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                             tell(sender, appLine(a));
                         }
                     }
+                }
+            }
+            case "pending" -> {
+                // Full-audit V-06: the borrower-side pending set —
+                // the GUI borrower screen's confirmation row as a
+                // text list. The signer set is the GUI's own
+                // (Menus.borrowerAppVisible: the player, their
+                // company, their faction) and the states are the
+                // row's (AWAITING_CONFIRM, COUNTERED); bank
+                // applications above is the BANK-side queue, a
+                // different set. Confirm with bank confirmapp <id>;
+                // a capital-pledging faction application also needs
+                // bank waivecapital <id> first (Menus.capitalWaiverOffered,
+                // the GUI's waiver button beside the confirm).
+                Company co = manager().companyOf(player.getUniqueId());
+                var myFaction = manager().factions() == null ? null
+                        : manager().factions().factionOf(player.getUniqueId());
+                boolean any = false;
+                for (LoanApplication a : bank().applications().values()) {
+                    boolean visible = Menus.borrowerAppVisible(a.borrowerType(), a.borrowerId(),
+                            player.getUniqueId(), co == null ? null : co.id(),
+                            myFaction == null ? null : myFaction.id());
+                    if (!visible || (a.state() != LoanApplication.State.AWAITING_CONFIRM
+                            && a.state() != LoanApplication.State.COUNTERED)) {
+                        continue;
+                    }
+                    any = true;
+                    String line = appLine(a) + " · awaiting YOUR confirmation";
+                    if (Menus.capitalWaiverOffered(a)) {
+                        line += " · &epledges the capital claim — bank waivecapital " + a.shortId() + " first";
+                    }
+                    tell(sender, line);
+                }
+                if (!any) {
+                    tell(sender, "No applications are awaiting your confirmation. (bank applications lists your bank's incoming queue.)");
                 }
             }
             case "apply" -> bankApply(sender, player, args);
@@ -1011,6 +1225,17 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                     err(sender, bank().cure(player, l));
                 }
             }
+            case "forgive" -> {
+                // §71 (1.3.14): the text twin of the loan panel's
+                // Forgive action — one BankManager act (creditor CEO,
+                // FACTION borrower only; the gift books fail-soft).
+                Loan l = args.length >= 3 ? bank().loanByShortId(args[2]) : null;
+                if (l == null) {
+                    tell(sender, "&cNo loan with that id. Usage: /company bank forgive <loanId>");
+                } else {
+                    err(sender, bank().forgiveLoan(player, l));
+                }
+            }
             case "deposit" -> {
                 // bank deposit <bank...> <amount>
                 Double amt = args.length >= 4 ? amount(sender, args[args.length - 1]) : null;
@@ -1086,7 +1311,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                     tell(sender, "Usage: /company bank microloans on|off");
                 }
             }
-            default -> tell(sender, "Usage: /company bank open|vault|book|applications|apply|approve|counter|decline|confirmapp|loans|loan|prepay|cure|deposit|withdraw|sellloan|credit|execute|waivecapital|setrate|guarantee|microloans");
+            default -> tell(sender, "Usage: /company bank open|vault|book|applications|pending|apply|approve|counter|decline|confirmapp|loans|loan|prepay|cure|forgive|deposit|withdraw|sellloan|credit|execute|waivecapital|setrate|guarantee|microloans");
         }
     }
 
@@ -1136,7 +1361,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
     private void bankApply(CommandSender sender, Player player, String[] args) {
         // apply <bank...> <amount> <days> <rate> [collateralType] [collateralRef] [purpose...]
         if (args.length < 6) {
-            tell(sender, "Usage: /company bank apply <bank> <amount> <days> <ratePerDay> [none|claim|item|equity|revenue] [ref] [purpose...]");
+            tell(sender, "Usage: /company bank apply <bank> <amount> <days> <ratePerDay> [none|claim|item|equity|revenue] [ref] [purpose...] [--company|--faction|--citizen]");
             return;
         }
         // Bank names may contain spaces: the bank name is everything before the first numeric token.
@@ -1150,7 +1375,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             }
         }
         if (amtIdx < 3 || args.length < amtIdx + 3) {
-            tell(sender, "Usage: /company bank apply <bank> <amount> <days> <ratePerDay> [collateral...]");
+            tell(sender, "Usage: /company bank apply <bank> <amount> <days> <ratePerDay> [collateral...] [--company|--faction|--citizen]");
             return;
         }
         Company bankCo = named(sender, joinRange(args, 2, amtIdx));
@@ -1372,6 +1597,50 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         }
     }
 
+    /** Text leg of the Members screen (SPEC 13A parity): same roster, same order (role, then name). */
+    private void roster(CommandSender sender, Company co) {
+        tell(sender, "Members of " + co.name() + " (" + co.memberCount() + "):");
+        List<UUID> members = new ArrayList<>(co.allMembers());
+        members.sort((a, b) -> {
+            Role ra = co.roleOf(a);
+            Role rb = co.roleOf(b);
+            int byRole = Integer.compare(rb == null ? 0 : rb.level(), ra == null ? 0 : ra.level());
+            return byRole != 0 ? byRole : manager().playerName(a).compareToIgnoreCase(manager().playerName(b));
+        });
+        for (UUID member : members) {
+            Role r = co.roleOf(member);
+            tell(sender, " - " + manager().playerName(member) + " · " + (r == null ? "?" : r.display()));
+        }
+    }
+
+    /** Text leg of the Claims screen (SPEC 13A parity): same keys, HQ mark, landlord, eviction deadlines. */
+    private void claimsList(CommandSender sender, Company co) {
+        tell(sender, "Claims of " + co.name() + " (" + co.claims().size() + "/" + manager().claimCap(co) + "):");
+        List<String> claims = new ArrayList<>(co.claims());
+        claims.sort(String::compareTo);
+        long now = System.currentTimeMillis();
+        for (String key : claims) {
+            String[] parts = key.split(":");
+            String line = " - " + key + " · Chunk " + parts[1] + ", " + parts[2] + " in " + parts[0];
+            if (key.equals(co.hqKey())) {
+                line += " · ★ HQ";
+            }
+            UUID landlordId = co.claimLandlords().get(key);
+            if (landlordId != null && manager().factions() != null) {
+                var landlord = manager().factions().byId(landlordId, null);
+                line += " · Landlord: " + (landlord == null ? "a dissolved faction"
+                        : landlord.name() + " (" + landlord.governmentId() + ")");
+            } else {
+                line += " · Wilderness claim";
+            }
+            Long deadline = co.evictionDeadlines().get(key);
+            if (deadline != null) {
+                line += " · &cEVICTION in " + Math.max(0, (deadline - now) / 86_400_000) + " day(s)";
+            }
+            tell(sender, line);
+        }
+    }
+
     private void info(CommandSender sender, Company co) {
         tell(sender, "=== " + co.name() + " ===");
         tell(sender, "CEO: " + manager().playerName(co.ceo()) + " · Members: " + co.memberCount()
@@ -1383,6 +1652,32 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 + (co.inDebt() ? " · &cDebt: " + CompanyManager.money(co.debt()) : ""));
         tell(sender, "Claims: " + co.claims().size() + "/" + manager().claimCap(co)
                 + " · HQ government: " + (manager().hqGovernment(co) == null ? "wilderness" : manager().hqGovernment(co)));
+        // The info screen's conditional field set (SPEC 13A parity): the
+        // text printer reports the same seven state lines for the same
+        // Company object, under the same conditions.
+        if (co.monopolyFaction() != null && co.monopolyExpiresAt() > System.currentTimeMillis()) {
+            tell(sender, "Monopoly: " + co.monopolyIndustry() + " (expires in "
+                    + (co.monopolyExpiresAt() - System.currentTimeMillis()) / 86_400_000 + "d)");
+        }
+        if (co.blessedBy() != null) {
+            tell(sender, "Blessed by a Theocracy (faith premium)");
+        }
+        if (co.vassalOf() != null) {
+            tell(sender, "Vassal company (Feudal land grants)");
+        }
+        if (co.certified(System.currentTimeMillis())) {
+            tell(sender, "Technocracy CERTIFIED (efficiency boosts)");
+        }
+        if (co.expansionFrozen()) {
+            tell(sender, "&cExpansion frozen (failed audit)");
+        }
+        if (co.tradeSuspended()) {
+            tell(sender, "&cTrade suspended (declared unholy)");
+        }
+        if (co.parentCompany() != null) {
+            Company parent = manager().byId(co.parentCompany());
+            tell(sender, "Subsidiary of " + (parent == null ? "another company" : parent.name()));
+        }
         if (co.striking()) {
             tell(sender, "&cON STRIKE - demand " + CompanyManager.money(manager().strikeDemand(co)));
         }
@@ -1467,7 +1762,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
     private void help(CommandSender sender) {
         tell(sender, "=== ArgutusCompanies ===");
         tell(sender, "&e/company&f opens the GUI hub - every flow below is in the menus.");
-        tell(sender, "create <name> · info [company] · list · invite <player> · accept · leave · fire <player> · board add|remove <player>");
+        tell(sender, "create <name> · disband confirm · info [company] · list · members · claims · invite <player> · accept · leave · fire <player> · board add|remove <player>");
         tell(sender, "deposit|withdraw <amount> · balance · wage set <amount>");
         tell(sender, "claim · unclaim · sethq · sethome · home · industry set <job> · storage · sell");
         tell(sender, "tenancy|charter grant|revoke <company> (faction leadership)");
@@ -1476,19 +1771,27 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         tell(sender, "debt pay <amount> · debt buyout <company> seize <appointee>|dissolve");
         tell(sender, "contract list|post|accept|deliver|done|confirm|cancel");
         tell(sender, "spy intel|siphon <company> · spy mole <company>|end");
-        tell(sender, "bank open|vault|book|applications|apply|approve|counter|decline|confirmapp|loans|loan|prepay|cure|deposit|withdraw|sellloan|credit|execute|waivecapital|setrate|guarantee|microloans (SPEC 18)");
-        tell(sender, "market list|info|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim [self|company|faction] (SPEC 19 - valuation-priced shares, spread burned)");
+        tell(sender, "bank open|vault|book|applications|pending|apply|approve|counter|decline|confirmapp|loans|loan|prepay|cure|forgive|deposit|withdraw|sellloan|credit|execute|waivecapital|setrate|guarantee|microloans (SPEC 18)");
+        tell(sender, "bank pending lists applications awaiting YOUR confirmation (yours, your company's, your faction's); bank apply borrows as you — add --company, --faction or --citizen to borrow as them instead");
+        tell(sender, "market list|info|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim [self|company|faction] (SPEC 19 - valuation-priced shares, spread burned; buy/sell print the quote first - append confirm to execute)");
     }
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         List<String> out = new ArrayList<>();
         if (args.length == 1) {
-            for (String s : List.of("help", "gui", "create", "disband", "info", "list", "invite", "accept", "leave",
+            List<String> subs = new ArrayList<>(List.of("help", "gui", "create", "disband", "info", "list", "members", "claims", "invite", "accept", "leave",
                     "fire", "board", "deposit", "withdraw", "balance", "wage", "claim", "unclaim", "sethq", "sethome",
                     "home", "industry", "storage", "sell", "tenancy", "charter", "monopoly", "bless", "unholy",
                     "vassal", "requisition", "nationalize", "collectivize", "pushout", "strike", "debt", "contract",
-                    "spy", "bank", "market", "admin")) {
+                    "spy", "bank", "market"));
+            // Completion offers only what the handler would accept from
+            // this sender (pre-deploy NEW-4): the admin family refuses
+            // non-admins, so it is offered to admins only.
+            if (sender.hasPermission("argutuscompanies.admin")) {
+                subs.add("admin");
+            }
+            for (String s : subs) {
                 if (s.startsWith(args[0].toLowerCase())) {
                     out.add(s);
                 }
@@ -1497,20 +1800,50 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             switch (args[0].toLowerCase()) {
                 case "info", "bless", "unholy", "vassal", "requisition", "nationalize" ->
                         manager().companies().values().forEach(c -> out.add(c.name()));
-                case "invite", "fire" -> Bukkit.getOnlinePlayers().forEach(p -> out.add(p.getName()));
+                case "invite" -> Bukkit.getOnlinePlayers().forEach(p -> out.add(p.getName()));
+                // 1.3.12 (audit NEW-1): fire resolves member RECORDS,
+                // so completion offers the company's own record names
+                // — offline members included — not the online list.
+                // Invite stays online-only: an invite needs its target
+                // present, on both legs.
+                case "fire" -> out.addAll(memberCompletion(sender, false));
                 case "board" -> out.addAll(List.of("add", "remove"));
-                case "tenancy", "charter", "collectivize" -> out.addAll(List.of("grant", "revoke", "call"));
+                case "tenancy", "charter" -> out.addAll(List.of("grant", "revoke"));
+                // Full-audit V-03: monopoly's grant completes like its
+                // tenancy/charter siblings (it was typed blind).
+                case "monopoly" -> out.add("grant");
+                // Full-audit V-10: the company admin family's verbs
+                // complete for permission holders, as its parser
+                // accepts them.
+                case "admin" -> {
+                    if (sender.hasPermission("argutuscompanies.admin")) {
+                        out.addAll(List.of("reload", "found", "disband", "setceo"));
+                    }
+                }
+                case "collectivize" -> out.addAll(List.of("call", "vote"));
                 case "industry" -> out.add("set");
+                case "wage" -> out.add("set");
+                case "disband" -> out.add("confirm");
                 case "pushout" -> out.addAll(List.of("call", "vote"));
                 case "strike" -> out.addAll(List.of("call", "settle", "fire"));
                 case "debt" -> out.addAll(List.of("pay", "buyout"));
                 case "contract" -> out.addAll(List.of("list", "post", "accept", "deliver", "done", "confirm", "cancel"));
                 case "spy" -> out.addAll(List.of("intel", "siphon", "mole"));
-                case "bank" -> out.addAll(List.of("open", "vault", "book", "applications", "apply", "approve", "counter",
-                        "decline", "confirmapp", "loans", "loan", "prepay", "cure", "deposit", "withdraw", "sellloan",
-                        "credit", "execute", "waivecapital", "setrate", "guarantee", "microloans", "admin"));
-                case "market" -> out.addAll(List.of("list", "info", "portfolio", "buy", "sell", "listcompany",
-                        "delist", "dividend", "control", "boardclaim", "admin"));
+                case "bank" -> {
+                    out.addAll(List.of("open", "vault", "book", "applications", "pending", "apply", "approve", "counter",
+                            "decline", "confirmapp", "loans", "loan", "prepay", "cure", "forgive", "deposit", "withdraw", "sellloan",
+                            "credit", "execute", "waivecapital", "setrate", "guarantee", "microloans"));
+                    if (sender.hasPermission("argutuscompanies.admin")) {
+                        out.add("admin");
+                    }
+                }
+                case "market" -> {
+                    out.addAll(List.of("list", "info", "portfolio", "buy", "sell", "listcompany",
+                            "delist", "dividend", "control", "boardclaim"));
+                    if (sender.hasPermission("argutuscompanies.admin")) {
+                        out.add("admin");
+                    }
+                }
                 default -> {
                 }
             }
@@ -1520,22 +1853,271 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                         market().listedCompanies().forEach(c -> out.add(c.name()));
                 case "delist" -> out.add("confirm");
                 case "portfolio" -> out.addAll(List.of("self", "company", "faction"));
-                case "admin" -> out.addAll(List.of("close", "npctrader", "ceiling", "audit"));
+                case "admin" -> {
+                    if (sender.hasPermission("argutuscompanies.admin")) {
+                        out.addAll(List.of("close", "npctrader", "ceiling", "audit"));
+                    }
+                }
                 default -> {
                 }
             }
         } else if (args.length == 3 && args[0].equalsIgnoreCase("bank")) {
             switch (args[1].toLowerCase()) {
-                case "approve", "decline", "confirmapp", "waivecapital" ->
+                case "approve", "decline", "counter" ->
                         bank().applications().values().forEach(a -> out.add(a.shortId()));
-                case "loan", "prepay", "cure", "sellloan", "execute" ->
+                case "confirmapp", "waivecapital" -> {
+                    // Full-audit V-06: the borrower acts complete the
+                    // signer's OWN pending set — the GUI borrower
+                    // screen's signer filter (Menus.borrowerAppVisible)
+                    // over the confirmable states — not every
+                    // application's short id server-wide. Console
+                    // senders keep the full set (no signer identity).
+                    if (sender instanceof Player p) {
+                        Company ownCo = manager().companyOf(p.getUniqueId());
+                        var f = manager().factions() == null ? null
+                                : manager().factions().factionOf(p.getUniqueId());
+                        for (LoanApplication a : bank().applications().values()) {
+                            boolean visible = Menus.borrowerAppVisible(a.borrowerType(), a.borrowerId(),
+                                    p.getUniqueId(), ownCo == null ? null : ownCo.id(),
+                                    f == null ? null : f.id());
+                            if (visible && (a.state() == LoanApplication.State.AWAITING_CONFIRM
+                                    || a.state() == LoanApplication.State.COUNTERED)) {
+                                out.add(a.shortId());
+                            }
+                        }
+                    } else {
+                        bank().applications().values().forEach(a -> out.add(a.shortId()));
+                    }
+                }
+                case "loan", "prepay", "cure", "forgive", "sellloan", "execute" ->
                         bank().loans().values().forEach(l -> out.add(l.shortId()));
-                case "apply", "deposit", "withdraw", "guarantee", "credit" ->
+                case "apply", "deposit", "withdraw", "guarantee" ->
                         manager().companies().values().forEach(c -> out.add(c.name()));
-                case "admin" -> out.addAll(List.of("audit", "freeze", "thaw", "courtorder", "execute",
-                        "foundingloan", "setnpc", "ceiling", "forcestate", "service"));
+                case "credit" -> {
+                    // bankCredit resolves an online player, a company, or
+                    // a faction by name (pre-deploy NEW-4) — offer all
+                    // three target kinds the parser accepts.
+                    Bukkit.getOnlinePlayers().forEach(p -> out.add(p.getName()));
+                    manager().companies().values().forEach(c -> out.add(c.name()));
+                    if (manager().factions() != null) {
+                        out.addAll(manager().factions().factionNames());
+                    }
+                }
+                case "admin" -> {
+                    if (sender.hasPermission("argutuscompanies.admin")) {
+                        out.addAll(List.of("audit", "freeze", "thaw", "courtorder", "execute",
+                                "foundingloan", "setnpc", "ceiling", "forcestate", "service"));
+                    }
+                }
                 case "microloans" -> out.addAll(List.of("on", "off"));
                 default -> {
+                }
+            }
+        } else if (args.length == 3) {
+            switch (args[0].toLowerCase()) {
+                // 1.3.12 (audit NEW-1): board add/remove resolve member
+                // RECORDS — completion offers the company's record
+                // names, as fire's does, not the online list.
+                case "board" -> out.addAll(memberCompletion(sender, false));
+                case "contract" -> {
+                    if (args[1].equalsIgnoreCase("post")) {
+                        out.addAll(List.of("player", "company", "faction"));
+                    } else if (List.of("accept", "deliver", "done", "confirm", "cancel").contains(args[1].toLowerCase())) {
+                        manager().contracts().values().forEach(ct -> out.add(ct.id().toString().substring(0, 8)));
+                    }
+                }
+                case "tenancy", "charter" ->
+                        manager().companies().values().forEach(c -> out.add(c.name()));
+                case "monopoly" -> {
+                    // Full-audit V-03: grant's company-name position.
+                    if (args[1].equalsIgnoreCase("grant")) {
+                        manager().companies().values().forEach(c -> out.add(c.name()));
+                    }
+                }
+                case "admin" -> {
+                    // Full-audit V-10: found takes a player; disband
+                    // and setceo take a company (setceo's player is
+                    // the depth-4 position, completed below).
+                    if (sender.hasPermission("argutuscompanies.admin")) {
+                        if (args[1].equalsIgnoreCase("found")) {
+                            Bukkit.getOnlinePlayers().forEach(p -> out.add(p.getName()));
+                        } else if (args[1].equalsIgnoreCase("disband") || args[1].equalsIgnoreCase("setceo")) {
+                            manager().companies().values().forEach(c -> out.add(c.name()));
+                        }
+                    }
+                }
+                case "spy" -> {
+                    // spy mole accepts a company name OR the end token
+                    // (pre-deploy NEW-4); intel/siphon take names only.
+                    if (args[1].equalsIgnoreCase("mole")) {
+                        out.add("end");
+                    }
+                    manager().companies().values().forEach(c -> out.add(c.name()));
+                }
+                case "collectivize" -> {
+                    if (args[1].equalsIgnoreCase("call")) {
+                        manager().companies().values().forEach(c -> out.add(c.name()));
+                    }
+                }
+                case "industry" -> {
+                    if (args[1].equalsIgnoreCase("set")) {
+                        Industries.ALL.forEach(i -> out.add(i.jobId()));
+                    }
+                }
+                case "pushout" -> {
+                    if (args[1].equalsIgnoreCase("call")) {
+                        // 1.3.12 (audit NEW-1): the pushout candidate
+                        // set is the board — completion offers the
+                        // board's record names, offline included,
+                        // mirroring the GUI candidates screen.
+                        out.addAll(memberCompletion(sender, true));
+                    }
+                }
+                case "debt" -> {
+                    if (args[1].equalsIgnoreCase("buyout")) {
+                        manager().companies().values().forEach(c -> out.add(c.name()));
+                    }
+                }
+                default -> {
+                }
+            }
+        } else if (args.length >= 4) {
+            if (args[0].equalsIgnoreCase("market")) {
+                switch (args[1].toLowerCase()) {
+                    case "buy", "sell" -> out.addAll(List.of("self", "company", "faction", "confirm"));
+                    case "control", "boardclaim" -> {
+                        out.addAll(List.of("self", "company", "faction"));
+                        Bukkit.getOnlinePlayers().forEach(p -> out.add(p.getName()));
+                    }
+                    case "admin" -> {
+                        // Full-audit V-10: market admin's targets —
+                        // npctrader's company (then its on|off), and
+                        // ceiling's faction.
+                        if (sender.hasPermission("argutuscompanies.admin")) {
+                            if (args[2].equalsIgnoreCase("npctrader")) {
+                                if (args.length == 4) {
+                                    manager().companies().values().forEach(c -> out.add(c.name()));
+                                } else {
+                                    out.addAll(List.of("on", "off"));
+                                }
+                            } else if (args[2].equalsIgnoreCase("ceiling") && args.length == 4
+                                    && manager().factions() != null) {
+                                out.addAll(manager().factions().factionNames());
+                            }
+                        }
+                    }
+                    default -> {
+                    }
+                }
+            } else if (args[0].equalsIgnoreCase("bank") && args[1].equalsIgnoreCase("admin")) {
+                // Full-audit V-10: bank admin's targets, at the
+                // positions bankAdmin reads them (its arguments start
+                // at args[2]): freeze/thaw take a company name (the
+                // remainder), setnpc a company name then its trailing
+                // on|off, courtorder a loan id, forcestate a loan id
+                // then a Loan.State name (the two fixed-token
+                // positions resolve via bankAdminFixedTokens —
+                // re-audit N-1), execute a loan id then the new CEO,
+                // foundingloan a company then its faction, ceiling a
+                // faction.
+                if (sender.hasPermission("argutuscompanies.admin")) {
+                    switch (args[2].toLowerCase()) {
+                        case "freeze", "thaw" ->
+                                manager().companies().values().forEach(c -> out.add(c.name()));
+                        case "setnpc" -> {
+                            List<String> fixed = bankAdminFixedTokens("setnpc", args.length);
+                            if (fixed != null) {
+                                out.addAll(fixed);
+                            } else {
+                                manager().companies().values().forEach(c -> out.add(c.name()));
+                            }
+                        }
+                        case "courtorder" -> {
+                            if (args.length == 4) {
+                                bank().loans().values().forEach(l -> out.add(l.shortId()));
+                            }
+                        }
+                        case "forcestate" -> {
+                            List<String> fixed = bankAdminFixedTokens("forcestate", args.length);
+                            if (fixed != null) {
+                                out.addAll(fixed);
+                            } else if (args.length == 4) {
+                                bank().loans().values().forEach(l -> out.add(l.shortId()));
+                            }
+                        }
+                        case "execute" -> {
+                            if (args.length == 4) {
+                                bank().loans().values().forEach(l -> out.add(l.shortId()));
+                            } else if (args.length == 5) {
+                                Bukkit.getOnlinePlayers().forEach(p -> out.add(p.getName()));
+                            }
+                        }
+                        case "foundingloan" -> {
+                            if (args.length == 4) {
+                                manager().companies().values().forEach(c -> out.add(c.name()));
+                            } else if (args.length == 5 && manager().factions() != null) {
+                                out.addAll(manager().factions().factionNames());
+                            }
+                        }
+                        case "ceiling" -> {
+                            if (args.length == 4 && manager().factions() != null) {
+                                out.addAll(manager().factions().factionNames());
+                            }
+                        }
+                        default -> {
+                        }
+                    }
+                }
+            } else if (args[0].equalsIgnoreCase("bank")) {
+                switch (args[1].toLowerCase()) {
+                    // Full-audit V-11: sellloan's buyer-bank position
+                    // (the name is the remainder before the price —
+                    // offered at every depth, as debt buyout offers
+                    // its appointee) and execute's new-CEO position.
+                    case "sellloan" -> manager().companies().values().forEach(c -> out.add(c.name()));
+                    case "execute" -> {
+                        if (args.length == 4) {
+                            Bukkit.getOnlinePlayers().forEach(p -> out.add(p.getName()));
+                        }
+                    }
+                    // Full-audit V-07: the borrower-type flags are
+                    // scanned from anywhere in the argument list, so
+                    // they complete at every apply depth.
+                    case "apply" -> out.addAll(List.of("--company", "--faction", "--citizen"));
+                    default -> {
+                    }
+                }
+            } else if (args[0].equalsIgnoreCase("admin") && args[1].equalsIgnoreCase("setceo")) {
+                // Full-audit V-10: setceo's new-CEO player position
+                // (the company name is the remainder before it).
+                if (sender.hasPermission("argutuscompanies.admin")) {
+                    Bukkit.getOnlinePlayers().forEach(p -> out.add(p.getName()));
+                }
+            } else if (args[0].equalsIgnoreCase("debt") && args[1].equalsIgnoreCase("buyout")) {
+                if (args.length == 4) {
+                    out.addAll(List.of("seize", "dissolve"));
+                } else {
+                    Bukkit.getOnlinePlayers().forEach(p -> out.add(p.getName()));
+                }
+            } else if (args[0].equalsIgnoreCase("contract") && args[1].equalsIgnoreCase("accept")) {
+                // §71 (1.3.14): the gift flag is the token after the
+                // contract id — the exact position the parser reads it.
+                if (args.length == 4) {
+                    out.add("gift");
+                }
+            } else if (args[0].equalsIgnoreCase("contract") && args[1].equalsIgnoreCase("post")) {
+                // The post grammar's remaining fixed tokens, at exactly
+                // the positions the parser reads them (pre-deploy NEW-4):
+                // kind after the poster type; open|closed after the
+                // reward (service) or after item + amount (delivery).
+                // The reward, item and amount are free values — nothing
+                // to offer at those positions.
+                if (args.length == 4) {
+                    out.addAll(List.of("delivery", "service"));
+                } else if (args.length == 6 && args[3].equalsIgnoreCase("service")) {
+                    out.addAll(List.of("open", "closed"));
+                } else if (args.length == 8 && args[3].equalsIgnoreCase("delivery")) {
+                    out.addAll(List.of("open", "closed"));
                 }
             }
         }

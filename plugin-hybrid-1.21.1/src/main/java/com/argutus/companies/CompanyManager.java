@@ -3,8 +3,10 @@ package com.argutus.companies;
 import com.argutus.companies.hook.CompanyEvents;
 import com.argutus.companies.hook.CoreHook;
 import com.argutus.companies.hook.FactionsHook;
+import com.argutus.companies.hook.NpcsHook;
 import com.argutus.companies.logic.ClimateTable;
 import com.argutus.companies.logic.ContractMath;
+import com.argutus.companies.logic.DonationMath;
 import com.argutus.companies.logic.EspionageMath;
 import com.argutus.companies.logic.Industries;
 import com.argutus.companies.logic.TierMath;
@@ -78,6 +80,7 @@ public final class CompanyManager {
     private Economy economy;
     private FactionsHook factions;
     private CoreHook core;
+    private NpcsHook npcs;
     private BankManager bank;
 
     private final Map<UUID, Company> companies = new HashMap<>();
@@ -98,10 +101,66 @@ public final class CompanyManager {
     public void setEconomy(Economy economy) { this.economy = economy; }
     public void setFactionsHook(FactionsHook factions) { this.factions = factions; }
     public void setCoreHook(CoreHook core) { this.core = core; }
+    public void setNpcsHook(NpcsHook npcs) { this.npcs = npcs; }
     public void setBank(BankManager bank) { this.bank = bank; }
     public BankManager bank() { return bank; }
     public FactionsHook factions() { return factions; }
     public CoreHook core() { return core; }
+    public NpcsHook npcsHook() { return npcs; }
+
+    // ---------- §71 company donations: Companies-side seams (1.3.14) ----------
+
+    /**
+     * Book a completed write-off / waiver gift into NPCs' §71 ledger
+     * through the reflective record seam (NpcsHook.recordCompanyGift,
+     * mirroring recordCompanyGift(factionId, companyId, amount, form)
+     * on NpcManager). Fail-soft by design (§71.6): NPCs unavailable
+     * ⇒ false, and the Companies act that called this still completes
+     * — money never waits on recognition.
+     */
+    public boolean bookCompanyGift(UUID factionId, UUID companyId, double amount, String form) {
+        if (npcs == null || factionId == null || companyId == null || amount <= 0 || form == null) {
+            return false;
+        }
+        return npcs.recordCompanyGift(factionId, companyId, amount, form);
+    }
+
+    /**
+     * §71 HQ claim key exposure: the named reflective read NPCs'
+     * CompaniesHook uses to fill CompanyInfo.hqClaimKey — the
+     * company's HQ claim key ("world:x:z"), or null when the company
+     * is unknown or has no HQ claim (homeless for §71). The same key
+     * is on the model itself (Company.hqClaimKey, mirroring hqKey).
+     */
+    public String companyHqClaimKey(UUID companyId) {
+        Company co = byId(companyId);
+        return co == null ? null : co.hqClaimKey();
+    }
+
+    /**
+     * §71 state-levy seam: withdraw an assessed amount from a
+     * company's treasury, honouring ONLY the §71 rows where the
+     * state moves money itself — the Collective surplus sweep and
+     * the Technocracy auto-debit assessment (DonationMath's gate).
+     * NPCs calls this with the policy row's government id as the
+     * warrant; Companies does not decide governments, and every
+     * other government (Fascist/Junta included — their assessments
+     * are issued, never taken) is refused, so this can never become
+     * a general debit-anyone backdoor. The withdrawn coin is the
+     * caller's to land (town pool / faction treasury, per its row);
+     * false ⇒ nothing moved.
+     */
+    public boolean stateLevy(UUID companyId, String governmentId, double amount) {
+        Company co = byId(companyId);
+        if (co == null || !DonationMath.levyAllowed(governmentId, co.treasury(), amount)) {
+            return false;
+        }
+        if (!co.treasuryWithdraw(amount)) {
+            return false;
+        }
+        save();
+        return true;
+    }
     public ClimateTable climate() { return climate; }
     public CompanyStore store() { return store; }
     public ArgutusCompanies plugin() { return plugin; }
@@ -369,6 +428,23 @@ public final class CompanyManager {
         CompanyEvents.dissolved(plugin, co, actorName, how);
     }
 
+    /**
+     * The player-facing disband (pre-deploy NEW-1): the CEO gate the
+     * text leg enforces at execution lives here, so every leg that
+     * dissolves a company at a player's hand passes it at the act —
+     * a role change between a screen rendering and its confirm is
+     * honoured. Internal dissolutions (nationalize, debt buyout,
+     * admin) call disbandCompany directly and are gated by their own
+     * paths. Returns an error string, or null once disbanded.
+     */
+    public String disbandByCeo(Player actor, Company co) {
+        if (co.roleOf(actor.getUniqueId()) != Role.CEO) {
+            return "Only the CEO can disband the company.";
+        }
+        disbandCompany(co, "disbanded by its CEO", actor.getName());
+        return null;
+    }
+
     public Map<UUID, Invite> invites() {
         return invites;
     }
@@ -434,13 +510,27 @@ public final class CompanyManager {
     }
 
     public String fire(Player actor, Company co, Player target) {
+        return fire(actor, co, target.getUniqueId());
+    }
+
+    /**
+     * Fire by record (GUI-flow fix wave 1.3.10, audit L2): the act
+     * never needed the target online — it reads roles and rewrites
+     * membership records — so the GUI member screen can fire an
+     * OFFLINE member through this overload instead of silently
+     * no-opping on an online-only dispatch. NAMED CHOICE: offline
+     * member actions ACT on the record (the safer direction is not
+     * refusal — a CEO who cannot fire an absent employee has no
+     * management path at all, and the record is the whole state).
+     */
+    public String fire(Player actor, Company co, UUID targetId) {
         Role role = co.roleOf(actor.getUniqueId());
         if (role == null || !role.atLeast(Role.BOARD)) {
             return "Only the CEO and board can fire.";
         }
-        Role targetRole = co.roleOf(target.getUniqueId());
+        Role targetRole = co.roleOf(targetId);
         if (targetRole == null) {
-            return target.getName() + " is not in your company.";
+            return playerName(targetId) + " is not in your company.";
         }
         if (targetRole == Role.CEO) {
             return "The CEO cannot be fired - that's what a board pushout is for.";
@@ -448,44 +538,54 @@ public final class CompanyManager {
         if (targetRole == Role.BOARD && role != Role.CEO) {
             return "Only the CEO can fire a board member.";
         }
-        boolean wasStriker = co.strikers().contains(target.getUniqueId());
-        removeMember(co, target.getUniqueId());
+        boolean wasStriker = co.strikers().contains(targetId);
+        removeMember(co, targetId);
         if (wasStriker) {
             long days = plugin.getConfig().getLong("strike.rejoin-cooldown-days", 7);
-            co.rejoinCooldowns().put(target.getUniqueId(), System.currentTimeMillis() + days * 86_400_000L);
+            co.rejoinCooldowns().put(targetId, System.currentTimeMillis() + days * 86_400_000L);
         }
-        announce(co, target.getName() + " was fired from the company.");
+        announce(co, playerName(targetId) + " was fired from the company.");
         save();
         return null;
     }
 
     public String boardAdd(Player actor, Company co, Player target) {
+        return boardAdd(actor, co, target.getUniqueId());
+    }
+
+    /** Appoint to the board by record (1.3.10, audit L2) — see fire's note. */
+    public String boardAdd(Player actor, Company co, UUID targetId) {
         if (co.roleOf(actor.getUniqueId()) != Role.CEO) {
             return "Only the CEO appoints the board.";
         }
-        if (!co.employees().containsKey(target.getUniqueId())) {
-            return target.getName() + " must be an employee of the company first.";
+        if (!co.employees().containsKey(targetId)) {
+            return playerName(targetId) + " must be an employee of the company first.";
         }
         int cap = plugin.getConfig().getInt("company.board-cap", 5);
         if (co.board().size() >= cap) {
             return "The board is full (" + cap + " seats).";
         }
-        co.employees().remove(target.getUniqueId());
-        co.board().add(target.getUniqueId());
-        announce(co, target.getName() + " was appointed to the board.");
+        co.employees().remove(targetId);
+        co.board().add(targetId);
+        announce(co, playerName(targetId) + " was appointed to the board.");
         save();
         return null;
     }
 
     public String boardRemove(Player actor, Company co, Player target) {
+        return boardRemove(actor, co, target.getUniqueId());
+    }
+
+    /** Remove from the board by record (1.3.10, audit L2) — see fire's note. */
+    public String boardRemove(Player actor, Company co, UUID targetId) {
         if (co.roleOf(actor.getUniqueId()) != Role.CEO) {
             return "Only the CEO can remove board members.";
         }
-        if (!co.board().remove(target.getUniqueId())) {
-            return target.getName() + " is not on the board.";
+        if (!co.board().remove(targetId)) {
+            return playerName(targetId) + " is not on the board.";
         }
-        co.employees().put(target.getUniqueId(), System.currentTimeMillis());
-        announce(co, target.getName() + " was removed from the board.");
+        co.employees().put(targetId, System.currentTimeMillis());
+        announce(co, playerName(targetId) + " was removed from the board.");
         save();
         return null;
     }
@@ -823,20 +923,31 @@ public final class CompanyManager {
         for (Company co : companies.values()) {
             double due = 0;
             Map<UUID, Integer> claimsPerLandlord = new HashMap<>();
+            // 1.3.13 (quality pass): a landlord's government is resolved
+            // ONCE per company per upkeep run, not once per claim plus
+            // once more for tribute. factions.byId is a reflective call
+            // into ArgutusFactions that also builds a FactionInfo per
+            // call; a government cannot change mid-run (single main
+            // thread), so the cached value is the value every repeated
+            // call would have returned. Null govs are cached too
+            // (containsKey distinguishes "resolved to null" from
+            // "not resolved yet").
+            Map<UUID, String> govByLandlord = new HashMap<>();
             for (String key : co.claims()) {
                 UUID landlordId = co.claimLandlords().get(key);
                 String gov = null;
                 if (landlordId != null && factions != null) {
-                    FactionsHook.FactionInfo landlord = factions.byId(landlordId, null);
-                    gov = landlord == null ? null : landlord.governmentId();
+                    if (!govByLandlord.containsKey(landlordId)) {
+                        FactionsHook.FactionInfo landlord = factions.byId(landlordId, null);
+                        govByLandlord.put(landlordId, landlord == null ? null : landlord.governmentId());
+                    }
+                    gov = govByLandlord.get(landlordId);
                     claimsPerLandlord.merge(landlordId, 1, Integer::sum);
                 }
                 due += UpkeepMath.claimUpkeep(perChunk, climateOf(gov).upkeepSubsidy());
             }
             for (Map.Entry<UUID, Integer> e : claimsPerLandlord.entrySet()) {
-                FactionsHook.FactionInfo landlord = factions.byId(e.getKey(), null);
-                String gov = landlord == null ? null : landlord.governmentId();
-                due += UpkeepMath.tribute(e.getValue(), climateOf(gov).tributePerClaim());
+                due += UpkeepMath.tribute(e.getValue(), climateOf(govByLandlord.get(e.getKey())).tributePerClaim());
             }
             due = UpkeepMath.totalDue(due, 0);
             if (due <= 0) {
@@ -909,6 +1020,11 @@ public final class CompanyManager {
     // ---------- board pushout (SPEC section 4) ----------
 
     public String pushoutCall(Player caller, Company co, Player candidate) {
+        return pushoutCall(caller, co, candidate.getUniqueId());
+    }
+
+    /** Call a pushout by record (1.3.10, audit L2) — see fire's note. */
+    public String pushoutCall(Player caller, Company co, UUID candidateId) {
         if (co.roleOf(caller.getUniqueId()) != Role.BOARD) {
             return "Only board members can call a pushout.";
         }
@@ -919,15 +1035,15 @@ public final class CompanyManager {
         if (System.currentTimeMillis() - co.lastPushoutAt() < cooldownMs) {
             return "Pushout votes are on cooldown for this company.";
         }
-        if (!co.board().contains(candidate.getUniqueId())) {
+        if (!co.board().contains(candidateId)) {
             return "The successor must be a board member.";
         }
         long hours = plugin.getConfig().getLong("pushout.vote-hours", 24);
-        co.setPushoutCandidate(candidate.getUniqueId());
+        co.setPushoutCandidate(candidateId);
         co.pushoutVotes().clear();
         co.pushoutVotes().add(caller.getUniqueId());
         co.setPushoutEndsAt(System.currentTimeMillis() + hours * 3_600_000L);
-        announce(co, "A board pushout has been called: " + candidate.getName()
+        announce(co, "A board pushout has been called: " + playerName(candidateId)
                 + " to replace the CEO. Board members: /company pushout vote");
         save();
         checkPushout(co);
@@ -1224,6 +1340,9 @@ public final class CompanyManager {
         if (reward <= 0) {
             return "The reward must be positive.";
         }
+        // One shared description limit for the GUI wizard and the text
+        // post (SPEC 6 parity) — enforced here so no surface can exceed it.
+        description = ContractMath.normalizeDescription(description);
         UUID posterId;
         String posterName;
         String posterGov = null;
@@ -1291,6 +1410,32 @@ public final class CompanyManager {
     }
 
     public String acceptContract(Player actor, Contract ct) {
+        return acceptContract(actor, ct, false);
+    }
+
+    /**
+     * §71 contract gift-flag (1.3.14): with asGift, the acceptance
+     * declares the contract a GIFT — faction-posted contracts only,
+     * performing company only, its CEO only, declared here at
+     * acceptance and irrevocable (DonationMath.giftDeclarationAllowed
+     * is the pure gate). On completion the escrow refunds to the
+     * poster's treasury instead of paying the company, and the
+     * waived payout books as a gift (see completeContract).
+     */
+    public String acceptContract(Player actor, Contract ct, boolean asGift) {
+        if (asGift) {
+            Company giftCo = companyOf(actor.getUniqueId());
+            boolean ceo = giftCo != null && giftCo.roleOf(actor.getUniqueId()) == Role.CEO;
+            if (!DonationMath.giftDeclarationAllowed(ct.posterType().name(), giftCo != null, ceo)) {
+                if (ct.posterType() != Contract.PosterType.FACTION) {
+                    return "Only a faction-posted contract can be accepted as a gift (§71).";
+                }
+                if (giftCo == null) {
+                    return "Only a company can accept a contract as a gift (§71).";
+                }
+                return "Only the CEO can declare a contract a gift (§71).";
+            }
+        }
         if (ct.state() != Contract.State.OPEN) {
             return "That contract is not open.";
         }
@@ -1320,6 +1465,9 @@ public final class CompanyManager {
         }
         ct.setState(Contract.State.ACCEPTED);
         ct.setAcceptedAt(System.currentTimeMillis());
+        if (asGift) {
+            ct.setGiftDeclared(true);
+        }
         save();
         return null;
     }
@@ -1357,12 +1505,70 @@ public final class CompanyManager {
                 toRemove -= take;
             }
         }
+        applyDelivery(ct, give);
+        return null;
+    }
+
+    /** Shared delivery tail: credit the quota; meeting it pays out (command and chest paths alike). */
+    private void applyDelivery(Contract ct, int give) {
         ct.setDelivered(ct.delivered() + give);
         if (ct.delivered() >= ct.amount()) {
             completeContract(ct);
             announceAcceptor(ct, "Delivery complete - contract paid out.");
         }
         save();
+    }
+
+    /**
+     * The accepted DELIVERY contract whose stamped delivery point
+     * (1.3.4) is this exact block and whose acceptor is this player —
+     * individual accept, or their company at board rank, the same test
+     * deliverContract runs — else null. The deposit-only chest guard
+     * keys on this; because it reads live contract state, the access
+     * ends the moment the contract completes, is cancelled, or expires.
+     */
+    public Contract deliveryContractFor(Player player, Location loc) {
+        if (loc == null || loc.getWorld() == null) {
+            return null;
+        }
+        for (Contract ct : contracts.values()) {
+            if (ct.state() != Contract.State.ACCEPTED || ct.kind() != Contract.Kind.DELIVERY) {
+                continue;
+            }
+            String[] p = ct.pointParts();
+            if (p == null || !p[0].equals(loc.getWorld().getName())) {
+                continue;
+            }
+            if (Integer.parseInt(p[1]) != loc.getBlockX()
+                    || Integer.parseInt(p[2]) != loc.getBlockY()
+                    || Integer.parseInt(p[3]) != loc.getBlockZ()) {
+                continue;
+            }
+            if (isAcceptor(player, ct)) {
+                return ct;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Credit a physical deposit into the designated chest (1.3.4): the
+     * same delivered counter, quota and completion payout as
+     * deliverContract — the chest and the command are two doors into
+     * one verification, and neither invents its own tally.
+     */
+    public String creditChestDelivery(Player actor, Contract ct, int count) {
+        if (ct.state() != Contract.State.ACCEPTED || ct.kind() != Contract.Kind.DELIVERY) {
+            return "That contract is not an accepted delivery contract.";
+        }
+        if (!isAcceptor(actor, ct)) {
+            return "Your company did not accept this contract.";
+        }
+        int give = Math.min(count, ct.amount() - ct.delivered());
+        if (give <= 0) {
+            return "The contract quota is already met.";
+        }
+        applyDelivery(ct, give);
         return null;
     }
 
@@ -1418,6 +1624,18 @@ public final class CompanyManager {
                 && co.roleOf(actor.getUniqueId()).atLeast(Role.BOARD);
     }
 
+    /**
+     * The poster test the contract manager itself enforces at
+     * execution, exposed for the GUI's render gate (GUI-flow fix
+     * wave 1.3.10, audit S3): the contract detail screen renders
+     * Confirm-completion / Cancel only for a viewer this returns
+     * true for, instead of walking every viewer through a confirm
+     * dialog to a refusal.
+     */
+    public boolean isContractPoster(Player actor, Contract ct) {
+        return isPoster(actor, ct);
+    }
+
     private boolean isPoster(Player actor, Contract ct) {
         return switch (ct.posterType()) {
             case PLAYER -> ct.posterId().equals(actor.getUniqueId());
@@ -1448,6 +1666,24 @@ public final class CompanyManager {
 
     private void completeContract(Contract ct) {
         ct.setState(Contract.State.COMPLETED);
+        // §71 waiver (1.3.14): a gift-declared contract pays the
+        // company NOTHING — the escrowed payout refunds in full to
+        // the poster's treasury, and the waived amount books as a
+        // gift through the NPCs record seam (fail-soft: the refund
+        // lands even when no honour books).
+        if (ct.giftDeclared() && ct.acceptorCompany() != null
+                && ct.posterType() == Contract.PosterType.FACTION) {
+            refundEscrow(ct);
+            boolean booked = bookCompanyGift(ct.posterId(), ct.acceptorCompany(),
+                    ct.reward(), DonationMath.FORM_WAIVER);
+            Company giver = byId(ct.acceptorCompany());
+            if (giver != null) {
+                announce(giver, "Contract complete as a GIFT (§71): the " + money(ct.reward())
+                        + " payout was waived and refunded to " + ct.posterName()
+                        + (booked ? "." : " (NPCs unavailable - no honour booked)."));
+            }
+            return;
+        }
         ClimateTable.Climate posterClimate = climateOf(ct.posterGov());
         double premium = ContractMath.premiumOwed(ct.reward(), ct.stateContract(), posterClimate.contractRate());
         double discount = ContractMath.discountKept(ct.reward(), ct.stateContract(), posterClimate.contractRate());

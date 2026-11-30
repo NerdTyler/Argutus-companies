@@ -5,6 +5,8 @@ import org.bukkit.Location;
 import org.bukkit.plugin.Plugin;
 
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.logging.Logger;
@@ -40,6 +42,7 @@ public final class FactionsHook {
     private Method factionOfMethod;
     private Method byIdMethod;
     private Method byNameMethod;
+    private Method factionsMethod;
     private Method fId, fName, fGov, fLeader, fMembers, fTreasury;
     private Method tBalance, tDeposit, tWithdraw;
     private java.lang.reflect.Field memberRankField;
@@ -242,6 +245,38 @@ public final class FactionsHook {
             return info(byNameMethod.invoke(manager, name), caller);
         } catch (ReflectiveOperationException e) {
             return null;
+        }
+    }
+
+    /**
+     * Every faction's name — for completions that must offer the same
+     * target kinds the by-name resolver accepts (bank credit takes a
+     * player, company, or faction name). Empty when the hook is down
+     * or the read fails; the method resolves lazily and success-only,
+     * like the treasury/members sub-resolvers.
+     */
+    public List<String> factionNames() {
+        if (!resolve()) {
+            return List.of();
+        }
+        try {
+            if (factionsMethod == null) {
+                factionsMethod = manager.getClass().getMethod("factions");
+            }
+            Object all = factionsMethod.invoke(manager);
+            if (!(all instanceof Map<?, ?> map)) {
+                return List.of();
+            }
+            List<String> names = new ArrayList<>();
+            for (Object faction : map.values()) {
+                Object name = fName.invoke(faction);
+                if (name != null) {
+                    names.add((String) name);
+                }
+            }
+            return names;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return List.of();
         }
     }
 
