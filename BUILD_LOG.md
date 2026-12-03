@@ -467,3 +467,49 @@ at); citizen holder keys + dividend split inclusion.
 - Citizens never exercise board/control rights in v1 (no player may
   act for them, and the NPCs pass only buys); a citizen majority is
   shown on the info surfaces, it does not fire a takeover itself.
+
+---
+
+## 1.3.16 pre-migration tail (2026-12-02, staged-tail/)
+
+The cross1 re-audit's carried items, cleared before the
+migration window. Version stays 1.3.16 / 1.3.16-hybrid1;
+config byte-identical (cross-server.enabled still false - the
+flag flips at migration, not here). Suites **276/276 per
+variant** (265 fix-wave + 11 new pins).
+
+- **S2 - payout drain crash safety.** The drain no longer pays
+  then deletes. Per intent: read the payer-side balance, journal
+  a payout CLAIM (`payout-claims/<server>/<uuid>.yml`, full
+  payload + balance-before), delete the intent (the commit),
+  pay, clear the claim. A failed pay releases the claim and
+  restores the intent under its original UUID. Claims left by a
+  crash reconcile before any new payment via
+  `CrossServerMath.payoutClaimVerdict` (STALE_CLAIM /
+  ALREADY_PAID / PAY_NOW). Related half: dividend intents are
+  now funded before they are written (withdraw first; a failed
+  write refunds the treasury in full) at both the citizen and
+  faction sites in `payDividends`.
+- **S5 - pin 18 GUI parity.** Menus resolves typed company
+  names through `nameMatches` (new `typedCompanyMatches`
+  helper: loan-sale buyer, credit lookup, deposit/withdraw bank
+  pick) with the text leg's ambiguity refusal, and renders
+  company names through `displayNameOf` at all 60 display sites.
+  One mirror fix on the text leg: `bank credit` resolved its
+  company leg by first-match `byName`; it now goes through
+  `nameMatches` with the same refusal (faction fallback on zero
+  matches preserved).
+- **N1.** `CompanyManager.setHq` opens with
+  `sharedRefusalOrNull()` like its sibling acts - a degraded
+  HQ move refuses instead of being converged away at recovery.
+- **N2.** `CompanyManager.refreshCompany` skips the absorb when
+  `bookSync.companyDirty(...)`, mirroring
+  `MarketManager.refreshListing`'s guard.
+
+Class diff vs staged-cross1 (both variants, same shape): real
+changes confined to CompanyManager, MarketManager,
+CompanyCommand, Menus, CrossServerMath (+ new
+CrossServerMath$PayoutClaimVerdict), SharedRecordStore;
+MarketManager$1 differs only by the compiler's switch-map for
+the new enum; the other $1/inner classes are javap-identical
+renumbering noise. SharedBookSync / RecordCodec untouched.

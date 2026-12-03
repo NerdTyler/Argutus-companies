@@ -1,5 +1,7 @@
 package com.argutus.companies.logic;
 
+import com.argutus.companies.model.Contract;
+
 /**
  * Contract payout arithmetic (SPEC sections 6, 7). Pure.
  *
@@ -30,6 +32,30 @@ public final class ContractMath {
         }
         return description.length() > MAX_DESCRIPTION_LENGTH
                 ? description.substring(0, MAX_DESCRIPTION_LENGTH) : description;
+    }
+
+    /**
+     * The Mmo module's reserved quest prefix (Mmo SPEC section M6):
+     * contracts the module posts carry it in the description. The
+     * prefix survives the 48-char normalization because it leads.
+     */
+    public static final String MODULE_QUEST_PREFIX = "Quest: ";
+
+    /**
+     * M6 hardening: a SERVICE contract carrying the module's quest
+     * prefix settles ONLY on the module's own verdict (the module
+     * sets the state COMPLETED itself when its objective is met).
+     * The poster's confirmation path must refuse such contracts
+     * while they are merely ACCEPTED with completion requested -
+     * otherwise a poster can push an unmet quest objective through
+     * confirmation and pay the escrow out without the module ever
+     * ruling. Ordinary player-posted SERVICE contracts (no prefix)
+     * keep the poster-confirm path exactly as before.
+     */
+    public static boolean moduleVerdictRequired(Contract.Kind kind, String description) {
+        return kind == Contract.Kind.SERVICE
+                && description != null
+                && description.startsWith(MODULE_QUEST_PREFIX);
     }
 
     /** Gross payout before tax: reward adjusted by the poster government's rate. */

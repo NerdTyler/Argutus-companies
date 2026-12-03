@@ -129,7 +129,7 @@ public final class BankManager {
         return switch (type) {
             case PLAYER, CITIZEN -> manager.balance(id);
             case COMPANY -> {
-                Company co = manager.byId(id);
+                Company co = manager.shared() != null ? manager.freshCompany(id) : manager.byId(id);
                 yield co == null ? 0 : co.treasury();
             }
             case FACTION -> manager.factions() == null ? 0 : manager.factions().treasuryBalance(id);
@@ -143,6 +143,13 @@ public final class BankManager {
         return switch (type) {
             case PLAYER, CITIZEN -> manager.withdraw(id, amount);
             case COMPANY -> {
+                // With the spine on, a company leg is a rule-3 delta
+                // on the shared record through the treasury seam -
+                // and in degraded mode the seam refuses, so the loan
+                // path refuses before any money moves (20.10, L4).
+                if (manager.shared() != null) {
+                    yield manager.companyTreasuryWithdraw(id, amount);
+                }
                 Company co = manager.byId(id);
                 yield co != null && co.treasuryWithdraw(amount);
             }
@@ -157,9 +164,13 @@ public final class BankManager {
         switch (type) {
             case PLAYER, CITIZEN -> manager.deposit(id, amount);
             case COMPANY -> {
-                Company co = manager.byId(id);
-                if (co != null) {
-                    co.treasuryDeposit(amount);
+                if (manager.shared() != null) {
+                    manager.companyTreasuryDeposit(id, amount);
+                } else {
+                    Company co = manager.byId(id);
+                    if (co != null) {
+                        co.treasuryDeposit(amount);
+                    }
                 }
             }
             case FACTION -> {
@@ -504,7 +515,15 @@ public final class BankManager {
         if (manager.factions() == null || !manager.factions().treasuryWithdraw(factionId, principal)) {
             return "The chartering faction's treasury cannot fund the founding loan.";
         }
-        company.treasuryDeposit(principal);
+        if (manager.shared() != null) {
+            // The seed lands on the shared record through the seam (20.4 rule 3).
+            if (!manager.companyTreasuryDeposit(company.id(), principal)) {
+                manager.factions().treasuryDeposit(factionId, principal); // refund the charter: nothing signed
+                return "The founding loan could not land in the company treasury.";
+            }
+        } else {
+            company.treasuryDeposit(principal);
+        }
         if (plugin.market() != null) {
             plugin.market().noteCapitalFlow(company.id(), principal); // seed principal is capital (19.5)
         }

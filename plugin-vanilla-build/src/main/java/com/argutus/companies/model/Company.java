@@ -88,6 +88,22 @@ public final class Company {
     // Shared HQ storage, Base64 Bukkit-serialized inventory contents.
     private String storageData;
 
+    // Cross-server spine (SPEC section 20.3.1): stamps carried by the
+    // SHARED record only. Inert when cross-server.enabled is false -
+    // the per-server companies.yml book neither reads nor writes them
+    // (CompanyStore's shape is unchanged); RecordCodec carries them.
+    private long revision;
+    private String writer;
+    private String ownerServer;
+    private String foundingServer;
+    private UUID homeFaction;
+    /** server-id -> physical summary (claim count + holds-the-HQ). Index only (20.3.1). */
+    private final Map<String, HoldingsSummary> holdingsIndex = new HashMap<>();
+
+    /** One server's physical summary inside the shared holdings index. */
+    public record HoldingsSummary(int claims, boolean hq) {
+    }
+
     public Company(UUID id, String name, UUID ceo, long createdAt) {
         this.id = id;
         this.name = name;
@@ -274,4 +290,87 @@ public final class Company {
 
     public String storageData() { return storageData; }
     public void setStorageData(String s) { this.storageData = s; }
+
+    /**
+     * Section 20 refresh (1.3.16 fix wave): copy the ENTITY slice of
+     * {@code src} (a company freshly decoded from the shared record)
+     * into this live object, preserving object identity for every
+     * holder of this reference. The local physical slice - claims,
+     * claim landlords, eviction deadlines, the HQ key, the home
+     * point and HQ storage - is NOT touched: those facts live on
+     * this server only (J6) and the decoded record carries none.
+     */
+    public void absorbEntityFrom(Company src) {
+        if (src == null || src == this) {
+            return;
+        }
+        this.ceo = src.ceo;
+        this.board.clear();
+        this.board.addAll(src.board);
+        this.employees.clear();
+        this.employees.putAll(src.employees);
+        this.treasury = src.treasury;
+        this.industry = src.industry;
+        this.industryChangedAt = src.industryChangedAt;
+        this.tenancyGrants.clear();
+        this.tenancyGrants.addAll(src.tenancyGrants);
+        this.charters.clear();
+        this.charters.addAll(src.charters);
+        this.monopolyFaction = src.monopolyFaction;
+        this.monopolyIndustry = src.monopolyIndustry;
+        this.monopolyExpiresAt = src.monopolyExpiresAt;
+        this.blessedBy = src.blessedBy;
+        this.vassalOf = src.vassalOf;
+        this.certifiedUntil = src.certifiedUntil;
+        this.expansionFrozen = src.expansionFrozen;
+        this.lastAuditAt = src.lastAuditAt;
+        this.tradeSuspended = src.tradeSuspended;
+        this.suspendedBy = src.suspendedBy;
+        this.wage = src.wage;
+        this.lastPaydayAt = src.lastPaydayAt;
+        this.unpaidWages = src.unpaidWages;
+        this.debt = src.debt;
+        this.debtSince = src.debtSince;
+        this.pushoutCandidate = src.pushoutCandidate;
+        this.pushoutVotes.clear();
+        this.pushoutVotes.addAll(src.pushoutVotes);
+        this.pushoutEndsAt = src.pushoutEndsAt;
+        this.lastPushoutAt = src.lastPushoutAt;
+        this.striking = src.striking;
+        this.strikeVotes.clear();
+        this.strikeVotes.addAll(src.strikeVotes);
+        this.strikers.clear();
+        this.strikers.addAll(src.strikers);
+        this.strikeEndsAt = src.strikeEndsAt;
+        this.rejoinCooldowns.clear();
+        this.rejoinCooldowns.putAll(src.rejoinCooldowns);
+        this.parentCompany = src.parentCompany;
+        this.ownerFaction = src.ownerFaction;
+        this.bankDepositRate = src.bankDepositRate;
+        this.bankFrozen = src.bankFrozen;
+        this.microloansEnabled = src.microloansEnabled;
+        this.npcBank = src.npcBank;
+        this.depositGuaranteeFaction = src.depositGuaranteeFaction;
+        this.revision = src.revision;
+        this.writer = src.writer;
+        this.ownerServer = src.ownerServer;
+        this.foundingServer = src.foundingServer;
+        this.homeFaction = src.homeFaction;
+        this.holdingsIndex.clear();
+        this.holdingsIndex.putAll(src.holdingsIndex);
+    }
+
+    // ---------- cross-server spine stamps (section 20.3.1) ----------
+
+    public long revision() { return revision; }
+    public void setRevision(long v) { this.revision = Math.max(0, v); }
+    public String writer() { return writer; }
+    public void setWriter(String w) { this.writer = w; }
+    public String ownerServer() { return ownerServer; }
+    public void setOwnerServer(String s) { this.ownerServer = s; }
+    public String foundingServer() { return foundingServer; }
+    public void setFoundingServer(String s) { this.foundingServer = s; }
+    public UUID homeFaction() { return homeFaction; }
+    public void setHomeFaction(UUID f) { this.homeFaction = f; }
+    public Map<String, HoldingsSummary> holdingsIndex() { return holdingsIndex; }
 }

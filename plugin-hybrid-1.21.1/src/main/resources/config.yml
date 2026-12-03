@@ -137,6 +137,21 @@ climate:
   oligarchy:   { charter-required: false, tax-rate: 0.01, upkeep-subsidy: 0,    contract-rate: 1.0,  first-window-min: 0 }
   anarchist:   { charter-required: false, tax-rate: 0,    upkeep-subsidy: 0,    contract-rate: 1.0,  first-window-min: 0, seizures-allowed: false }
 
+# Cross-server companies + unified exchange (SPEC section 20).
+# Disabled by default: the pre-migration and rollback posture - with
+# the flag off, the per-server books behave exactly as before.
+cross-server:
+  enabled: false            # the section 20.8 migration flips this on
+  server-id: ""             # REQUIRED when enabled: hybrid | vanilla
+  shared-dir: ""            # REQUIRED when enabled: the bind-mounted shared directory
+  lock-stale-seconds: 30
+  revision-retries: 1       # spine rule 3's "retry once" - not a second retry loop
+  close-primary-server: hybrid
+  close-standby-grace-minutes: 15
+  structural-intent-max-age-hours: 72
+  name-collision-tag: true  # [Hybrid]/[Vanilla] tag on colliding names only (J4)
+  payout-drain-per-tick: 50
+
 # Banking & loans (SPEC section 18). ALL values are the section 18.13
 # DESIGN DEFAULTS - none is Tyler-locked; the balance audit should
 # attack rate-cap-per-day first. Banking creates NOTHING: loans and

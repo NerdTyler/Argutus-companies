@@ -93,7 +93,18 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
     }
 
     private Company named(CommandSender sender, String name) {
-        Company co = manager().byName(name);
+        // Section 20.8 (J4): an ambiguous bare name refuses and lists
+        // both companies with their founding tags + short UUIDs.
+        java.util.List<Company> matches = manager().nameMatches(name);
+        if (matches.size() > 1) {
+            tell(sender, "&c\"" + name + "\" is ambiguous - it matches more than one company:");
+            for (Company co : matches) {
+                tell(sender, "&c  " + manager().displayNameOf(co) + " (" + co.id().toString().substring(0, 8) + ")");
+            }
+            tell(sender, "&cUse the [Hybrid]/[Vanilla] tag or the short UUID to pick one.");
+            return null;
+        }
+        Company co = matches.isEmpty() ? null : matches.get(0);
         if (co == null) {
             tell(sender, "&cNo company named " + name + ".");
         }
@@ -320,7 +331,11 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                     Double amt = amount(sender, args[2]);
                     if (role == null || !role.atLeast(Role.BOARD)) {
                         tell(sender, "&cOnly the CEO and board set wages.");
+                    } else if (manager().sharedRefusalOrNull() != null) {
+                        // The wage lives on the shared record: refused degraded (20.10).
+                        err(sender, manager().sharedRefusalOrNull());
                     } else if (amt != null) {
+                        manager().refreshCompany(co);
                         co.setWage(amt);
                         manager().save();
                         tell(sender, "Payday wage set to " + CompanyManager.money(amt) + " per member.");
@@ -1501,7 +1516,23 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         Loan.PartyType type = null;
         UUID id = null;
         Player p = Bukkit.getPlayerExact(name);
-        Company co = manager().byName(name);
+        // Pin 18 (S5): the company leg resolves through nameMatches,
+        // as everywhere else on the unified surface - an ambiguous
+        // bare name refuses and lists both instead of silently
+        // first-matching; zero matches still falls to the faction leg.
+        Company co = null;
+        if (p == null) {
+            java.util.List<Company> matches = manager().nameMatches(name);
+            if (matches.size() > 1) {
+                tell(sender, "&c\"" + name + "\" is ambiguous - it matches more than one company:");
+                for (Company m : matches) {
+                    tell(sender, "&c  " + manager().displayNameOf(m) + " (" + m.id().toString().substring(0, 8) + ")");
+                }
+                tell(sender, "&cUse the [Hybrid]/[Vanilla] tag or the short UUID to pick one.");
+                return;
+            }
+            co = matches.isEmpty() ? null : matches.get(0);
+        }
         if (p != null) {
             type = Loan.PartyType.PLAYER;
             id = p.getUniqueId();
@@ -1761,8 +1792,32 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 }
                 Company co = named(sender, joinFrom(args, 1));
                 if (co != null) {
-                    manager().disbandCompany(co, "disbanded by an admin", sender.getName());
-                    tell(sender, "Disbanded " + co.name() + ".");
+                    // Admin dissolution is structural (20.4, L5): it
+                    // routes through the gate like every dissolution -
+                    // on the peer's company it files for the owner.
+                    Player actorPlayer = sender instanceof Player p ? p : null;
+                    String error = manager().disbandByAdmin(actorPlayer, co, sender.getName());
+                    if (error != null) {
+                        err(sender, error);
+                    } else {
+                        tell(sender, "Disbanded " + co.name() + ".");
+                    }
+                }
+            }
+            case "structural" -> {
+                // Section 20.10: the structural-intent queue is visible.
+                var pending = manager().pendingStructuralIntents();
+                if (pending.isEmpty()) {
+                    tell(sender, "No structural intents are pending.");
+                } else {
+                    tell(sender, pending.size() + " structural intent(s) pending:");
+                    for (var intent : pending) {
+                        long ageH = intent.getOrDefault("filed-at", "0").isEmpty() ? 0
+                                : (System.currentTimeMillis() - Long.parseLong(intent.get("filed-at"))) / 3_600_000L;
+                        tell(sender, "  " + intent.get("act") + " on company " + intent.get("company")
+                                + " filed by " + intent.get("actor-name") + " (" + intent.get("filed-by")
+                                + "), executes on " + intent.get("owner-server") + ", age " + ageH + "h");
+                    }
                 }
             }
             case "setceo" -> {

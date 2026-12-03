@@ -293,6 +293,28 @@ public final class Menus implements Listener {
         return own(player);
     }
 
+    /**
+     * Pin 18 (20.13): the GUI leg resolves a typed company name
+     * through CompanyManager.nameMatches - the text leg's helper -
+     * so an ambiguous bare name refuses HERE exactly as in chat.
+     * The refusal (both matches, with collision tags and short
+     * UUIDs) is messaged from here; the raw match list goes back to
+     * the caller (0 = unknown, whose not-found wording is the
+     * caller's own; 1 = the company; 2+ = ambiguous, already told).
+     */
+    private List<Company> typedCompanyMatches(Player player, String name) {
+        List<Company> matches = manager().nameMatches(name);
+        if (com.argutus.companies.logic.CrossServerMath.nameResolution(matches.size()) == 2) {
+            manager().msg(player, "&c\"" + name + "\" is ambiguous - it matches more than one company:");
+            for (Company m : matches) {
+                manager().msg(player, "&c  " + manager().displayNameOf(m)
+                        + " (" + m.id().toString().substring(0, 8) + ")");
+            }
+            manager().msg(player, "&cUse the [Hybrid]/[Vanilla] tag or the short UUID to pick one.");
+        }
+        return matches;
+    }
+
     // ---------- stock market screens (SPEC 19.12) ----------
 
     private void screenMarket(Player player, MenuHolder holder) {
@@ -303,7 +325,7 @@ public final class Menus implements Listener {
             MarketListing l = market().listing(co);
             double chg = l.prevPrice() > 0 ? (l.lastPrice() - l.prevPrice()) / l.prevPrice() * 100.0 : 0;
             int mine = l.sharesOf(new MarketMath.Holder(MarketMath.HolderType.PLAYER, player.getUniqueId()).key());
-            inv.setItem(slot++, item(Material.SUNFLOWER, "&f" + co.name(),
+            inv.setItem(slot++, item(Material.SUNFLOWER, "&f" + manager().displayNameOf(co),
                     List.of(CompanyManager.money(l.lastPrice()) + "/share (" + String.format("%+.1f", chg) + "% at the close)",
                             l.outstanding() + " shares out · " + l.poolShares() + " in the pool · escrowed " + l.escrowedShares(),
                             "Treasury " + CompanyManager.money(co.treasury()),
@@ -317,7 +339,7 @@ public final class Menus implements Listener {
         }
         Company ownCo = own(player);
         if (ownCo != null) {
-            inv.setItem(48, item(Material.NAME_TAG, "&eMy company: " + ownCo.name(),
+            inv.setItem(48, item(Material.NAME_TAG, "&eMy company: " + manager().displayNameOf(ownCo),
                     List.of("Open its market page (listing desk for the CEO)"), "mk-open:" + ownCo.id()));
         }
         inv.setItem(50, item(Material.CHEST, "&eMy portfolio", List.of("Holdings for the selected actor"), "open:market-portfolio"));
@@ -363,7 +385,7 @@ public final class Menus implements Listener {
             double value = shares * l.lastPrice();
             String controlNote = MarketMath.isControl(shares, l.outstanding(), cfg) ? " · &cCONTROL stake"
                     : MarketMath.isBoardSeat(shares, l.outstanding(), cfg) ? " · board-seat stake" : "";
-            inv.setItem(slot++, item(Material.SUNFLOWER, "&f" + co.name(),
+            inv.setItem(slot++, item(Material.SUNFLOWER, "&f" + manager().displayNameOf(co),
                     List.of(shares + " shares · worth " + CompanyManager.money(value) + controlNote,
                             "Click to open the trading page"), "mk-open:" + co.id()));
         }
@@ -380,7 +402,7 @@ public final class Menus implements Listener {
 
     private void screenMarketCompany(Player player, MenuHolder holder) {
         Company co = subject(holder, player);
-        Inventory inv = build(player, holder, "&e📈 " + (co == null ? "Company" : co.name()), 54);
+        Inventory inv = build(player, holder, "&e📈 " + (co == null ? "Company" : manager().displayNameOf(co)), 54);
         // Tail fix (1.3.11, re-audit NEW-1): this page pages nothing —
         // note an empty list so the footer draws no dead Next arrow.
         noteList(holder, 0, PAGE_SIZE);
@@ -427,7 +449,7 @@ public final class Menus implements Listener {
             head.add("Not listed on the stock market.");
             head.add("Treasury " + CompanyManager.money(co.treasury()));
         }
-        inv.setItem(4, item(Material.PAPER, "&f" + co.name(), head, null));
+        inv.setItem(4, item(Material.PAPER, "&f" + manager().displayNameOf(co), head, null));
         if (listed) {
             inv.setItem(20, item(Material.EMERALD, "&aBuy shares",
                     List.of("New shares issue into the treasury at the close price + spread"), "mk-buy"));
@@ -971,7 +993,7 @@ public final class Menus implements Listener {
 
     private void screenHub(Player player, MenuHolder holder) {
         Company co = own(player);
-        Inventory inv = build(player, holder, co == null ? "&6🏢 Companies" : "&6🏢 " + co.name(), 54);
+        Inventory inv = build(player, holder, co == null ? "&6🏢 Companies" : "&6🏢 " + manager().displayNameOf(co), 54);
         if (co == null) {
             boolean hasInvite = manager().invites().containsKey(player.getUniqueId());
             Map<String, Integer> slots = hubSlots(false, hasInvite, false);
@@ -998,7 +1020,7 @@ public final class Menus implements Listener {
         } else {
             Role role = co.roleOf(player.getUniqueId());
             Map<String, Integer> slots = hubSlots(true, false, role == Role.CEO);
-            inv.setItem(slots.get("open:info"), item(Material.PAPER, "&f" + co.name(),
+            inv.setItem(slots.get("open:info"), item(Material.PAPER, "&f" + manager().displayNameOf(co),
                     List.of("Your role: " + role.display(),
                             "Treasury: " + CompanyManager.money(co.treasury()),
                             "Claims: " + co.claims().size() + "/" + manager().claimCap(co)
@@ -1038,8 +1060,8 @@ public final class Menus implements Listener {
             screenBorrower(player, holder);
             return;
         }
-        Inventory inv = build(player, holder, "&6🏦 Bank - " + co.name(), 54);
-        inv.setItem(4, item(Material.GOLD_BLOCK, "&f" + co.name() + " vault",
+        Inventory inv = build(player, holder, "&6🏦 Bank - " + manager().displayNameOf(co), 54);
+        inv.setItem(4, item(Material.GOLD_BLOCK, "&f" + manager().displayNameOf(co) + " vault",
                 List.of("Treasury: " + CompanyManager.money(co.treasury()),
                         "Deposits (liabilities): " + CompanyManager.money(bank().totalDeposits(co.id())),
                         "Equity: " + CompanyManager.money(bank().equity(co)),
@@ -1133,7 +1155,7 @@ public final class Menus implements Listener {
             if (accounts.isEmpty()) {
                 // 1.3.10 (audit S4): an empty ledger explains itself.
                 inv.setItem(4, item(Material.PAPER, "&fNo deposit accounts yet",
-                        List.of("Deposits appear here once someone banks with " + co.name() + "."), null));
+                        List.of("Deposits appear here once someone banks with " + manager().displayNameOf(co) + "."), null));
             }
         }
         footer(holder, inv, "open:bank");
@@ -1243,7 +1265,7 @@ public final class Menus implements Listener {
         BankWizard w = bankWizards.computeIfAbsent(player.getUniqueId(), k -> new BankWizard());
         Inventory inv = build(player, holder, "&6🏦 Apply for a loan", 54);
         Company bankCo = w.bankId == null ? null : manager().byId(w.bankId);
-        inv.setItem(4, item(Material.GOLD_BLOCK, "&f" + (bankCo == null ? "Pick a bank" : bankCo.name()),
+        inv.setItem(4, item(Material.GOLD_BLOCK, "&f" + (bankCo == null ? "Pick a bank" : manager().displayNameOf(bankCo)),
                 List.of("Click a bank below"), null));
         List<Company> banks = new ArrayList<>();
         for (Company c : manager().companies().values()) {
@@ -1255,7 +1277,7 @@ public final class Menus implements Listener {
         noteList(holder, banks.size(), BANK_PICKER_PAGE);
         int slot = 9;
         for (Company c : bankPickerSlice(banks, holder.page)) {
-            inv.setItem(slot++, item(Material.GOLD_BLOCK, "&f" + c.name(),
+            inv.setItem(slot++, item(Material.GOLD_BLOCK, "&f" + manager().displayNameOf(c),
                     List.of("Charter: " + bank().hasBankingCharter(c) + " · Frozen: " + c.bankFrozen(),
                             "Rate cap here: " + bank().effectiveCap(c) + "/day"), "bk-pickbank:" + c.id()));
         }
@@ -1375,7 +1397,7 @@ public final class Menus implements Listener {
         }
         if (co.parentCompany() != null) {
             Company parent = manager().byId(co.parentCompany());
-            lines.add("Subsidiary of " + (parent == null ? "another company" : parent.name()));
+            lines.add("Subsidiary of " + (parent == null ? "another company" : manager().displayNameOf(parent)));
         }
         if (co.striking()) {
             lines.add("&cON STRIKE - demand " + CompanyManager.money(manager().strikeDemand(co)));
@@ -1389,7 +1411,7 @@ public final class Menus implements Listener {
             openHub(player);
             return;
         }
-        Inventory inv = build(player, holder, "&6🏢 " + co.name(), 27);
+        Inventory inv = build(player, holder, "&6🏢 " + manager().displayNameOf(co), 27);
         String hqGov = manager().hqGovernment(co);
         List<String> lore = new ArrayList<>(List.of(
                 "CEO: " + manager().playerName(co.ceo()),
@@ -1407,7 +1429,7 @@ public final class Menus implements Listener {
             lore.add("&cDebt: " + CompanyManager.money(co.debt()));
         }
         lore.addAll(stateLines(co));
-        inv.setItem(13, item(Material.PAPER, "&f" + co.name(), lore, null));
+        inv.setItem(13, item(Material.PAPER, "&f" + manager().displayNameOf(co), lore, null));
         backBar(inv, "open:hub");
         player.openInventory(inv);
     }
@@ -1420,7 +1442,7 @@ public final class Menus implements Listener {
             openHub(player);
             return;
         }
-        Inventory inv = build(player, holder, "&6Members of " + co.name(), 54);
+        Inventory inv = build(player, holder, "&6Members of " + manager().displayNameOf(co), 54);
         List<UUID> members = new ArrayList<>(co.allMembers());
         members.sort((a, b) -> {
             Role ra = co.roleOf(a);
@@ -1516,7 +1538,7 @@ public final class Menus implements Listener {
             openHub(player);
             return;
         }
-        Inventory inv = build(player, holder, "&6Treasury - " + co.name(), 27);
+        Inventory inv = build(player, holder, "&6Treasury - " + manager().displayNameOf(co), 27);
         List<String> lore = new ArrayList<>(List.of(
                 "Balance: " + CompanyManager.money(co.treasury()),
                 "Payday wage per member: " + CompanyManager.money(co.wage()),
@@ -1527,7 +1549,7 @@ public final class Menus implements Listener {
         if (co.unpaidWages()) {
             lore.add("&cLast payday FAILED - the crew may strike");
         }
-        inv.setItem(4, item(Material.GOLD_INGOT, "&f" + co.name() + " treasury", lore, null));
+        inv.setItem(4, item(Material.GOLD_INGOT, "&f" + manager().displayNameOf(co) + " treasury", lore, null));
         inv.setItem(10, item(Material.EMERALD, "&aDeposit", List.of("From your wallet"), "deposit"));
         Role role = co.roleOf(player.getUniqueId());
         if (role != null && role.atLeast(Role.BOARD)) {
@@ -1550,14 +1572,14 @@ public final class Menus implements Listener {
             openHub(player);
             return;
         }
-        Inventory inv = build(player, holder, "&6Land - " + co.name(), 27);
+        Inventory inv = build(player, holder, "&6Land - " + manager().displayNameOf(co), 27);
         String here = CompanyManager.chunkKey(player.getLocation());
         Company ownerHere = manager().companyAt(here);
         FactionsHook.FactionInfo landlord = manager().factions() == null ? null
                 : manager().factions().claimOwnerAt(player.getLocation(), player.getUniqueId());
         List<String> lore = new ArrayList<>(List.of(
                 "Claims: " + co.claims().size() + "/" + manager().claimCap(co),
-                "You stand in: " + (ownerHere == null ? "unclaimed land" : ownerHere.name() + "'s claim"),
+                "You stand in: " + (ownerHere == null ? "unclaimed land" : manager().displayNameOf(ownerHere) + "'s claim"),
                 "Faction territory: " + (landlord == null ? "wilderness"
                         : landlord.name() + " (" + landlord.governmentId() + ")"),
                 "Tenancy with this faction: " + (landlord == null ? "-"
@@ -1585,7 +1607,7 @@ public final class Menus implements Listener {
             openHub(player);
             return;
         }
-        Inventory inv = build(player, holder, "&6Claims of " + co.name(), 54);
+        Inventory inv = build(player, holder, "&6Claims of " + manager().displayNameOf(co), 54);
         List<String> claims = new ArrayList<>(co.claims());
         claims.sort(String::compareTo);
         int slot = 0;
@@ -1623,7 +1645,7 @@ public final class Menus implements Listener {
             openHub(player);
             return;
         }
-        Inventory inv = build(player, holder, "&6Industry - " + co.name(), 27);
+        Inventory inv = build(player, holder, "&6Industry - " + manager().displayNameOf(co), 27);
         Map<String, Material> icons = Map.of(
                 "miner", Material.IRON_PICKAXE,
                 "woodcutter", Material.IRON_AXE,
@@ -1658,7 +1680,7 @@ public final class Menus implements Listener {
             openHub(player);
             return;
         }
-        Inventory inv = build(player, holder, "&6Governance - " + co.name(), 27);
+        Inventory inv = build(player, holder, "&6Governance - " + manager().displayNameOf(co), 27);
         Role role = co.roleOf(player.getUniqueId());
         if (co.pushoutActive()) {
             inv.setItem(4, item(Material.PAPER, "&fPushout in progress",
@@ -1909,7 +1931,7 @@ public final class Menus implements Listener {
             if (co.inDebt()) {
                 lore.add("&cIN DEBT: " + CompanyManager.money(co.debt()) + " - buyout possible");
             }
-            inv.setItem(slot++, item(Material.BOOK, "&f" + co.name(), lore, "pick:" + co.id()));
+            inv.setItem(slot++, item(Material.BOOK, "&f" + manager().displayNameOf(co), lore, "pick:" + co.id()));
         }
         if (all.isEmpty()) {
             inv.setItem(22, item(Material.PAPER, "&fNo companies to show", null, null));
@@ -1925,8 +1947,8 @@ public final class Menus implements Listener {
             openHub(player);
             return;
         }
-        Inventory inv = build(player, holder, "&6Target: " + target.name(), 27);
-        inv.setItem(4, item(Material.BOOK, "&f" + target.name(),
+        Inventory inv = build(player, holder, "&6Target: " + manager().displayNameOf(target), 27);
+        inv.setItem(4, item(Material.BOOK, "&f" + manager().displayNameOf(target),
                 List.of("CEO: " + manager().playerName(target.ceo()),
                         "Industry: " + (target.industry() == null ? "none" : target.industry()),
                         "Claims: " + target.claims().size()), null));
@@ -1952,7 +1974,7 @@ public final class Menus implements Listener {
             return;
         }
         FactionsHook.FactionInfo f = manager().factions() == null ? null : manager().factions().factionOf(player.getUniqueId());
-        Inventory inv = build(player, holder, "&6State actions: " + target.name(), 54);
+        Inventory inv = build(player, holder, "&6State actions: " + manager().displayNameOf(target), 54);
         if (f == null) {
             inv.setItem(22, item(Material.PAPER, "&fYou are not in a faction - state actions need one", null, null));
             backBar(inv, "open:hub");
@@ -1968,7 +1990,7 @@ public final class Menus implements Listener {
                 "Tenancy granted: " + target.tenancyGrants().contains(f.id()),
                 "Charter held: " + target.charters().contains(f.id()),
                 "Operates in your land: " + target.claimLandlords().containsValue(f.id())));
-        inv.setItem(4, item(Material.PAPER, "&f" + target.name(), header, null));
+        inv.setItem(4, item(Material.PAPER, "&f" + manager().displayNameOf(target), header, null));
         int slot = 19;
         if (officerPlus) {
             inv.setItem(slot++, item(Material.OAK_SIGN, "&eGrant tenancy", null, "st-tenancy-grant:" + target.id()));
@@ -2022,7 +2044,7 @@ public final class Menus implements Listener {
             openHub(player);
             return;
         }
-        Inventory inv = build(player, holder, "&6🏢 " + co.name(), 27);
+        Inventory inv = build(player, holder, "&6🏢 " + manager().displayNameOf(co), 27);
         // The browse view is text info's twin (pre-deploy NEW-3): the
         // same field set the text printer reports for the same company
         // — treasury, wage, debt and every conditional state line —
@@ -2040,7 +2062,7 @@ public final class Menus implements Listener {
                         + " · HQ government: " + (manager().hqGovernment(co) == null
                         ? "wilderness" : manager().hqGovernment(co))));
         lore.addAll(stateLines(co));
-        inv.setItem(13, item(Material.BOOK, "&f" + co.name(), lore, null));
+        inv.setItem(13, item(Material.BOOK, "&f" + manager().displayNameOf(co), lore, null));
         backBar(inv, "open:picker-browse");
         player.openInventory(inv);
     }
@@ -2186,12 +2208,12 @@ public final class Menus implements Listener {
                 MenuHolder backTo = new MenuHolder("market-company");
                 backTo.companyId = co.id();
                 backTo.purpose = holder.purpose;
-                promptShares(player, "How many shares of " + co.name() + " to " + (buy ? "buy" : "sell")
+                promptShares(player, "How many shares of " + manager().displayNameOf(co) + " to " + (buy ? "buy" : "sell")
                         + " (as " + market().holderName(mh) + ")? Type a whole number.", backTo, shares -> {
                     MarketListing l = market().listing(co);
                     double price = l == null ? 0 : l.lastPrice();
                     List<String> lines = new ArrayList<>();
-                    lines.add((buy ? "Buy " : "Sell ") + shares + " shares of " + co.name());
+                    lines.add((buy ? "Buy " : "Sell ") + shares + " shares of " + manager().displayNameOf(co));
                     lines.add("At the close price " + CompanyManager.money(price) + "/share");
                     if (buy) {
                         var quote = MarketMath.buyQuote(price, shares, market().cfg());
@@ -2225,7 +2247,7 @@ public final class Menus implements Listener {
                     MenuHolder backTo = new MenuHolder("market-company");
                     backTo.companyId = co.id();
                     backTo.purpose = holder.purpose;
-                    confirm(player, "List " + co.name() + " on the stock market?",
+                    confirm(player, "List " + manager().displayNameOf(co) + " on the stock market?",
                             List.of("You receive the founder allocation of shares.",
                                     "Any live equity pledge converts into escrowed shares.",
                                     "The price is set by the formula at each daily close - no one sets it by hand."),
@@ -2254,7 +2276,7 @@ public final class Menus implements Listener {
                         lines.add("You hold every non-escrowed share yourself.");
                         lines.add("Escrowed pledge shares are unaffected.");
                     }
-                    confirm(player, "Delist " + co.name() + "?", lines,
+                    confirm(player, "Delist " + manager().displayNameOf(co) + "?", lines,
                             () -> {
                                 String err = market().delistCompany(player, co);
                                 result(player, err, backTo);
@@ -2277,7 +2299,7 @@ public final class Menus implements Listener {
                     MenuHolder back = new MenuHolder("market-company");
                     back.companyId = co.id();
                     back.purpose = holder.purpose;
-                    askReturn(player, "Dividend payout ratio for " + co.name()
+                    askReturn(player, "Dividend payout ratio for " + manager().displayNameOf(co)
                             + " (0 to 1 - the share of measured average daily profit paid out at each close):", back, text -> {
                         if (!dividendAllowed(co.roleOf(player.getUniqueId()))) {
                             manager().msg(player, "&cOnly the CEO sets the dividend policy.");
@@ -2288,7 +2310,7 @@ public final class Menus implements Listener {
                             double ratio = Double.parseDouble(text.trim());
                             MarketListing l = market().listing(co);
                             if (l == null || !l.listed()) {
-                                manager().msg(player, "&c" + co.name() + " is not listed.");
+                                manager().msg(player, "&c" + manager().displayNameOf(co) + " is not listed.");
                                 open(player, back);
                                 return;
                             }
@@ -2462,11 +2484,14 @@ public final class Menus implements Listener {
                             open(player, ret);
                             return;
                         }
-                        Company buyer = manager().byName(text.substring(0, cut).trim());
+                        List<Company> buyerMatches = typedCompanyMatches(player, text.substring(0, cut).trim());
+                        Company buyer = buyerMatches.size() == 1 ? buyerMatches.get(0) : null;
                         try {
                             double price = Double.parseDouble(text.substring(cut + 1).trim());
                             if (buyer == null) {
-                                manager().msg(player, "&cNo company with that name.");
+                                if (buyerMatches.isEmpty()) {
+                                    manager().msg(player, "&cNo company with that name.");
+                                }
                             } else {
                                 String err = bank().sellLoan(player, l, buyer, price);
                                 if (err != null) {
@@ -2519,8 +2544,14 @@ public final class Menus implements Listener {
                 // player, then company, then faction; lockout + outstanding debt.
                 String query = name.trim();
                 Player tp = Bukkit.getPlayerExact(query);
-                Company target = manager().byName(query);
-                FactionsHook.FactionInfo fac = manager().factions() == null ? null
+                // Pin 18: the company leg resolves through nameMatches
+                // (typedCompanyMatches) - an ambiguous company name
+                // refuses here, it does NOT fall through to the
+                // faction leg, exactly as the text leg refuses.
+                List<Company> coMatches = tp == null ? typedCompanyMatches(player, query) : List.of();
+                Company target = coMatches.size() == 1 ? coMatches.get(0) : null;
+                boolean companyAmbiguous = coMatches.size() > 1;
+                FactionsHook.FactionInfo fac = companyAmbiguous || manager().factions() == null ? null
                         : manager().factions().byName(query, null);
                 Loan.PartyType type = null;
                 UUID id = null;
@@ -2533,7 +2564,7 @@ public final class Menus implements Listener {
                 } else if (target != null) {
                     type = Loan.PartyType.COMPANY;
                     id = target.id();
-                    label = target.name();
+                    label = manager().displayNameOf(target);
                     arrears = target.debt();
                 } else if (fac != null) {
                     type = Loan.PartyType.FACTION;
@@ -2541,7 +2572,9 @@ public final class Menus implements Listener {
                     label = fac.name();
                 }
                 if (type == null) {
-                    manager().msg(player, "&cNo player, company or faction named " + query + ".");
+                    if (!companyAmbiguous) {
+                        manager().msg(player, "&cNo player, company or faction named " + query + ".");
+                    }
                 } else {
                     List<CreditEntry> es = bank().creditOf(type, id);
                     manager().msg(player, "Credit record for " + label + " (" + es.size() + " entries, permanent):");
@@ -2569,9 +2602,12 @@ public final class Menus implements Listener {
                     try {
                         double amount = Double.parseDouble(parts[parts.length - 1]);
                         String bankName = String.join(" ", java.util.Arrays.copyOfRange(parts, 0, parts.length - 2));
-                        Company bankCo = manager().byName(bankName);
+                        List<Company> bankMatches = typedCompanyMatches(player, bankName);
+                        Company bankCo = bankMatches.size() == 1 ? bankMatches.get(0) : null;
                         if (bankCo == null) {
-                            manager().msg(player, "&cNo company named " + bankName + ".");
+                            if (bankMatches.isEmpty()) {
+                                manager().msg(player, "&cNo company named " + bankName + ".");
+                            }
                         } else if (verb.equals("deposit")) {
                             manager().msg(player, "&eDeposits are LIABILITIES of the bank, not escrow. No insurance unless the chartering faction guarantees it (R8).");
                             String err = bank().depositTo(player, bankCo, amount);
@@ -2697,7 +2733,7 @@ public final class Menus implements Listener {
                     if (err != null) {
                         manager().msg(player, "&c" + err);
                     } else {
-                        manager().msg(player, "Application sent to " + bankCo.name() + ".");
+                        manager().msg(player, "Application sent to " + manager().displayNameOf(bankCo) + ".");
                         bankWizards.remove(player.getUniqueId());
                     }
                 }
@@ -2736,7 +2772,7 @@ public final class Menus implements Listener {
                     }
                 }
             }
-            case "leave" -> confirm(player, "Leave " + (co == null ? "the company" : co.name()),
+            case "leave" -> confirm(player, "Leave " + (co == null ? "the company" : manager().displayNameOf(co)),
                     List.of("You give up your role and access."),
                     () -> {
                         String err = manager().leave(player);
@@ -2770,7 +2806,7 @@ public final class Menus implements Listener {
                 UUID targetId = uuidOrNull(arg);
                 if (co != null && targetId != null) {
                     confirm(player, "Fire " + manager().playerName(targetId),
-                            List.of("Removes them from " + co.name() + ".",
+                            List.of("Removes them from " + manager().displayNameOf(co) + ".",
                                     "Strikers fired this way cannot rejoin for a while."),
                             () -> {
                                 String err = manager().fire(player, co, targetId);
@@ -2806,12 +2842,12 @@ public final class Menus implements Listener {
                     backTo.companyId = co.id();
                     backTo.purpose = nominee[1];
                     List<String> lines = control
-                            ? List.of(target.getName() + " becomes CEO of " + co.name() + "; the old CEO drops to employee.",
+                            ? List.of(target.getName() + " becomes CEO of " + manager().displayNameOf(co) + "; the old CEO drops to employee.",
                                     "Your stake as " + market().holderName(mhF) + " must qualify: >50% held through a full close.")
-                            : List.of(target.getName() + " takes a board seat at " + co.name() + ".",
+                            : List.of(target.getName() + " takes a board seat at " + manager().displayNameOf(co) + ".",
                                     "Needs a " + market().cfg().boardSeatPercent() + "% stake held by " + market().holderName(mhF) + ".");
-                    confirm(player, control ? "Exercise control over " + co.name()
-                                    : "Claim a board seat at " + co.name(), lines,
+                    confirm(player, control ? "Exercise control over " + manager().displayNameOf(co)
+                                    : "Claim a board seat at " + manager().displayNameOf(co), lines,
                             () -> {
                                 String err = control ? market().exerciseControl(player, mhF, co, target)
                                         : market().claimBoardSeat(player, mhF, co, target);
@@ -2822,7 +2858,7 @@ public final class Menus implements Listener {
                 } else if ("invite".equals(holder.purpose) && co != null) {
                     result(player, manager().invite(player, co, target), holder("members", co));
                 } else if ("appointee".equals(holder.purpose) && co != null) {
-                    confirm(player, "Seize " + co.name() + " via debt buyout",
+                    confirm(player, "Seize " + manager().displayNameOf(co) + " via debt buyout",
                             List.of("Pays the full debt: " + CompanyManager.money(co.debt()),
                                     target.getName() + " becomes CEO; the old CEO drops to employee."),
                             () -> {
@@ -2835,13 +2871,13 @@ public final class Menus implements Listener {
             }
             case "deposit" -> {
                 if (co != null) {
-                    promptAmount(player, "How much do you deposit into " + co.name() + "?", holder("treasury", co), amount ->
+                    promptAmount(player, "How much do you deposit into " + manager().displayNameOf(co) + "?", holder("treasury", co), amount ->
                             result(player, manager().depositToTreasury(player, co, amount), holder("treasury", co)));
                 }
             }
             case "withdraw" -> {
                 if (co != null) {
-                    promptAmount(player, "How much do you withdraw from " + co.name() + "?", holder("treasury", co), amount ->
+                    promptAmount(player, "How much do you withdraw from " + manager().displayNameOf(co) + "?", holder("treasury", co), amount ->
                             result(player, manager().withdrawFromTreasury(player, co, amount), holder("treasury", co)));
                 }
             }
@@ -2861,6 +2897,13 @@ public final class Menus implements Listener {
                             open(player, holder("treasury", co));
                             return;
                         }
+                        if (manager().sharedRefusalOrNull() != null) {
+                            // The wage lives on the shared record: refused degraded (20.10).
+                            manager().msg(player, "&c" + manager().sharedRefusalOrNull());
+                            open(player, holder("treasury", co));
+                            return;
+                        }
+                        manager().refreshCompany(co);
                         co.setWage(amount);
                         manager().save();
                         manager().msg(player, "Payday wage set to " + CompanyManager.money(amount) + " per member.");
@@ -2910,7 +2953,7 @@ public final class Menus implements Listener {
                 // too — a board member need not be online to be named.
                 UUID targetId = uuidOrNull(arg);
                 if (co != null && targetId != null) {
-                    confirm(player, "Push out the CEO of " + co.name(),
+                    confirm(player, "Push out the CEO of " + manager().displayNameOf(co),
                             List.of(manager().playerName(targetId) + " takes the chair if a majority of the board votes yes.",
                                     "The CEO drops to employee."),
                             () -> {
@@ -2933,7 +2976,7 @@ public final class Menus implements Listener {
             }
             case "strike-settle" -> {
                 if (co != null) {
-                    confirm(player, "Settle the strike at " + co.name(),
+                    confirm(player, "Settle the strike at " + manager().displayNameOf(co),
                             List.of("Pays the demand: " + CompanyManager.money(manager().strikeDemand(co)),
                                     "from the company treasury, split among the strikers."),
                             () -> {
@@ -2946,7 +2989,7 @@ public final class Menus implements Listener {
             }
             case "strike-fire" -> {
                 if (co != null) {
-                    confirm(player, "Fire the strikers at " + co.name(),
+                    confirm(player, "Fire the strikers at " + manager().displayNameOf(co),
                             List.of("All striking employees are removed",
                                     "and cannot rejoin for " + plugin.getConfig().getLong("strike.rejoin-cooldown-days", 7) + " days."),
                             () -> {
@@ -2971,7 +3014,7 @@ public final class Menus implements Listener {
                     if (!disbandAllowed(co.roleOf(player.getUniqueId()))) {
                         manager().msg(player, "&cOnly the CEO can disband the company.");
                     } else {
-                        confirm(player, "DISBAND " + co.name(),
+                        confirm(player, "DISBAND " + manager().displayNameOf(co),
                                 List.of("The company, its claims and its treasury are gone.",
                                         "Escrow on its open contracts is lost."),
                                 () -> {
@@ -2997,9 +3040,9 @@ public final class Menus implements Listener {
                     h.parent = holder;
                     open(player, h);
                 } else if ("mole".equals(holder.purpose)) {
-                    confirm(player, "Become a mole for " + target.name(),
+                    confirm(player, "Become a mole for " + manager().displayNameOf(target),
                             List.of("You stay an employee of your current company,",
-                                    "but secretly report its treasury to " + target.name() + "'s CEO.",
+                                    "but secretly report its treasury to " + manager().displayNameOf(target) + "'s CEO.",
                                     "Nobody is notified."),
                             () -> {
                                 String err = manager().moleRegister(player, target);
@@ -3019,7 +3062,7 @@ public final class Menus implements Listener {
                 Company mine = own(player);
                 Company target = manager().byId(UUID.fromString(arg));
                 if (mine != null && target != null) {
-                    confirm(player, "Intel mission on " + target.name(),
+                    confirm(player, "Intel mission on " + manager().displayNameOf(target),
                             List.of("Cost: " + CompanyManager.money(plugin.getConfig().getDouble("espionage.intel-cost", 100)),
                                     "from your treasury. Attribution is possible."),
                             () -> manager().msg(player, manager().spyIntel(player, mine, target)),
@@ -3030,7 +3073,7 @@ public final class Menus implements Listener {
                 Company mine = own(player);
                 Company target = manager().byId(UUID.fromString(arg));
                 if (mine != null && target != null) {
-                    confirm(player, "Siphon " + target.name(),
+                    confirm(player, "Siphon " + manager().displayNameOf(target),
                             List.of("Cost: " + CompanyManager.money(plugin.getConfig().getDouble("espionage.siphon-cost", 250)),
                                     "Steals a cut of their treasury if it lands.",
                                     "Failure - or even success - may expose you."),
@@ -3050,7 +3093,7 @@ public final class Menus implements Listener {
             case "buyout-dissolve" -> {
                 Company target = manager().byId(UUID.fromString(arg));
                 if (target != null) {
-                    confirm(player, "Dissolve " + target.name() + " via debt buyout",
+                    confirm(player, "Dissolve " + manager().displayNameOf(target) + " via debt buyout",
                             List.of("Pays the full debt: " + CompanyManager.money(target.debt()),
                                     "Claims lapse; remaining assets transfer to you."),
                             () -> {
@@ -3250,7 +3293,7 @@ public final class Menus implements Listener {
             case "unholy" -> result(player, manager().declareUnholy(player, target), backTo);
             case "vassal" -> result(player, manager().vassalGrant(player, target), backTo);
             case "collectivize" -> result(player, manager().collectivizeCall(player, target), backTo);
-            case "tenancy-revoke" -> confirm(player, "Revoke tenancy of " + target.name(),
+            case "tenancy-revoke" -> confirm(player, "Revoke tenancy of " + manager().displayNameOf(target),
                     List.of("Their claims in your land enter the eviction grace period."),
                     () -> {
                         String err = manager().tenancyRevoke(player, target);
@@ -3258,7 +3301,7 @@ public final class Menus implements Listener {
                             manager().msg(player, "&c" + err);
                         }
                     }, backTo);
-            case "charter-revoke" -> confirm(player, "Revoke the charter of " + target.name(),
+            case "charter-revoke" -> confirm(player, "Revoke the charter of " + manager().displayNameOf(target),
                     List.of("If their HQ sits in your land, its eviction grace starts."),
                     () -> {
                         String err = manager().charterRevoke(player, target);
@@ -3266,7 +3309,7 @@ public final class Menus implements Listener {
                             manager().msg(player, "&c" + err);
                         }
                     }, backTo);
-            case "requisition" -> confirm(player, "Requisition land from " + target.name(),
+            case "requisition" -> confirm(player, "Requisition land from " + manager().displayNameOf(target),
                     List.of("Seizes their non-HQ claims in your territory.",
                             "Compensation is paid from your faction treasury."),
                     () -> {
@@ -3275,7 +3318,7 @@ public final class Menus implements Listener {
                             manager().msg(player, "&c" + err);
                         }
                     }, backTo);
-            case "nationalize" -> confirm(player, "NATIONALIZE " + target.name(),
+            case "nationalize" -> confirm(player, "NATIONALIZE " + manager().displayNameOf(target),
                     List.of("Their treasury is seized by your state and",
                             "the company is dissolved. This is the extreme option."),
                     () -> {

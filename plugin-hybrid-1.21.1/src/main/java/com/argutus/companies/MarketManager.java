@@ -45,6 +45,134 @@ public final class MarketManager {
     private final Map<UUID, MarketListing> listings = new HashMap<>();
     /** The citizen purse rail (19.15): set by the plugin on enable. */
     private NpcsHook npcs;
+    // The 1.3.16 fix-wave write-through engine for listing records
+    // (20.4 rule 3): created lazily from the manager's shared store.
+    private com.argutus.companies.store.SharedBookSync listingSync;
+
+    private com.argutus.companies.store.SharedBookSync listingSync() {
+        if (listingSync == null && manager.shared() != null) {
+            listingSync = new com.argutus.companies.store.SharedBookSync(
+                    manager.shared(), plugin.getLogger());
+        }
+        return listingSync;
+    }
+
+    /**
+     * Publish one listing's state to the shared book (20.4 rule 3,
+     * L6): a three-way merge against the fresh record under the
+     * store's lock + revision gate. Never creates a missing record
+     * unless asked (listCompany passes true): a listing whose record
+     * the peer deleted must not be resurrected by a stale save (L7).
+     */
+    public boolean syncSharedListing(MarketListing l) {
+        return syncSharedListing(l, false);
+    }
+
+    public boolean syncSharedListing(MarketListing l, boolean createIfAbsent) {
+        var shared = manager.shared();
+        if (shared == null || l == null || listingSync() == null) {
+            return false;
+        }
+        boolean ok = listingSync().syncListing(l.companyId(),
+                com.argutus.companies.logic.RecordCodec.encodeListing(l), createIfAbsent);
+        if (ok) {
+            var snap = shared.readFresh(
+                    com.argutus.companies.store.SharedRecordStore.Kind.LISTING, l.companyId());
+            if (snap != null) {
+                l.setRevision(snap.revision());
+                l.setWriter(snap.writer());
+            }
+        }
+        return ok;
+    }
+
+    /** Refresh the live listing from the shared book before judging it (spine rule 1). */
+    public void refreshListing(MarketListing l) {
+        var shared = manager.shared();
+        if (shared == null || l == null || manager.crossServerDegraded() || listingSync() == null) {
+            return;
+        }
+        var snap = shared.readFresh(
+                com.argutus.companies.store.SharedRecordStore.Kind.LISTING, l.companyId());
+        if (snap == null) {
+            return;
+        }
+        try {
+            if (!listingSync().listingDirty(l.companyId(),
+                    com.argutus.companies.logic.RecordCodec.encodeListing(l))) {
+                l.absorbFrom(com.argutus.companies.logic.RecordCodec.decodeListing(snap.fields()));
+                listingSync().primeListing(l.companyId(), snap.fields());
+            }
+        } catch (IllegalArgumentException ignored) {
+        }
+    }
+
+    /** Degraded recovery convergence for listings (20.10): see CompanyManager.resyncAfterRecovery. */
+    public void resyncListingsAfterRecovery() {
+        var shared = manager.shared();
+        if (shared == null || listingSync() == null) {
+            return;
+        }
+        for (MarketListing l : new ArrayList<>(listings.values())) {
+            var snap = shared.readFresh(
+                    com.argutus.companies.store.SharedRecordStore.Kind.LISTING, l.companyId());
+            if (snap == null) {
+                continue;
+            }
+            try {
+                l.absorbFrom(com.argutus.companies.logic.RecordCodec.decodeListing(snap.fields()));
+                listingSync().primeListing(l.companyId(), snap.fields());
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+    }
+
+    /**
+     * Reconciliation for listings (20.10, L7), run on the minute tick
+     * after the company pass: listings founded/listed on the peer
+     * appear, changed listings absorb the fresh record, and a LISTED
+     * local listing with no shared record - the pre-fix wave's
+     * unmirrored ghost - is dropped: on the unified book it does not
+     * exist, so it must not read listed or tradeable here. Unlisted
+     * per-server stubs (admin flags) are untouched.
+     */
+    public void refreshSharedListings() {
+        var shared = manager.shared();
+        if (shared == null || manager.crossServerDegraded() || listingSync() == null) {
+            return;
+        }
+        Set<UUID> bookIds = listingSync().sharedListingIds();
+        for (UUID id : bookIds) {
+            var snap = shared.readFresh(
+                    com.argutus.companies.store.SharedRecordStore.Kind.LISTING, id);
+            if (snap == null) {
+                continue;
+            }
+            try {
+                MarketListing local = listings.get(id);
+                if (local == null) {
+                    listings.put(id, com.argutus.companies.logic.RecordCodec.decodeListing(snap.fields()));
+                    listingSync().primeListing(id, snap.fields());
+                } else if (!listingSync().listingDirty(id,
+                        com.argutus.companies.logic.RecordCodec.encodeListing(local))) {
+                    local.absorbFrom(com.argutus.companies.logic.RecordCodec.decodeListing(snap.fields()));
+                    listingSync().primeListing(id, snap.fields());
+                }
+            } catch (IllegalArgumentException e) {
+                plugin.getLogger().warning("ArgutusCompanies cross-server: skipping malformed shared listing " + id);
+            }
+        }
+        for (UUID id : new ArrayList<>(listings.keySet())) {
+            MarketListing local = listings.get(id);
+            if (local != null && local.listed() && !bookIds.contains(id)
+                    && manager.byId(id) != null) {
+                listings.remove(id);
+                listingSync().forgetListing(id);
+                plugin.getLogger().info("ArgutusCompanies cross-server: local listing for company " + id
+                        + " has no shared record (unmirrored ghost) - dropped; the shared book is the one book.");
+            }
+        }
+    }
 
     public MarketManager(ArgutusCompanies plugin, CompanyManager manager, MarketStore store) {
         this.plugin = plugin;
@@ -94,6 +222,36 @@ public final class MarketManager {
         listings.clear();
         for (MarketListing l : store.loadAll()) {
             listings.put(l.companyId(), l);
+        }
+        if (manager.shared() != null && manager.shared().available()) {
+            // Section 20 boot: the shared registry is the ONE book -
+            // shared listing records replace the local copies whole,
+            // and a local listing with no shared record is dropped
+            // (a delisted/dissolved ghost must not resurrect, L7).
+            // In a degraded boot the local registry stays as the
+            // read view only; nothing here writes it anywhere.
+            Set<UUID> bookIds = Set.copyOf(manager.shared().recordIds(
+                    com.argutus.companies.store.SharedRecordStore.Kind.LISTING));
+            listings.keySet().retainAll(bookIds);
+            int loaded = 0;
+            for (UUID id : bookIds) {
+                var snap = manager.shared().readFresh(
+                        com.argutus.companies.store.SharedRecordStore.Kind.LISTING, id);
+                if (snap == null) {
+                    continue;
+                }
+                try {
+                    listings.put(id, com.argutus.companies.logic.RecordCodec.decodeListing(snap.fields()));
+                    if (listingSync() != null) {
+                        listingSync().primeListing(id, snap.fields());
+                    }
+                    loaded++;
+                } catch (IllegalArgumentException e) {
+                    plugin.getLogger().warning("ArgutusCompanies cross-server: skipping malformed shared listing " + id);
+                }
+            }
+            plugin.getLogger().info("ArgutusCompanies cross-server: loaded " + loaded
+                    + " shared listing record(s) - the unified exchange book.");
         }
         migrateProRataEscrows();
     }
@@ -166,6 +324,14 @@ public final class MarketManager {
 
     public void save() {
         store.saveAll(listings);
+        if (manager.shared() != null && !manager.crossServerDegraded()) {
+            // 1.3.16 fix wave (L6): every registry write publishes to
+            // the shared book through the merge - escrows, board/control
+            // changes, close stamps and capital notes included.
+            for (MarketListing l : new ArrayList<>(listings.values())) {
+                syncSharedListing(l);
+            }
+        }
     }
 
     public MarketStore store() { return store; }
@@ -198,6 +364,7 @@ public final class MarketManager {
         MarketListing l = listings.get(companyId);
         if (l != null && l.listed() && signedAmount != 0) {
             l.addCapitalFlow(signedAmount);
+            syncSharedListing(l); // the note is book state: publish it (L6)
         }
     }
 
@@ -206,6 +373,7 @@ public final class MarketManager {
         MarketListing l = listings.get(companyId);
         if (l != null && l.listed() && amount > 0) {
             l.addRelatedParty(amount);
+            syncSharedListing(l);
         }
     }
 
@@ -278,8 +446,10 @@ public final class MarketManager {
 
     /** Admin flag (19.9): this company's treasury trades as an NPC investor. */
     public void setNpcTrader(Company co, boolean on) {
-        record(co).setNpcTrader(on);
+        MarketListing l = record(co);
+        l.setNpcTrader(on);
         save();
+        syncSharedListing(l, true); // the flag lives on the book: create the record if this is its first write
     }
 
     /** Resolve an actor-mode word ("self" / "company" / "faction") to the holder it names for this actor. */
@@ -313,6 +483,7 @@ public final class MarketManager {
                 if (co == null) {
                     yield "That company no longer exists.";
                 }
+                manager.refreshCompany(co); // the role judgment reads the fresh record (spine rule 1)
                 Role role = co.roleOf(actor.getUniqueId());
                 yield role != null && role.atLeast(Role.BOARD)
                         ? null : "Only the holder company's CEO/board trade its shares.";
@@ -336,7 +507,9 @@ public final class MarketManager {
         return switch (h.type()) {
             case PLAYER -> manager.balance(h.id());
             case COMPANY -> {
-                Company co = manager.byId(h.id());
+                // With the spine on, a company holder's balance is the
+                // SHARED record's treasury, read fresh (20.6.2).
+                Company co = manager.shared() != null ? manager.freshCompany(h.id()) : manager.byId(h.id());
                 yield co == null ? 0 : co.treasury();
             }
             case FACTION -> manager.factions() == null ? 0 : manager.factions().treasuryBalance(h.id());
@@ -351,6 +524,11 @@ public final class MarketManager {
         return switch (h.type()) {
             case PLAYER -> manager.withdraw(h.id(), amount);
             case COMPANY -> {
+                // With the spine on, the draw is a rule-3 delta on the
+                // shared record through the treasury seam (L2).
+                if (manager.shared() != null) {
+                    yield manager.companyTreasuryWithdraw(h.id(), amount);
+                }
                 Company co = manager.byId(h.id());
                 yield co != null && co.treasuryWithdraw(amount);
             }
@@ -366,9 +544,13 @@ public final class MarketManager {
         switch (h.type()) {
             case PLAYER -> manager.deposit(h.id(), amount);
             case COMPANY -> {
-                Company co = manager.byId(h.id());
-                if (co != null) {
-                    co.treasuryDeposit(amount);
+                if (manager.shared() != null) {
+                    manager.companyTreasuryDeposit(h.id(), amount);
+                } else {
+                    Company co = manager.byId(h.id());
+                    if (co != null) {
+                        co.treasuryDeposit(amount);
+                    }
                 }
             }
             case FACTION -> {
@@ -405,10 +587,19 @@ public final class MarketManager {
     // ---------- listing (19.3) ----------
 
     public String listCompany(Player actor, Company co) {
+        manager.refreshCompany(co);
         if (co.roleOf(actor.getUniqueId()) != Role.CEO) {
             return "Only the CEO lists the company.";
         }
+        // Listing is structural (20.4): on a non-owner server it files.
+        String gate = manager.structuralGate(actor, co, "list");
+        if (gate != null) {
+            return gate;
+        }
         MarketListing l = listings.get(co.id());
+        if (l != null) {
+            refreshListing(l);
+        }
         if (l != null && l.listed()) {
             return co.name() + " is already listed.";
         }
@@ -451,6 +642,10 @@ public final class MarketManager {
                 co.name() + " listed on the stock market at " + CompanyManager.money(p) + "/share");
         save();
         manager.save();
+        // L6: the listing lands in the shared book NOW - a company
+        // listed here reads listed on the peer immediately, not as a
+        // side effect of its first trade.
+        syncSharedListing(l, true);
         return null;
     }
 
@@ -488,10 +683,19 @@ public final class MarketManager {
      * shares are not bought out and survive delisting per section 18.
      */
     public String delistCompany(Player actor, Company co) {
+        manager.refreshCompany(co);
         if (co.roleOf(actor.getUniqueId()) != Role.CEO) {
             return "Only the CEO delists the company.";
         }
+        // Delisting (incl. squeeze-out) is structural (20.4).
+        String gate = manager.structuralGate(actor, co, "delist");
+        if (gate != null) {
+            return gate;
+        }
         MarketListing l = listings.get(co.id());
+        if (l != null) {
+            refreshListing(l);
+        }
         if (l == null || !l.listed()) {
             return co.name() + " is not listed.";
         }
@@ -571,17 +775,30 @@ public final class MarketManager {
     // ---------- citizen investor API (19.15: consumed by ArgutusNPCs) ----------
 
     public boolean isListed(UUID companyId) {
-        MarketListing l = listings.get(companyId);
+        // Section 20.6.1: with cross-server on, the seam reads the ONE
+        // book fresh - a citizen on either server sees every listing.
+        MarketListing l = freshListing(companyId);
         return l != null && l.listed();
     }
 
     /** The published close price of a listed company, 0 when unlisted/unknown. */
     public double marketPrice(UUID companyId) {
-        MarketListing l = listings.get(companyId);
+        MarketListing l = freshListing(companyId);
         return l == null || !l.listed() ? 0 : l.lastPrice();
     }
 
     public List<UUID> listedCompanyIds() {
+        var shared = manager.shared();
+        if (shared != null) {
+            List<UUID> out = new ArrayList<>();
+            for (UUID id : shared.recordIds(com.argutus.companies.store.SharedRecordStore.Kind.LISTING)) {
+                MarketListing l = freshListing(id);
+                if (l != null && l.listed()) {
+                    out.add(id);
+                }
+            }
+            return out;
+        }
         List<UUID> out = new ArrayList<>();
         for (Company co : listedCompanies()) {
             out.add(co.id());
@@ -590,7 +807,7 @@ public final class MarketManager {
     }
 
     public int citizenShares(UUID citizenId, UUID companyId) {
-        MarketListing l = listings.get(companyId);
+        MarketListing l = freshListing(companyId);
         if (l == null) {
             return 0;
         }
@@ -611,6 +828,19 @@ public final class MarketManager {
             return "No such company.";
         }
         MarketListing l = listings.get(companyId);
+        if (manager.shared() != null) {
+            // Spine rule 1 (S9): the value check judges the FRESH
+            // records, so a citizen can buy a company founded and
+            // listed on the other server after this server booted.
+            Company freshCo = manager.freshCompany(companyId);
+            if (freshCo != null) {
+                co = freshCo;
+            }
+            MarketListing freshL = freshListing(companyId);
+            if (freshL != null) {
+                l = freshL;
+            }
+        }
         if (l == null || !l.listed()) {
             return co.name() + " is not listed.";
         }
@@ -629,6 +859,18 @@ public final class MarketManager {
         }
         TradeResult r = coreBuy(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizenId),
                 co, shares, false);
+        if (r.error() == null && manager.shared() != null) {
+            // Section 20.6.4: the listing learns the citizen's home
+            // server from the server whose NPCs instance is calling -
+            // which is this server - so future dividends can route.
+            // The write lands on the LIVE listing (the trade already
+            // committed to the book) and publishes through the merge.
+            MarketListing live = listings.get(companyId);
+            if (live != null) {
+                live.citizenHome().put(citizenId, manager.shared().serverId());
+                syncSharedListing(live);
+            }
+        }
         return r.error();
     }
 
@@ -712,7 +954,244 @@ public final class MarketManager {
         return coreSell(seller, target, shares);
     }
 
+    // ---------- cross-server unified exchange (SPEC section 20.6) ----------
+
+    /**
+     * A listing read FRESH from the shared book (spine rule 1), or the
+     * local registry copy when cross-server is disabled / no shared
+     * record exists. Signatures of the 19.15 seam are unchanged (J16).
+     */
+    public MarketListing freshListing(UUID companyId) {
+        var shared = manager.shared();
+        if (shared == null || companyId == null) {
+            return listings.get(companyId);
+        }
+        var snap = shared.readFresh(com.argutus.companies.store.SharedRecordStore.Kind.LISTING, companyId);
+        if (snap == null) {
+            return listings.get(companyId);
+        }
+        try {
+            return com.argutus.companies.logic.RecordCodec.decodeListing(snap.fields());
+        } catch (IllegalArgumentException e) {
+            return listings.get(companyId);
+        }
+    }
+
+    /**
+     * Publish the company+listing pair to the shared book (20.6.2):
+     * both records go through the three-way merge write-through
+     * (create-if-absent, as the close's catch-up sync and the citizen
+     * home-learning write rely on). Trades do NOT come through here
+     * any more - they run the journal protocol inside coreBuy /
+     * coreSell against fresh records (L2). No-op when disabled.
+     */
+    public void syncSharedPair(Company co, MarketListing l) {
+        var shared = manager.shared();
+        if (shared == null || co == null || l == null) {
+            return;
+        }
+        manager.syncSharedCompany(co, true);
+        syncSharedListing(l, true);
+    }
+
+    /**
+     * After a trade's pair write commits, mirror the committed book
+     * state back into the live local objects (identity preserved for
+     * every holder of the references) and re-prime both baselines.
+     */
+    private void absorbPair(UUID companyId) {
+        var shared = manager.shared();
+        if (shared == null) {
+            return;
+        }
+        var coSnap = shared.readFresh(
+                com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, companyId);
+        if (coSnap != null) {
+            try {
+                Company live = manager.byId(companyId);
+                if (live != null) {
+                    live.absorbEntityFrom(
+                            com.argutus.companies.logic.RecordCodec.decodeCompany(coSnap.fields()));
+                    if (manager.bookSync() != null) {
+                        manager.bookSync().primeCompany(companyId, coSnap.fields());
+                    }
+                }
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        var liSnap = shared.readFresh(
+                com.argutus.companies.store.SharedRecordStore.Kind.LISTING, companyId);
+        if (liSnap != null && listingSync() != null) {
+            try {
+                MarketListing live = listings.get(companyId);
+                if (live != null) {
+                    live.absorbFrom(com.argutus.companies.logic.RecordCodec.decodeListing(liSnap.fields()));
+                    listingSync().primeListing(companyId, liSnap.fields());
+                }
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+    }
+
+    /**
+     * Drain this server's payout inbox (20.6.4): citizen intents pay
+     * the purse through the NPCs rail, faction intents pay the
+     * faction treasury. S2 crash discipline: claims left by a
+     * crashed drain are reconciled FIRST (recoverPayoutClaims),
+     * then every intent is CLAIMED before it is paid - the claim
+     * journals the obligation (with the payer-side balance read in
+     * the same breath), the intent delete is the commit, the
+     * payment follows, and the claim clears. A failed payment
+     * releases the claim and restores the intent under its original
+     * UUID: money waits, it never evaporates, and it never pays
+     * twice.
+     */
+    public void drainPayoutIntents() {
+        var shared = manager.shared();
+        if (shared == null) {
+            return;
+        }
+        String me = shared.serverId();
+        recoverPayoutClaims(shared, me);
+        int perTick = plugin.getConfig().getInt("cross-server.payout-drain-per-tick", 50);
+        int done = 0;
+        for (UUID intentId : shared.payoutIntentIds(me)) {
+            if (done >= perTick) {
+                break;
+            }
+            Map<String, String> intent = shared.readPayoutIntent(me, intentId);
+            if (intent == null) {
+                continue;
+            }
+            Double balanceBefore = payoutBalance(intent);
+            if (balanceBefore == null) {
+                continue; // rail down / target unresolvable: the intent waits, unclaimed
+            }
+            Map<String, String> claim = new java.util.TreeMap<>(intent);
+            claim.put("balance-before", Double.toString(balanceBefore));
+            if (!shared.claimPayoutIntent(me, intentId, claim)) {
+                continue; // gone, or a crashed drain's claim already owns it
+            }
+            if (payPayoutIntent(intent)) {
+                shared.deletePayoutClaim(me, intentId);
+                done++;
+            } else {
+                shared.releasePayoutClaim(me, intentId);
+            }
+        }
+    }
+
+    /**
+     * Reconcile claims left by a crashed drain (20.6.4, S2) before
+     * any new payment: a claim whose intent still exists is STALE
+     * (the crash preceded the delete-commit, so the pay was never
+     * attempted) and is dropped - the intent drains normally. A
+     * claim whose intent is gone is settled against the balance the
+     * drainer recorded: already carrying the payment means it
+     * landed (clear the claim, pay nothing); anything else pays
+     * now, and a failed recovery pay restores the intent.
+     */
+    private void recoverPayoutClaims(com.argutus.companies.store.SharedRecordStore shared, String me) {
+        for (UUID id : shared.payoutClaimIds(me)) {
+            Map<String, String> claim = shared.readPayoutClaim(me, id);
+            if (claim == null) {
+                shared.deletePayoutClaim(me, id);
+                continue;
+            }
+            boolean intentExists = shared.readPayoutIntent(me, id) != null;
+            Double now = intentExists ? null : payoutBalance(claim);
+            if (!intentExists && now == null) {
+                continue; // rail down: the claim waits for a later tick
+            }
+            double amount = parseClaimAmount(claim.get("amount"));
+            double before = parseClaimAmount(claim.get("balance-before"));
+            var verdict = com.argutus.companies.logic.CrossServerMath.payoutClaimVerdict(
+                    intentExists, before, amount, now == null ? Double.NaN : now);
+            switch (verdict) {
+                case STALE_CLAIM -> shared.deletePayoutClaim(me, id);
+                case ALREADY_PAID -> {
+                    plugin.getLogger().info("ArgutusCompanies cross-server: payout claim " + id
+                            + " already landed before the crash - settled without repaying.");
+                    shared.deletePayoutClaim(me, id);
+                }
+                case PAY_NOW -> {
+                    plugin.getLogger().info("ArgutusCompanies cross-server: recovering payout claim " + id
+                            + " (" + claim.getOrDefault("kind", "?") + ", "
+                            + CompanyManager.money(amount) + ") - paying now.");
+                    if (payPayoutIntent(claim)) {
+                        shared.deletePayoutClaim(me, id);
+                    } else {
+                        shared.releasePayoutClaim(me, id);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * The payer-side balance for an intent (citizen purse / faction
+     * treasury), or null when its rail cannot pay right now - rail
+     * down, or the target does not resolve on this server (the seam
+     * refuses the dead and the departed). A null read leaves the
+     * intent waiting UNCLAIMED, exactly as an unpaid intent waited
+     * before S2.
+     */
+    private Double payoutBalance(Map<String, String> intent) {
+        try {
+            if ("citizen-dividend".equals(intent.get("kind"))) {
+                if (!citizenRailAvailable()) {
+                    return null;
+                }
+                UUID target = UUID.fromString(intent.get("target"));
+                return npcs.citizenReceivable(target) ? npcs.citizenPurseBalance(target) : null;
+            }
+            if ("faction".equals(intent.get("kind"))) {
+                if (manager.factions() == null) {
+                    return null;
+                }
+                UUID target = UUID.fromString(intent.get("target"));
+                return manager.factions().byId(target, null) != null
+                        ? manager.factions().treasuryBalance(target) : null;
+            }
+        } catch (IllegalArgumentException | NullPointerException e) {
+            return null;
+        }
+        return null;
+    }
+
+    /** The pay leg of a claimed intent (20.6.4): citizen -> purse
+     *  seam, faction -> treasury seam. False = nothing landed; the
+     *  caller releases the claim and the money waits. */
+    private boolean payPayoutIntent(Map<String, String> intent) {
+        try {
+            double amount = Double.parseDouble(intent.getOrDefault("amount", "0"));
+            if ("citizen-dividend".equals(intent.get("kind")) && citizenRailAvailable()) {
+                return npcs.citizenPurseDeposit(UUID.fromString(intent.get("target")), amount);
+            }
+            if ("faction".equals(intent.get("kind")) && manager.factions() != null) {
+                return manager.factions().treasuryDeposit(UUID.fromString(intent.get("target")), amount);
+            }
+        } catch (IllegalArgumentException | NullPointerException e) {
+            return false;
+        }
+        return false;
+    }
+
+    private static double parseClaimAmount(String s) {
+        try {
+            return s == null ? Double.NaN : Double.parseDouble(s);
+        } catch (NumberFormatException e) {
+            return Double.NaN;
+        }
+    }
+
     private TradeResult coreBuy(MarketMath.Holder buyer, Company target, int shares, boolean machine) {
+        if (manager.crossServerDegraded()) {
+            return TradeResult.fail(com.argutus.companies.logic.CrossServerMath.DEGRADED_REFUSAL);
+        }
+        if (manager.shared() != null) {
+            return coreBuyShared(buyer, target, shares);
+        }
         MarketListing l = listings.get(target.id());
         if (l == null || !l.listed()) {
             return TradeResult.fail(target.name() + " is not listed.");
@@ -753,10 +1232,17 @@ public final class MarketManager {
         l.tradedToday().merge(buyer.key(), shares, Integer::sum);
         save();
         manager.save(); // audit LOW-8: the draw/value legs moved Vault money and company treasuries (companies.yml ledgers)
+        syncSharedPair(target, l); // section 20.6.2: the pair lands in the one book
         return TradeResult.ok(shares, q.value(), q.spreadBurned(), q.totalCost());
     }
 
     private TradeResult coreSell(MarketMath.Holder seller, Company target, int shares) {
+        if (manager.crossServerDegraded()) {
+            return TradeResult.fail(com.argutus.companies.logic.CrossServerMath.DEGRADED_REFUSAL);
+        }
+        if (manager.shared() != null) {
+            return coreSellShared(seller, target, shares);
+        }
         MarketListing l = listings.get(target.id());
         if (l == null || !l.listed()) {
             return TradeResult.fail(target.name() + " is not listed.");
@@ -806,6 +1292,173 @@ public final class MarketManager {
         l.tradedToday().merge(seller.key(), fill, Integer::sum);
         save();
         manager.save(); // audit LOW-8: the proceeds leg moved Vault money / a company treasury (companies.yml ledger)
+        syncSharedPair(target, l); // section 20.6.2: the pair lands in the one book
+        return TradeResult.ok(fill, q.value(), q.spreadBurned(), q.sellerReceives());
+    }
+
+    /**
+     * The unified-book buy (20.6.2, L2 fix): every judgment - the
+     * daily cap against the holder's trades on BOTH servers, the
+     * pool, the price, the redemption-side treasury - reads the
+     * FRESH shared records, and the write runs the journal protocol
+     * (20.6.3): both records are re-read under the canonical locks,
+     * the listing delta is re-applied onto the LOCKED listing (cap
+     * and pool re-checked there), the treasury leg is a delta on the
+     * LOCKED company record, the journal covers the gap, and the
+     * journal is deleted on commit. If the pair write refuses, the
+     * trade never happened: the external leg - always the refundable
+     * leg - is refunded whole and the refusal is the section 20.11.1
+     * voice. There is no committed-local-diverged state any more.
+     */
+    private TradeResult coreBuyShared(MarketMath.Holder buyer, Company target, int shares) {
+        var shared = manager.shared();
+        Company coF = manager.freshCompany(target.id());
+        MarketListing lF = freshListing(target.id());
+        if (coF == null) {
+            return TradeResult.fail("No such company.");
+        }
+        if (lF == null || !lF.listed()) {
+            return TradeResult.fail(target.name() + " is not listed.");
+        }
+        if (shares <= 0) {
+            return TradeResult.fail("Share count must be positive.");
+        }
+        MarketMath.Config cfg = cfg();
+        int cap = MarketMath.dailyTradeCapShares(lF.outstanding(), cfg);
+        int already = lF.tradedToday().getOrDefault(buyer.key(), 0);
+        if (already + shares > cap) {
+            return TradeResult.fail("Daily trade cap reached for this holder ("
+                    + cap + " shares/day in " + target.name() + ").");
+        }
+        if (shares > lF.poolShares()) {
+            return TradeResult.fail("Only " + lF.poolShares() + " unissued shares remain in the pool.");
+        }
+        double price = lF.lastPrice();
+        if (price <= 0) {
+            return TradeResult.fail(target.name() + " has no close price yet.");
+        }
+        MarketMath.BuyQuote q = MarketMath.buyQuote(price, shares, cfg);
+        if (balanceOf(buyer) < q.totalCost() - 1e-9) {
+            return TradeResult.fail(holderName(buyer) + " cannot afford " + CompanyManager.money(q.totalCost()) + ".");
+        }
+        if (!draw(buyer, q.totalCost())) {
+            return TradeResult.fail("The payment could not be drawn.");
+        }
+        var result = shared.transactPair(target.id(),
+                fields -> {
+                    double t = Double.parseDouble(fields.getOrDefault("treasury", "0"));
+                    fields.put("treasury", Double.toString(t + q.value()));
+                    return fields;
+                },
+                fields -> {
+                    MarketListing tmp = com.argutus.companies.logic.RecordCodec.decodeListing(fields);
+                    if (!tmp.listed()
+                            || tmp.tradedToday().getOrDefault(buyer.key(), 0) + shares > cap
+                            || shares > tmp.poolShares()) {
+                        return null; // the locked record no longer supports this trade: refuse, write nothing
+                    }
+                    tmp.addShares(buyer.key(), shares);
+                    tmp.tradedToday().merge(buyer.key(), shares, Integer::sum);
+                    // Value entering the treasury is capital, not earnings (19.5).
+                    tmp.addCapitalFlow(q.value());
+                    return com.argutus.companies.logic.RecordCodec.encodeListing(tmp);
+                },
+                q.value());
+        if (result != com.argutus.companies.store.SharedRecordStore.MutateResult.OK) {
+            pay(buyer, q.totalCost()); // the external leg is always the refundable leg (20.6.2)
+            return TradeResult.fail(com.argutus.companies.logic.CrossServerMath.CONFLICT_REFUSAL);
+        }
+        absorbPair(target.id());
+        if (buyer.type() == MarketMath.HolderType.COMPANY) {
+            // Investing is not an operating expense (19.5); for a
+            // buyback both legs land on the same listing and net to the burn.
+            noteCapitalFlow(buyer.id(), -q.totalCost());
+        }
+        save();
+        manager.save();
+        return TradeResult.ok(shares, q.value(), q.spreadBurned(), q.totalCost());
+    }
+
+    /**
+     * The unified-book sell (20.6.2, L2 fix): judged on the fresh
+     * records like the buy, and ordered so the external leg is LAST -
+     * the pair write (treasury redemption inside it, re-checked
+     * against the LOCKED treasury) commits before the seller is
+     * paid, so a refused write leaves every coin where it was.
+     */
+    private TradeResult coreSellShared(MarketMath.Holder seller, Company target, int shares) {
+        var shared = manager.shared();
+        Company coF = manager.freshCompany(target.id());
+        MarketListing lF = freshListing(target.id());
+        if (coF == null) {
+            return TradeResult.fail("No such company.");
+        }
+        if (lF == null || !lF.listed()) {
+            return TradeResult.fail(target.name() + " is not listed.");
+        }
+        if (shares <= 0) {
+            return TradeResult.fail("Share count must be positive.");
+        }
+        MarketMath.Config cfg = cfg();
+        int held = lF.sharesOf(seller.key());
+        if (held < shares) {
+            return TradeResult.fail(holderName(seller) + " holds only " + held + " free shares in "
+                    + target.name() + " (pledged shares sit in escrow and cannot be sold).");
+        }
+        int cap = MarketMath.dailyTradeCapShares(lF.outstanding(), cfg);
+        int already = lF.tradedToday().getOrDefault(seller.key(), 0);
+        if (already + shares > cap) {
+            return TradeResult.fail("Daily trade cap reached for this holder ("
+                    + cap + " shares/day in " + target.name() + ").");
+        }
+        double price = lF.lastPrice();
+        if (price <= 0) {
+            return TradeResult.fail(target.name() + " has no close price yet.");
+        }
+        int fill = MarketMath.redemptionFill(price, shares, coF.treasury(), cfg);
+        if (fill <= 0) {
+            return TradeResult.fail(target.name() + "'s treasury cannot redeem shares right now "
+                    + "(redemption floor " + CompanyManager.money(cfg.redemptionFloor()) + ").");
+        }
+        MarketMath.SellQuote q = MarketMath.sellQuote(price, fill, cfg);
+        var result = shared.transactPair(target.id(),
+                fields -> {
+                    double t = Double.parseDouble(fields.getOrDefault("treasury", "0"));
+                    if (t < q.value()) {
+                        return null; // the locked treasury cannot redeem: refuse, write nothing
+                    }
+                    fields.put("treasury", Double.toString(t - q.value()));
+                    return fields;
+                },
+                fields -> {
+                    MarketListing tmp = com.argutus.companies.logic.RecordCodec.decodeListing(fields);
+                    if (!tmp.listed()
+                            || tmp.sharesOf(seller.key()) < fill
+                            || tmp.tradedToday().getOrDefault(seller.key(), 0) + fill > cap) {
+                        return null;
+                    }
+                    tmp.addShares(seller.key(), -fill);
+                    tmp.tradedToday().merge(seller.key(), fill, Integer::sum);
+                    // A redemption is a capital flow out, never an operating loss (19.5).
+                    tmp.addCapitalFlow(-q.value());
+                    return com.argutus.companies.logic.RecordCodec.encodeListing(tmp);
+                },
+                -q.value());
+        if (result != com.argutus.companies.store.SharedRecordStore.MutateResult.OK) {
+            return TradeResult.fail(com.argutus.companies.logic.CrossServerMath.CONFLICT_REFUSAL);
+        }
+        // The treasury paid out the full value inside the pair write;
+        // the seller receives value minus the spread, and the spread
+        // is destroyed (19.6). Proceeds are garnishable (18.6).
+        pay(seller, q.sellerReceives());
+        garnishPlayerLanding(seller, q.sellerReceives());
+        absorbPair(target.id());
+        if (seller.type() == MarketMath.HolderType.COMPANY) {
+            // Divesting is not operating revenue (19.5).
+            noteCapitalFlow(seller.id(), q.sellerReceives());
+        }
+        save();
+        manager.save();
         return TradeResult.ok(fill, q.value(), q.spreadBurned(), q.sellerReceives());
     }
 
@@ -816,7 +1469,15 @@ public final class MarketManager {
         if (auth != null) {
             return auth;
         }
+        String refusal = manager.sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        manager.refreshCompany(target);
         MarketListing l = listings.get(target.id());
+        if (l != null) {
+            refreshListing(l);
+        }
         if (l == null || !l.listed()) {
             return target.name() + " is not listed.";
         }
@@ -852,7 +1513,15 @@ public final class MarketManager {
         if (auth != null) {
             return auth;
         }
+        String refusal = manager.sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        manager.refreshCompany(target);
         MarketListing l = listings.get(target.id());
+        if (l != null) {
+            refreshListing(l);
+        }
         if (l == null || !l.listed()) {
             return target.name() + " is not listed.";
         }
@@ -915,7 +1584,13 @@ public final class MarketManager {
                 || loan.borrowerType() != Loan.PartyType.COMPANY) {
             return 0;
         }
+        if (manager.crossServerDegraded()) {
+            return 0; // escrow is shared-book state: refused degraded (20.10); the percent record stands
+        }
         MarketListing l = listings.get(loan.borrowerId());
+        if (l != null) {
+            refreshListing(l);
+        }
         if (l == null || !l.listed()) {
             return 0;
         }
@@ -956,13 +1631,14 @@ public final class MarketManager {
 
     /** Cure/completion: the escrow dissolves back to its source holders, exactly (19.8). */
     public void releaseEscrow(Loan loan) {
-        if (loan == null) {
-            return;
+        if (loan == null || manager.crossServerDegraded()) {
+            return; // book state: waits out degraded mode (20.10)
         }
         MarketListing l = listings.get(loan.borrowerId());
         if (l == null) {
             return;
         }
+        refreshListing(l);
         if (!l.releaseEscrowToSources(loan.id()).isEmpty()) {
             save();
         }
@@ -970,13 +1646,14 @@ public final class MarketManager {
 
     /** Court-ordered execution: the escrow pool TRANSFERS to the creditor in this registry (19.8). */
     public int transferEscrowToCreditor(Loan loan) {
-        if (loan == null) {
+        if (loan == null || manager.crossServerDegraded()) {
             return 0;
         }
         MarketListing l = listings.get(loan.borrowerId());
         if (l == null) {
             return 0;
         }
+        refreshListing(l);
         int shares = l.transferEscrow(loan.id());
         if (shares <= 0) {
             return 0;
@@ -994,6 +1671,9 @@ public final class MarketManager {
     /** A disbanded company's registry entry dies with it (the company, its treasury and its shares are gone). */
     public void handleDisband(Company co) {
         if (listings.remove(co.id()) != null) {
+            if (listingSync() != null) {
+                listingSync().forgetListing(co.id());
+            }
             save();
         }
     }
@@ -1006,16 +1686,79 @@ public final class MarketManager {
         LocalTime upkeepTime = LocalTime.parse(plugin.getConfig().getString("upkeep-time", "04:00"));
         String today = LocalDate.now(manager.zone()).toString();
         if (now.toLocalTime().isAfter(upkeepTime) && !today.equals(store.lastCloseDate())) {
+            if (manager.shared() != null && !arbitrateUnifiedClose(today, now, upkeepTime)) {
+                return; // the other server runs (or is running) the one close
+            }
             store.setLastCloseDate(today);
             runClose();
+            if (manager.shared() != null) {
+                // Stamp + sync every closed listing, then stamp the claim DONE.
+                for (Company co : listedCompanies()) {
+                    MarketListing l = listings.get(co.id());
+                    if (l != null) {
+                        l.setLastCloseDate(today);
+                        syncSharedPair(co, l);
+                    }
+                }
+                manager.shared().completeClose(today, "listings=" + listedCompanies().size());
+            }
             save();
             manager.save();
         }
     }
 
+    /**
+     * The one close (20.7, J5): hybrid primary, vanilla standby after
+     * the grace, claim-file arbitration, first-up catch-up (this
+     * method only runs after the beat on a server whose local stamp
+     * says the close has not landed). Returns true when THIS server
+     * must run the close now. A DONE claim means the unified close
+     * already ran - the local stamp is healed and no close re-runs.
+     */
+    private boolean arbitrateUnifiedClose(String today, ZonedDateTime now, LocalTime upkeepTime) {
+        var shared = manager.shared();
+        String me = shared.serverId();
+        String primary = plugin.getConfig().getString("cross-server.close-primary-server", "hybrid");
+        long grace = plugin.getConfig().getLong("cross-server.close-standby-grace-minutes", 15);
+        boolean isPrimary = me.equalsIgnoreCase(primary);
+        String state = shared.closeState(today);
+        if ("DONE".equals(state)) {
+            store.setLastCloseDate(today);
+            return false;
+        }
+        if (!isPrimary) {
+            ZonedDateTime beat = now.toLocalDate().atTime(upkeepTime).atZone(manager.zone());
+            if (now.isBefore(beat.plusMinutes(grace)) && "NONE".equals(state)) {
+                return false; // still inside the primary's grace window
+            }
+        }
+        var result = shared.claimClose(today, System.currentTimeMillis(), grace);
+        return switch (result) {
+            case CLAIMED, STOLEN, ALREADY_MINE -> true;
+            case DONE -> {
+                store.setLastCloseDate(today);
+                yield false;
+            }
+            case CLAIMED_BY_OTHER -> false;
+        };
+    }
+
     public void runClose() {
         MarketMath.Config cfg = cfg();
         int window = cfg.earningsWindowDays();
+        if (manager.shared() != null) {
+            // The one close judges the unified book: converge the
+            // local copies on the fresh records before sampling (the
+            // minute tick's reconciliation already ran; this is the
+            // belt-and-braces pass for the runner's own beat).
+            for (Company co : listedCompanies()) {
+                manager.refreshCompany(co);
+                MarketListing l = listings.get(co.id());
+                if (l != null) {
+                    refreshListing(l);
+                }
+            }
+        }
         // 1.3.13 (quality pass): the listed set is computed ONCE for the
         // whole close. Each step below used to call listedCompanies()
         // afresh — a full scan of every company plus a name sort per
@@ -1024,6 +1767,16 @@ public final class MarketManager {
         // repricing mutate listing FIELDS only), so every step would
         // have iterated the identical list.
         List<Company> listed = listedCompanies();
+        if (manager.shared() != null) {
+            // Section 20.7: a listing already stamped with today's
+            // close date is skipped - a second runner never re-closes it.
+            String today = LocalDate.now(manager.zone()).toString();
+            listed.removeIf(co -> {
+                MarketListing l = listings.get(co.id());
+                return l != null && com.argutus.companies.logic.CrossServerMath
+                        .closeAlreadyApplied(l.lastCloseDate(), today);
+            });
+        }
         // (0) Estate settlement (audit C-6, refined by Tyler's
         // realism directive, 2026-11-27: inheritance BEFORE
         // escheat): shares of citizens the NPCs registry reports
@@ -1181,6 +1934,33 @@ public final class MarketManager {
                 continue;
             }
             if (h.type() == MarketMath.HolderType.CITIZEN) {
+                // Section 20.6.4: a citizen homed on the OTHER server is
+                // paid through a payout intent in their home server's
+                // inbox - the purse lives there, and money waits in the
+                // intent rather than evaporating.
+                var shared = manager.shared();
+                String citizenHome = l.citizenHome().get(h.id());
+                if (shared != null && citizenHome != null && !citizenHome.equals(shared.serverId())) {
+                    Map<String, String> intent = new java.util.TreeMap<>();
+                    intent.put("kind", "citizen-dividend");
+                    intent.put("target", h.id().toString());
+                    intent.put("company", co.id().toString());
+                    intent.put("amount", Double.toString(e.getValue()));
+                    intent.put("reason", "dividend");
+                    intent.put("close-date", LocalDate.now(manager.zone()).toString());
+                    // Withdraw FIRST, then write the intent (S2's
+                    // related half): an intent the treasury never
+                    // funded would pay out of thin air at the drain.
+                    // A failed write refunds the treasury in full.
+                    if (co.treasuryWithdraw(e.getValue())) {
+                        if (shared.writePayoutIntent(citizenHome, intent) != null) {
+                            paid += e.getValue();
+                        } else {
+                            co.treasuryDeposit(e.getValue());
+                        }
+                    }
+                    continue;
+                }
                 // Deposit-FIRST: the purse seam refuses the dead and the
                 // departed, and a refused dividend must stay in the
                 // treasury, never burn (19.15). The withdraw that follows
@@ -1189,6 +1969,32 @@ public final class MarketManager {
                 if (citizenRailAvailable() && npcs.citizenPurseDeposit(h.id(), e.getValue())
                         && co.treasuryWithdraw(e.getValue())) {
                     paid += e.getValue();
+                }
+                continue;
+            }
+            // Section 20.6.4: a FACTION holder whose faction record does
+            // not live on this server is paid through a payout intent
+            // in its home server's inbox (in a two-server world, the
+            // other server), never through a local treasury fiction.
+            var sharedF = manager.shared();
+            if (h.type() == MarketMath.HolderType.FACTION && sharedF != null
+                    && (manager.factions() == null || manager.factions().byId(h.id(), null) == null)) {
+                String other = "hybrid".equals(sharedF.serverId()) ? "vanilla" : "hybrid";
+                Map<String, String> intent = new java.util.TreeMap<>();
+                intent.put("kind", "faction");
+                intent.put("target", h.id().toString());
+                intent.put("company", co.id().toString());
+                intent.put("amount", Double.toString(e.getValue()));
+                intent.put("reason", "dividend");
+                intent.put("close-date", LocalDate.now(manager.zone()).toString());
+                // Withdraw first, then write - same S2 ordering as
+                // the citizen leg; a failed write refunds in full.
+                if (co.treasuryWithdraw(e.getValue())) {
+                    if (sharedF.writePayoutIntent(other, intent) != null) {
+                        paid += e.getValue();
+                    } else {
+                        co.treasuryDeposit(e.getValue());
+                    }
                 }
                 continue;
             }

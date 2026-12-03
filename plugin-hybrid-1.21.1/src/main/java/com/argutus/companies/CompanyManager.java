@@ -82,6 +82,17 @@ public final class CompanyManager {
     private CoreHook core;
     private NpcsHook npcs;
     private BankManager bank;
+    // Cross-server spine (SPEC section 20): null store = disabled (the
+    // pre-migration posture, bit-for-bit the old per-server books).
+    private com.argutus.companies.store.SharedRecordStore shared;
+    private boolean sharedDegraded;
+    // The 1.3.16 fix-wave write-through engine (20.4 rule 3): every
+    // act's save() publishes entity changes to the shared book as a
+    // three-way merge against the fresh record - never a blind
+    // overwrite from this server's cache (audit L1/L2).
+    private com.argutus.companies.store.SharedBookSync bookSync;
+    /** Structural intents already warned about as aged (log once, S11). */
+    private final Set<UUID> warnedAgedIntents = new HashSet<>();
 
     private final Map<UUID, Company> companies = new HashMap<>();
     private final Map<UUID, UUID> membership = new HashMap<>(); // player -> company id
@@ -103,6 +114,301 @@ public final class CompanyManager {
     public void setCoreHook(CoreHook core) { this.core = core; }
     public void setNpcsHook(NpcsHook npcs) { this.npcs = npcs; }
     public void setBank(BankManager bank) { this.bank = bank; }
+
+    // ---------- cross-server spine (SPEC section 20) ----------
+
+    public void setSharedStore(com.argutus.companies.store.SharedRecordStore shared, boolean degraded) {
+        this.shared = shared;
+        this.sharedDegraded = degraded;
+        if (shared == null) {
+            this.bookSync = null;
+        } else if (this.bookSync == null || this.bookSync.store() != shared) {
+            // A fresh sync engine per STORE - the degraded-flag flip
+            // on recovery re-calls this with the same store and must
+            // keep the baselines the merges are computed against.
+            this.bookSync = new com.argutus.companies.store.SharedBookSync(shared, plugin.getLogger());
+        }
+    }
+
+    /**
+     * Degraded recovery convergence (20.10): while degraded, every
+     * shared act refused, so the local copies are a stale READ VIEW
+     * and nothing legitimate is lost by converging them wholesale on
+     * the book the moment the mount returns - absorb the fresh
+     * records and re-prime the baselines before normal operation
+     * (and the first post-recovery save) resumes.
+     */
+    public void resyncAfterRecovery() {
+        if (shared == null || bookSync == null) {
+            return;
+        }
+        for (Company co : new ArrayList<>(companies.values())) {
+            var snap = shared.readFresh(
+                    com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, co.id());
+            if (snap == null) {
+                continue;
+            }
+            try {
+                co.absorbEntityFrom(
+                        com.argutus.companies.logic.RecordCodec.decodeCompany(snap.fields()));
+                bookSync.primeCompany(co.id(), snap.fields());
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        membership.clear();
+        for (Company co : companies.values()) {
+            for (UUID member : co.allMembers()) {
+                membership.put(member, co.id());
+            }
+        }
+    }
+
+    public com.argutus.companies.store.SharedRecordStore shared() { return shared; }
+    public com.argutus.companies.store.SharedBookSync bookSync() { return bookSync; }
+    public boolean crossServerEnabled() { return shared != null; }
+    public boolean crossServerDegraded() { return shared != null && (sharedDegraded || !shared.available()); }
+
+    /** J12: in degraded mode shared actions refuse - never a local fallback book. */
+    public String sharedRefusalOrNull() {
+        return crossServerDegraded() ? com.argutus.companies.logic.CrossServerMath.DEGRADED_REFUSAL : null;
+    }
+
+    /**
+     * Publish one company's entity state to the shared book (20.4
+     * rule 3, L1): a three-way merge against the fresh record under
+     * the store's lock + revision gate, via SharedBookSync. The
+     * holdings index entry for THIS server is first refreshed from
+     * the local physical slice, so claim/unclaim/HQ acts update the
+     * shared index transactionally with the act itself (20.3.1, L5).
+     * Never creates a missing record unless asked (founding and the
+     * close's catch-up pass true): a peer-dissolved company must not
+     * be resurrected by a stale local save (L7).
+     */
+    public boolean syncSharedCompany(Company co) {
+        return syncSharedCompany(co, false);
+    }
+
+    public boolean syncSharedCompany(Company co, boolean createIfAbsent) {
+        if (shared == null || bookSync == null || co == null) {
+            return false;
+        }
+        co.holdingsIndex().put(shared.serverId(),
+                new Company.HoldingsSummary(co.claims().size(), co.hqKey() != null));
+        boolean ok = bookSync.syncCompany(co.id(),
+                com.argutus.companies.logic.RecordCodec.encodeCompany(co), createIfAbsent);
+        if (ok) {
+            var snap = shared.readFresh(
+                    com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, co.id());
+            if (snap != null) {
+                co.setRevision(snap.revision());
+                co.setWriter(snap.writer());
+            }
+        }
+        return ok;
+    }
+
+    /**
+     * Refresh the live local copy of a company from the shared book
+     * before an act JUDGES it (spine rule 1): membership, treasury
+     * and standing are read from the fresh record, so an act on this
+     * server sees the peer's writes from seconds ago, not from boot
+     * (L1). Safe at act entry: every act ends in save(), so the local
+     * copy carries no unsynced changes when the next act begins.
+     */
+    public void refreshCompany(Company co) {
+        if (shared == null || co == null || crossServerDegraded()) {
+            return;
+        }
+        var snap = shared.readFresh(
+                com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, co.id());
+        if (snap == null) {
+            return;
+        }
+        try {
+            // N2: never absorb over unsynced local changes - after a
+            // double revision conflict the local copy carries state
+            // the book has not seen, and the next save() must publish
+            // it first. Mirrors MarketManager.refreshListing's guard.
+            if (bookSync.companyDirty(co.id(),
+                    com.argutus.companies.logic.RecordCodec.encodeCompany(co))) {
+                return;
+            }
+            Company fresh = com.argutus.companies.logic.RecordCodec.decodeCompany(snap.fields());
+            Set<UUID> before = co.allMembers();
+            co.absorbEntityFrom(fresh);
+            for (UUID member : before) {
+                if (!co.isMember(member)) {
+                    membership.remove(member, co.id());
+                }
+            }
+            for (UUID member : co.allMembers()) {
+                membership.put(member, co.id());
+            }
+            bookSync.primeCompany(co.id(), snap.fields());
+        } catch (IllegalArgumentException ignored) {
+        }
+    }
+
+    /** True when this server runs the company's owner cycles (20.7, J15). */
+    public boolean ownsCycle(Company co) {
+        if (shared == null || co == null) {
+            return true;
+        }
+        return com.argutus.companies.logic.CrossServerMath.ownerRunsCycle(
+                co.ownerServer(), co.foundingServer(), shared.serverId());
+    }
+
+    /**
+     * Load a company FRESH from the shared book (spine rule 1: reads
+     * that judge money, membership or standing never trust a cached
+     * copy). Returns the local copy when cross-server is disabled or
+     * no shared record exists yet.
+     */
+    public Company freshCompany(UUID companyId) {
+        if (shared == null || companyId == null) {
+            return byId(companyId);
+        }
+        var snap = shared.readFresh(com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, companyId);
+        if (snap == null) {
+            return byId(companyId);
+        }
+        try {
+            Company fresh = com.argutus.companies.logic.RecordCodec.decodeCompany(snap.fields());
+            Company local = byId(companyId);
+            if (local != null) {
+                // Physical facts live only in the local slice: re-attach.
+                fresh.claims().addAll(local.claims());
+                fresh.claimLandlords().putAll(local.claimLandlords());
+                fresh.evictionDeadlines().putAll(local.evictionDeadlines());
+                fresh.setHqKey(local.hqKey());
+                if (local.hasHome()) {
+                    fresh.setHome(local.homeWorld(), local.homeX(), local.homeY(), local.homeZ(),
+                            local.homeYaw(), local.homePitch());
+                }
+                fresh.setStorageData(local.storageData());
+            }
+            return fresh;
+        } catch (IllegalArgumentException e) {
+            return byId(companyId);
+        }
+    }
+
+    /**
+     * §71/§72 treasury seam (the reflective companyTreasuryDeposit /
+     * companyTreasuryWithdraw surface NPCs' CompaniesHook binds):
+     * with cross-server on, the move is a rule-3 transactional write
+     * on the SHARED record and the local copy mirrors the result;
+     * with it off, exactly the pre-§20 local behaviour.
+     */
+    public boolean companyTreasuryDeposit(UUID companyId, double amount) {
+        Company co = byId(companyId);
+        if (co == null || amount <= 0) {
+            return false;
+        }
+        if (shared == null) {
+            if (!co.treasuryDeposit(amount)) {
+                return false;
+            }
+            save();
+            return true;
+        }
+        if (crossServerDegraded()) {
+            return false;
+        }
+        var result = shared.mutate(com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, companyId, fields -> {
+            double t = Double.parseDouble(fields.getOrDefault("treasury", "0"));
+            fields.put("treasury", Double.toString(t + amount));
+            return fields;
+        });
+        if (result != com.argutus.companies.store.SharedRecordStore.MutateResult.OK) {
+            return false;
+        }
+        Company fresh = freshCompany(companyId);
+        if (fresh != null) {
+            co.setTreasury(fresh.treasury());
+        }
+        save();
+        return true;
+    }
+
+    public boolean companyTreasuryWithdraw(UUID companyId, double amount) {
+        Company co = byId(companyId);
+        if (co == null || amount <= 0) {
+            return false;
+        }
+        if (shared == null) {
+            if (!co.treasuryWithdraw(amount)) {
+                return false;
+            }
+            save();
+            return true;
+        }
+        if (crossServerDegraded()) {
+            return false;
+        }
+        var result = shared.mutate(com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, companyId, fields -> {
+            double t = Double.parseDouble(fields.getOrDefault("treasury", "0"));
+            if (t < amount) {
+                return null; // insufficient: refuse, write nothing
+            }
+            fields.put("treasury", Double.toString(t - amount));
+            return fields;
+        });
+        if (result != com.argutus.companies.store.SharedRecordStore.MutateResult.OK) {
+            return false;
+        }
+        Company fresh = freshCompany(companyId);
+        if (fresh != null) {
+            co.setTreasury(fresh.treasury());
+        }
+        save();
+        return true;
+    }
+
+    /** Unified-surface display name (20.8, J4): the founding tag shows
+     *  ONLY for a name another company also holds. GUI and text legs
+     *  both render names through here, so the tag can never diverge. */
+    public String displayNameOf(Company co) {
+        if (co == null) {
+            return "?";
+        }
+        List<String> names = new ArrayList<>();
+        if (shared != null) {
+            for (UUID id : shared.recordIds(com.argutus.companies.store.SharedRecordStore.Kind.COMPANY)) {
+                var snap = shared.readFresh(com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, id);
+                if (snap != null) {
+                    try {
+                        names.add(com.argutus.companies.logic.RecordCodec.decodeCompany(snap.fields()).name());
+                    } catch (IllegalArgumentException ignored) {
+                    }
+                }
+            }
+        } else {
+            companies.values().forEach(c -> names.add(c.name()));
+        }
+        boolean collides = com.argutus.companies.logic.CrossServerMath.nameCollides(co.name(), names);
+        boolean tag = plugin.getConfig().getBoolean("cross-server.name-collision-tag", true);
+        return com.argutus.companies.logic.CrossServerMath.displayName(
+                co.name(), co.foundingServer(), collides, tag);
+    }
+
+    /**
+     * Home government (20.5, J9): the company's home FACTION's live
+     * government, read fresh through the Factions hook. Null (the
+     * homeless fallbacks) when the company has no home faction, the
+     * faction is dissolved / lives on the other server (until brief
+     * 5), or Factions is absent.
+     */
+    public String homeGovernmentOf(Company co) {
+        if (co == null || co.homeFaction() == null || factions == null) {
+            return null;
+        }
+        var f = factions.byId(co.homeFaction(), null);
+        if (!com.argutus.companies.logic.CrossServerMath.homeResolves(co.homeFaction(), f != null)) {
+            return null;
+        }
+        return f.governmentId();
+    }
     public BankManager bank() { return bank; }
     public FactionsHook factions() { return factions; }
     public CoreHook core() { return core; }
@@ -151,6 +457,9 @@ public final class CompanyManager {
      * false ⇒ nothing moved.
      */
     public boolean stateLevy(UUID companyId, String governmentId, double amount) {
+        if (crossServerDegraded()) {
+            return false; // a levy moves the shared treasury: refused degraded (20.10)
+        }
         Company co = byId(companyId);
         if (co == null || !DonationMath.levyAllowed(governmentId, co.treasury(), amount)) {
             return false;
@@ -170,11 +479,24 @@ public final class CompanyManager {
     public void load() {
         companies.clear();
         membership.clear();
-        for (Company co : store.loadCompanies()) {
-            companies.put(co.id(), co);
-            for (UUID member : co.allMembers()) {
-                membership.put(member, co.id());
+        List<Company> localEntities = store.loadCompanies();
+        if (shared != null && shared.available()) {
+            // The shared book is the entity book (20.3): the local
+            // entities serve ONLY as the physical-slice fallback for
+            // records the migration has not sliced yet. A local-only
+            // entity is NOT loaded - on the unified book it is a
+            // company the peer dissolved (L7).
+            loadShared(localEntities);
+        } else {
+            for (Company co : localEntities) {
+                companies.put(co.id(), co);
+                for (UUID member : co.allMembers()) {
+                    membership.put(member, co.id());
+                }
             }
+            // shared != null but unavailable = a degraded boot (20.10):
+            // the local file is the read view only; acts refuse and
+            // save() writes no entity book until the mount recovers.
         }
         contracts.clear();
         for (Contract ct : store.loadContracts()) {
@@ -185,8 +507,512 @@ public final class CompanyManager {
     }
 
     public void save() {
-        store.saveCompanies(new ArrayList<>(companies.values()));
+        if (shared == null) {
+            store.saveCompanies(new ArrayList<>(companies.values()));
+            store.saveContracts(new ArrayList<>(contracts.values()));
+            return;
+        }
+        // Section 20 (1.3.16 fix wave, L1/L4/L7): with the spine on,
+        // the shared book is the ONLY entity book. Local persistence
+        // is the per-server meta + the physical slices + the contract
+        // board - companies.yml never carries entities again, so no
+        // degraded window can fork a private book (J12) and no boot
+        // can resurrect a peer-dissolved company from a stale file.
+        store.saveMetaOnly();
+        saveLocalSlices();
         store.saveContracts(new ArrayList<>(contracts.values()));
+        if (!crossServerDegraded()) {
+            for (Company co : new ArrayList<>(companies.values())) {
+                syncSharedCompany(co);
+            }
+        }
+    }
+
+    /**
+     * Section 20 boot: the SHARED records are the entity book. Each
+     * shared company becomes the local copy; this server's physical
+     * slice from companies-local.yml re-attaches to it. The boot log
+     * prints the shared-record census (20.8.5).
+     */
+    private void loadShared(List<Company> localEntities) {
+        Map<UUID, Company> localById = new HashMap<>();
+        for (Company co : localEntities) {
+            localById.put(co.id(), co);
+        }
+        Map<UUID, Map<String, String>> slices = loadLocalSlices();
+        int loaded = 0;
+        for (UUID id : shared.recordIds(com.argutus.companies.store.SharedRecordStore.Kind.COMPANY)) {
+            var snap = shared.readFresh(com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, id);
+            if (snap == null) {
+                continue;
+            }
+            try {
+                Company fresh = com.argutus.companies.logic.RecordCodec.decodeCompany(snap.fields());
+                Map<String, String> slice = slices.get(id);
+                if (slice != null) {
+                    com.argutus.companies.logic.RecordCodec.applyLocalSlice(fresh, slice);
+                } else {
+                    Company local = localById.get(id);
+                    if (local != null) {
+                        fresh.claims().addAll(local.claims());
+                        fresh.claimLandlords().putAll(local.claimLandlords());
+                        fresh.evictionDeadlines().putAll(local.evictionDeadlines());
+                        fresh.setHqKey(local.hqKey());
+                        if (local.hasHome()) {
+                            fresh.setHome(local.homeWorld(), local.homeX(), local.homeY(), local.homeZ(),
+                                    local.homeYaw(), local.homePitch());
+                        }
+                        fresh.setStorageData(local.storageData());
+                    }
+                }
+                companies.put(id, fresh);
+                if (bookSync != null) {
+                    bookSync.primeCompany(id, snap.fields());
+                }
+                loaded++;
+            } catch (IllegalArgumentException e) {
+                plugin.getLogger().warning("ArgutusCompanies cross-server: skipping malformed shared company " + id);
+            }
+        }
+        membership.clear();
+        for (Company co : companies.values()) {
+            for (UUID member : co.allMembers()) {
+                membership.put(member, co.id());
+            }
+        }
+        plugin.getLogger().info("ArgutusCompanies cross-server: loaded " + loaded
+                + " shared company record(s) from " + shared.root());
+    }
+
+    private Map<UUID, Map<String, String>> loadLocalSlices() {
+        Map<UUID, Map<String, String>> out = new HashMap<>();
+        java.io.File file = new java.io.File(plugin.getDataFolder(), "companies-local.yml");
+        if (!file.exists()) {
+            return out;
+        }
+        org.bukkit.configuration.file.YamlConfiguration yml =
+                org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(file);
+        org.bukkit.configuration.ConfigurationSection sec = yml.getConfigurationSection("companies");
+        if (sec == null) {
+            return out;
+        }
+        for (String key : sec.getKeys(false)) {
+            org.bukkit.configuration.ConfigurationSection c = sec.getConfigurationSection(key);
+            if (c == null) {
+                continue;
+            }
+            Map<String, String> slice = new HashMap<>();
+            // Deep keys, flattened back to the codec's dotted shape:
+            // the writers (migration tool, saveLocalSlices) set paths
+            // like home.world through the YAML path separator, so a
+            // shallow read hands back a section object instead of the
+            // value and the home point is silently lost (found by the
+            // 1.3.16 fix wave's round-trip check).
+            for (String k : c.getKeys(true)) {
+                if (c.isConfigurationSection(k)) {
+                    continue;
+                }
+                slice.put(k, c.getString(k, ""));
+            }
+            slice.put("id", key);
+            try {
+                out.put(UUID.fromString(key), slice);
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        return out;
+    }
+
+    /** Write this server's physical slices (20.3): the mirror of loadLocalSlices. */
+    private void saveLocalSlices() {
+        org.bukkit.configuration.file.YamlConfiguration yml =
+                new org.bukkit.configuration.file.YamlConfiguration();
+        for (Company co : companies.values()) {
+            Map<String, String> slice = com.argutus.companies.logic.RecordCodec.encodeLocalSlice(co);
+            String base = "companies." + co.id() + ".";
+            for (Map.Entry<String, String> e : slice.entrySet()) {
+                if (!e.getKey().equals("id")) {
+                    yml.set(base + e.getKey(), e.getValue());
+                }
+            }
+        }
+        try {
+            CompanyStore.saveAtomic(new java.io.File(plugin.getDataFolder(), "companies-local.yml"), yml);
+        } catch (java.io.IOException e) {
+            plugin.getLogger().warning("ArgutusCompanies: failed to save companies-local.yml: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Reconciliation (20.10, L7), run on the minute tick: the local
+     * registry converges on the shared book. Companies founded on
+     * the peer appear; companies whose state changed absorb the
+     * fresh record (unless this server holds unsynced changes, which
+     * the next save() publishes first); companies GONE from the book
+     * - dissolved on the peer - are removed locally, so a ghost is
+     * neither visible nor operable here.
+     */
+    public void refreshSharedBooks() {
+        if (shared == null || bookSync == null || crossServerDegraded()) {
+            return;
+        }
+        Set<UUID> bookIds = bookSync.sharedCompanyIds();
+        Map<UUID, Map<String, String>> slices = null;
+        for (UUID id : bookIds) {
+            var snap = shared.readFresh(
+                    com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, id);
+            if (snap == null) {
+                continue;
+            }
+            Company local = companies.get(id);
+            try {
+                if (local == null) {
+                    Company fresh = com.argutus.companies.logic.RecordCodec.decodeCompany(snap.fields());
+                    if (slices == null) {
+                        slices = loadLocalSlices();
+                    }
+                    Map<String, String> slice = slices.get(id);
+                    if (slice != null) {
+                        com.argutus.companies.logic.RecordCodec.applyLocalSlice(fresh, slice);
+                    }
+                    companies.put(id, fresh);
+                    bookSync.primeCompany(id, snap.fields());
+                    plugin.getLogger().info("ArgutusCompanies cross-server: picked up company "
+                            + fresh.name() + " (" + id + ") from the shared book.");
+                } else if (!bookSync.companyDirty(id,
+                        com.argutus.companies.logic.RecordCodec.encodeCompany(local))) {
+                    local.absorbEntityFrom(
+                            com.argutus.companies.logic.RecordCodec.decodeCompany(snap.fields()));
+                    bookSync.primeCompany(id, snap.fields());
+                }
+            } catch (IllegalArgumentException e) {
+                plugin.getLogger().warning("ArgutusCompanies cross-server: skipping malformed shared company " + id);
+            }
+        }
+        for (UUID id : new ArrayList<>(companies.keySet())) {
+            if (bookIds.contains(id)) {
+                continue;
+            }
+            Company gone = companies.remove(id);
+            if (gone == null) {
+                continue;
+            }
+            for (UUID member : gone.allMembers()) {
+                membership.remove(member, id);
+            }
+            bookSync.forgetCompany(id);
+            if (plugin.market() != null) {
+                plugin.market().handleDisband(gone); // the local listing ghost dies with it
+            }
+            plugin.getLogger().info("ArgutusCompanies cross-server: company " + gone.name()
+                    + " (" + id + ") is gone from the shared book (dissolved on the peer)"
+                    + " - removed locally.");
+        }
+        membership.clear();
+        for (Company co : companies.values()) {
+            for (UUID member : co.allMembers()) {
+                membership.put(member, co.id());
+            }
+        }
+    }
+
+    /** The shared membership index (20.4.1): which company (if any) a
+     *  player belongs to, judged against the SHARED records - a
+     *  membership written by the other server counts here. */
+    public Company sharedCompanyOf(UUID player) {
+        if (shared == null || player == null) {
+            return null;
+        }
+        for (UUID id : shared.recordIds(com.argutus.companies.store.SharedRecordStore.Kind.COMPANY)) {
+            var snap = shared.readFresh(com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, id);
+            if (snap == null) {
+                continue;
+            }
+            try {
+                Company co = com.argutus.companies.logic.RecordCodec.decodeCompany(snap.fields());
+                if (co.isMember(player)) {
+                    return co;
+                }
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        return null;
+    }
+
+    /** Register a founding in the shared book (20.4): this server is
+     *  founding + owner until an HQ lands elsewhere; home faction is
+     *  the faction owning the territory the founder stands in (20.5). */
+    public void registerSharedFounding(Company co, Location founderLocation) {
+        if (shared == null) {
+            return;
+        }
+        co.setFoundingServer(shared.serverId());
+        co.setOwnerServer(shared.serverId());
+        co.setRevision(1);
+        co.setWriter(shared.serverId());
+        if (founderLocation != null && factions != null) {
+            FactionsHook.FactionInfo home = factions.claimOwnerAt(founderLocation, null);
+            if (home != null) {
+                co.setHomeFaction(home.id());
+            }
+        }
+        if (!co.claims().isEmpty() || co.hqKey() != null) {
+            co.holdingsIndex().put(shared.serverId(),
+                    new Company.HoldingsSummary(co.claims().size(), co.hqKey() != null));
+        }
+        shared.create(com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, co.id(),
+                com.argutus.companies.logic.RecordCodec.encodeCompany(co));
+        if (bookSync != null) {
+            var snap = shared.readFresh(
+                    com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, co.id());
+            if (snap != null) {
+                bookSync.primeCompany(co.id(), snap.fields());
+            }
+        }
+    }
+
+    /**
+     * The structural gate (20.4): a structural act on a company owned
+     * by the OTHER server is not refused - it is filed as a
+     * structural intent and the owner executes it on its minute
+     * tick. Returns the message to show the actor, or null when the
+     * act may proceed directly here.
+     */
+    public String structuralGate(Player actor, Company co, String act) {
+        return structuralGate(actor, co, act, Map.of());
+    }
+
+    /**
+     * The gate with intent extras (1.3.16 fix wave, L5): dissolution
+     * paths that are not the CEO's own disband (debt buyout, admin)
+     * file with a {@code via} marker so the owner's drain executes
+     * the dissolution directly instead of re-running the CEO gate;
+     * HQ moves file with the landing server + home-faction candidate
+     * the transfer needs. Extras override the standard intent keys.
+     */
+    public String structuralGate(Player actor, Company co, String act, Map<String, String> extra) {
+        if (shared == null || co == null) {
+            return null;
+        }
+        if (crossServerDegraded()) {
+            return com.argutus.companies.logic.CrossServerMath.DEGRADED_REFUSAL;
+        }
+        Company fresh = freshCompany(co.id());
+        String owner = fresh != null && fresh.ownerServer() != null && !fresh.ownerServer().isEmpty()
+                ? fresh.ownerServer() : shared.serverId();
+        if (owner.equals(shared.serverId())
+                || com.argutus.companies.logic.CrossServerMath.writeClass(act)
+                        != com.argutus.companies.logic.CrossServerMath.WriteClass.STRUCTURAL) {
+            return null;
+        }
+        Map<String, String> intent = new java.util.TreeMap<>();
+        intent.put("act", act);
+        intent.put("company", co.id().toString());
+        intent.put("actor", actor == null ? "" : actor.getUniqueId().toString());
+        intent.put("actor-name", actor == null ? "console" : actor.getName());
+        intent.put("owner-server", owner);
+        if (extra != null) {
+            intent.putAll(extra);
+        }
+        if (shared.writeStructuralIntent(intent) == null) {
+            return com.argutus.companies.logic.CrossServerMath.DEGRADED_REFUSAL;
+        }
+        return "Filed - executes on " + owner + " within a minute.";
+    }
+
+    /** Owner-side drain of structural intents (20.4), run on the
+     *  minute tick. An intent for a company that no longer exists
+     *  resolves as a reported no-op; intents past the max age are
+     *  reported to admins in the log, never silently dropped. */
+    public void drainStructuralIntents() {
+        if (shared == null) {
+            return;
+        }
+        long maxAgeMs = plugin.getConfig().getLong("cross-server.structural-intent-max-age-hours", 72) * 3_600_000L;
+        for (UUID intentId : shared.structuralIntentIds()) {
+            Map<String, String> intent = shared.readStructuralIntent(intentId);
+            if (intent == null) {
+                continue;
+            }
+            long filedAt = 0;
+            try {
+                filedAt = Long.parseLong(intent.getOrDefault("filed-at", "0"));
+            } catch (NumberFormatException ignored) {
+            }
+            if (filedAt > 0 && System.currentTimeMillis() - filedAt > maxAgeMs
+                    && warnedAgedIntents.add(intentId)) {
+                plugin.getLogger().warning("ArgutusCompanies cross-server: structural intent " + intentId
+                        + " (" + intent.get("act") + " on " + intent.get("company")
+                        + ") is past the max age and still pending.");
+            }
+            UUID companyId;
+            try {
+                companyId = UUID.fromString(intent.getOrDefault("company", ""));
+            } catch (IllegalArgumentException e) {
+                shared.deleteStructuralIntent(intentId);
+                continue;
+            }
+            Company local = byId(companyId);
+            if (local == null && shared.readFresh(
+                    com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, companyId) == null) {
+                plugin.getLogger().info("ArgutusCompanies cross-server: structural intent " + intentId
+                        + " resolved as a no-op - company " + companyId + " no longer exists.");
+                shared.deleteStructuralIntent(intentId);
+                continue;
+            }
+            if (local == null) {
+                continue; // not loaded here; the owner's copy will drain it
+            }
+            Company fresh = freshCompany(companyId);
+            String owner = fresh != null && fresh.ownerServer() != null && !fresh.ownerServer().isEmpty()
+                    ? fresh.ownerServer() : shared.serverId();
+            if (!owner.equals(shared.serverId())) {
+                continue; // not ours to execute
+            }
+            String act = intent.getOrDefault("act", "");
+            String via = intent.getOrDefault("via", "");
+            // The HQ-move transfer is a pure record write the OLD
+            // owner executes (20.4, J2): no actor needs to be online.
+            if (act.equals("hq-move")) {
+                if (executeHqMoveIntent(intent, local)) {
+                    shared.deleteStructuralIntent(intentId);
+                }
+                continue;
+            }
+            Player actor = null;
+            try {
+                actor = Bukkit.getPlayer(UUID.fromString(intent.getOrDefault("actor", "")));
+            } catch (IllegalArgumentException ignored) {
+            }
+            // Dissolutions filed by the debt-buyout and admin paths
+            // were already authorized by those paths' own gates (and
+            // the buyout's money already settled): the drain executes
+            // the dissolution directly, actor or no actor (L5).
+            boolean actorlessDisband = act.equals("disband")
+                    && (via.equals("admin") || via.equals("debt-buyout"));
+            if (actor == null && !actorlessDisband) {
+                continue; // execution runs through the manager path with its actor gates; waits for the actor
+            }
+            String error = null;
+            boolean handled = true;
+            if (act.equals("disband")) {
+                if (actorlessDisband) {
+                    disbandCompany(local, via.equals("admin")
+                            ? "disbanded by an admin" : "debt bought out (filed dissolution)",
+                            intent.getOrDefault("actor-name", "console"));
+                } else {
+                    error = disbandByCeo(actor, local);
+                }
+            } else if (act.equals("delist") && plugin.market() != null) {
+                error = plugin.market().delistCompany(actor, local);
+            } else if (act.equals("list") && plugin.market() != null) {
+                error = plugin.market().listCompany(actor, local);
+            } else if (act.equals("nationalize")) {
+                error = nationalize(actor, local);
+            } else if (act.equals("collectivize")) {
+                error = collectivizeCall(actor, local);
+            } else {
+                handled = false; // an act this build cannot execute stays filed, never dropped
+            }
+            if (handled && error == null) {
+                shared.deleteStructuralIntent(intentId);
+                if (actor != null) {
+                    msg(actor, "Your filed " + act + " for " + local.name() + " has executed on this server.");
+                }
+            }
+        }
+    }
+
+    /**
+     * Execute a filed HQ move (20.4/20.5, J2/J9): the old owner
+     * rewrites owner-server to the server the anchor landed on, and
+     * re-homes the company when the intent's HQ faction differs from
+     * the current home faction (re-incorporation only). A pure
+     * record write under the spine's lock + revision gate.
+     */
+    private boolean executeHqMoveIntent(Map<String, String> intent, Company local) {
+        String newOwner = intent.getOrDefault("hq-server", "");
+        if (newOwner.isEmpty()) {
+            return true; // malformed intent: resolve as a no-op rather than spin forever
+        }
+        UUID newHome = null;
+        try {
+            String hf = intent.getOrDefault("home-faction", "");
+            if (!hf.isEmpty()) {
+                newHome = UUID.fromString(hf);
+            }
+        } catch (IllegalArgumentException ignored) {
+        }
+        final UUID homeFinal = newHome;
+        var result = shared.mutate(
+                com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, local.id(), fields -> {
+                    fields.put("owner-server", newOwner);
+                    UUID currentHome = null;
+                    try {
+                        String cur = fields.getOrDefault("home-faction", "");
+                        if (!cur.isEmpty()) {
+                            currentHome = UUID.fromString(cur);
+                        }
+                    } catch (IllegalArgumentException ignored) {
+                    }
+                    if (homeFinal != null
+                            && com.argutus.companies.logic.CrossServerMath.hqMoveRehomes(currentHome, homeFinal)) {
+                        fields.put("home-faction", homeFinal.toString());
+                    }
+                    return fields;
+                });
+        if (result != com.argutus.companies.store.SharedRecordStore.MutateResult.OK) {
+            return false;
+        }
+        refreshCompany(local);
+        plugin.getLogger().info("ArgutusCompanies cross-server: HQ move executed for " + local.name()
+                + " - ownership transferred to " + newOwner + " (J2).");
+        return true;
+    }
+
+    /**
+     * File an HQ-move intent for the old owner when this server's
+     * physical act landed the company's HQ anchor here while the
+     * record's owner is the peer (J2: the owner executes the
+     * transfer). Used by the first-claim path, whose anchor cannot
+     * wait for the transfer the way an explicit HQ move can.
+     */
+    private void fileHqMoveIfOwnerElsewhere(Company co, UUID hqLandlordId) {
+        if (shared == null || crossServerDegraded()) {
+            return;
+        }
+        Company fresh = freshCompany(co.id());
+        String owner = fresh != null && fresh.ownerServer() != null && !fresh.ownerServer().isEmpty()
+                ? fresh.ownerServer() : shared.serverId();
+        if (owner.equals(shared.serverId())) {
+            return;
+        }
+        Map<String, String> intent = new java.util.TreeMap<>();
+        intent.put("act", "hq-move");
+        intent.put("company", co.id().toString());
+        intent.put("actor", "");
+        intent.put("actor-name", "hq-anchor");
+        intent.put("owner-server", owner);
+        intent.put("hq-server", shared.serverId());
+        if (hqLandlordId != null) {
+            intent.put("home-faction", hqLandlordId.toString());
+        }
+        shared.writeStructuralIntent(intent);
+    }
+
+    /** Pending structural intents (20.10: the queue is visible). */
+    public List<Map<String, String>> pendingStructuralIntents() {
+        List<Map<String, String>> out = new ArrayList<>();
+        if (shared == null) {
+            return out;
+        }
+        for (UUID id : shared.structuralIntentIds()) {
+            Map<String, String> intent = shared.readStructuralIntent(id);
+            if (intent != null) {
+                out.add(intent);
+            }
+        }
+        return out;
     }
 
     // ---------- lookups ----------
@@ -208,6 +1034,39 @@ public final class CompanyManager {
             }
         }
         return null;
+    }
+
+    /**
+     * Every company a typed name could mean (20.8, J4): a bare name
+     * matching two companies is ambiguous and resolution REFUSES,
+     * listing both. A trailing [Hybrid]/[Vanilla] tag, or a UUID
+     * (full or 8-char prefix), always resolves exactly.
+     */
+    public List<Company> nameMatches(String name) {
+        List<Company> out = new ArrayList<>();
+        if (name == null || name.isBlank()) {
+            return out;
+        }
+        String typed = name.trim();
+        String tag = null;
+        java.util.regex.Matcher tm = java.util.regex.Pattern
+                .compile("(?i)^(.*)\\s+\\[(hybrid|vanilla)]$").matcher(typed);
+        if (tm.matches()) {
+            typed = tm.group(1).trim();
+            tag = tm.group(2).toLowerCase(java.util.Locale.ROOT);
+        }
+        for (Company co : companies.values()) {
+            if (tag != null && !tag.equalsIgnoreCase(co.foundingServer() == null ? "" : co.foundingServer())) {
+                continue;
+            }
+            boolean uuidish = typed.length() >= 8 && typed.chars()
+                    .allMatch(ch -> Character.digit(ch, 16) >= 0 || ch == '-');
+            if (co.name().equalsIgnoreCase(typed)
+                    || (uuidish && co.id().toString().startsWith(typed.toLowerCase(java.util.Locale.ROOT)))) {
+                out.add(co);
+            }
+        }
+        return out;
     }
 
     public Company companyOf(UUID player) {
@@ -354,6 +1213,10 @@ public final class CompanyManager {
     // ---------- founding / membership (SPEC section 1) ----------
 
     public String createCompany(Player founder, String name) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal; // founding writes the shared book: refused degraded (20.10, L4)
+        }
         if (companyOf(founder.getUniqueId()) != null) {
             return "You already belong to a company. Leave it first.";
         }
@@ -365,6 +1228,12 @@ public final class CompanyManager {
         if (byName(trimmed) != null) {
             return "A company with that name already exists.";
         }
+        if (sharedCompanyOf(founder.getUniqueId()) != null) {
+            // Section 20.4.1: the one-company rule is judged against the
+            // SHARED records - and BEFORE the fee is charged, so a
+            // refused founding never takes money it cannot refund.
+            return "You already belong to a company (on the unified book). Leave it first.";
+        }
         double cost = plugin.getConfig().getDouble("company.founding-cost", 250);
         if (cost > 0 && !withdraw(founder.getUniqueId(), cost)) {
             return "Founding a company costs " + money(cost) + " - you cannot afford it.";
@@ -372,6 +1241,7 @@ public final class CompanyManager {
         Company co = new Company(UUID.randomUUID(), trimmed, founder.getUniqueId(), System.currentTimeMillis());
         companies.put(co.id(), co);
         membership.put(founder.getUniqueId(), co.id());
+        registerSharedFounding(co, founder.getLocation());
         save();
         CompanyEvents.founded(plugin, co, founder.getName());
         return null;
@@ -379,6 +1249,10 @@ public final class CompanyManager {
 
     /** Admin/RCON founding for an offline or console-driven flow (no cost, no founder Player needed). */
     public String createCompanyOffline(UUID founder, String name) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
         if (companyOf(founder) != null) {
             return playerName(founder) + " already belongs to a company.";
         }
@@ -390,9 +1264,13 @@ public final class CompanyManager {
         if (byName(trimmed) != null) {
             return "A company with that name already exists.";
         }
+        if (sharedCompanyOf(founder) != null) {
+            return playerName(founder) + " already belongs to a company (on the unified book).";
+        }
         Company co = new Company(UUID.randomUUID(), trimmed, founder, System.currentTimeMillis());
         companies.put(co.id(), co);
         membership.put(founder, co.id());
+        registerSharedFounding(co, null);
         save();
         CompanyEvents.founded(plugin, co, playerName(founder));
         return null;
@@ -424,8 +1302,36 @@ public final class CompanyManager {
             plugin.market().handleDisband(co); // the equity registry entry dies with the company (19.2)
         }
         companies.remove(co.id());
+        if (shared != null) {
+            // Dissolution is structural and executes on the owner: the
+            // shared records die with the company (20.4).
+            shared.delete(com.argutus.companies.store.SharedRecordStore.Kind.LISTING, co.id());
+            shared.delete(com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, co.id());
+            if (bookSync != null) {
+                bookSync.forgetCompany(co.id());
+            }
+        }
         save();
         CompanyEvents.dissolved(plugin, co, actorName, how);
+    }
+
+    /**
+     * Admin dissolution (1.3.16 fix wave, L5): the admin path is a
+     * structural act like every other dissolution - on a company
+     * owned by the other server it FILES (via=admin, so the owner's
+     * drain executes it directly, console actors included) instead
+     * of dissolving a cached local copy the peer would resurrect.
+     */
+    public String disbandByAdmin(Player actor, Company co, String actorName) {
+        Map<String, String> extra = new java.util.TreeMap<>();
+        extra.put("via", "admin");
+        extra.put("actor-name", actorName == null ? "console" : actorName);
+        String gate = structuralGate(actor, co, "disband", extra);
+        if (gate != null) {
+            return gate;
+        }
+        disbandCompany(co, "disbanded by an admin", actorName == null ? "console" : actorName);
+        return null;
     }
 
     /**
@@ -438,8 +1344,13 @@ public final class CompanyManager {
      * paths. Returns an error string, or null once disbanded.
      */
     public String disbandByCeo(Player actor, Company co) {
+        refreshCompany(co);
         if (co.roleOf(actor.getUniqueId()) != Role.CEO) {
             return "Only the CEO can disband the company.";
+        }
+        String gate = structuralGate(actor, co, "disband");
+        if (gate != null) {
+            return gate;
         }
         disbandCompany(co, "disbanded by its CEO", actor.getName());
         return null;
@@ -450,12 +1361,22 @@ public final class CompanyManager {
     }
 
     public String invite(Player inviter, Company co, Player target) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(co);
         Role role = co.roleOf(inviter.getUniqueId());
         if (role == null || !role.atLeast(Role.BOARD)) {
             return "Only the CEO and board can hire.";
         }
         if (companyOf(target.getUniqueId()) != null) {
             return target.getName() + " already belongs to a company.";
+        }
+        if (sharedCompanyOf(target.getUniqueId()) != null) {
+            // 20.4.1: the one-company rule is judged against the SHARED
+            // records - a membership written by the other server counts.
+            return target.getName() + " already belongs to a company (on the unified book).";
         }
         Long cooldown = co.rejoinCooldowns().get(target.getUniqueId());
         if (cooldown != null && cooldown > System.currentTimeMillis()) {
@@ -467,6 +1388,10 @@ public final class CompanyManager {
     }
 
     public String acceptInvite(Player player) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
         Invite invite = invites.remove(player.getUniqueId());
         if (invite == null || invite.expires < System.currentTimeMillis()) {
             return "You have no pending company invite.";
@@ -475,8 +1400,21 @@ public final class CompanyManager {
         if (co == null) {
             return "That company no longer exists.";
         }
+        refreshCompany(co);
         if (companyOf(player.getUniqueId()) != null) {
             return "You already belong to a company.";
+        }
+        Company sharedCo = sharedCompanyOf(player.getUniqueId());
+        if (sharedCo != null && !sharedCo.id().equals(co.id())) {
+            // 20.4.1 (L1): hired on the other server since this server
+            // last reconciled - the shared book wins the judgment.
+            return "You already belong to a company (on the unified book). Leave it first.";
+        }
+        if (sharedCo != null) {
+            // Already a member of THIS company on the book (hired from
+            // the other server): mirror it locally and be done.
+            membership.put(player.getUniqueId(), co.id());
+            return "You are already a member of " + co.name() + " (joined on the other server).";
         }
         co.employees().put(player.getUniqueId(), System.currentTimeMillis());
         membership.put(player.getUniqueId(), co.id());
@@ -486,6 +1424,10 @@ public final class CompanyManager {
     }
 
     public String leave(Player player) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
         Company co = companyOf(player.getUniqueId());
         if (co == null) {
             return "You do not belong to a company.";
@@ -524,6 +1466,11 @@ public final class CompanyManager {
      * management path at all, and the record is the whole state).
      */
     public String fire(Player actor, Company co, UUID targetId) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(co);
         Role role = co.roleOf(actor.getUniqueId());
         if (role == null || !role.atLeast(Role.BOARD)) {
             return "Only the CEO and board can fire.";
@@ -555,6 +1502,11 @@ public final class CompanyManager {
 
     /** Appoint to the board by record (1.3.10, audit L2) — see fire's note. */
     public String boardAdd(Player actor, Company co, UUID targetId) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(co);
         if (co.roleOf(actor.getUniqueId()) != Role.CEO) {
             return "Only the CEO appoints the board.";
         }
@@ -578,6 +1530,11 @@ public final class CompanyManager {
 
     /** Remove from the board by record (1.3.10, audit L2) — see fire's note. */
     public String boardRemove(Player actor, Company co, UUID targetId) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(co);
         if (co.roleOf(actor.getUniqueId()) != Role.CEO) {
             return "Only the CEO can remove board members.";
         }
@@ -593,6 +1550,10 @@ public final class CompanyManager {
     // ---------- treasury moves ----------
 
     public String depositToTreasury(Player player, Company co, double amount) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal; // before the wallet is touched (20.10)
+        }
         if (!withdraw(player.getUniqueId(), amount)) {
             return "You cannot afford " + money(amount) + ".";
         }
@@ -605,6 +1566,11 @@ public final class CompanyManager {
     }
 
     public String withdrawFromTreasury(Player player, Company co, double amount) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(co);
         Role role = co.roleOf(player.getUniqueId());
         if (role == null || !role.atLeast(Role.BOARD)) {
             return "Only the CEO and board can withdraw from the treasury.";
@@ -623,6 +1589,7 @@ public final class CompanyManager {
     // ---------- land & tenancy (SPEC sections 2, 3) ----------
 
     public String claim(Player player, Company co) {
+        refreshCompany(co);
         Role role = co.roleOf(player.getUniqueId());
         if (role == null || !role.atLeast(Role.BOARD)) {
             return "Only the CEO and board can claim land.";
@@ -671,6 +1638,12 @@ public final class CompanyManager {
         if (landlord != null && co.vassalOf() != null && co.vassalOf().equals(landlordId)) {
             cost *= climateOf(landlordGov).claimCostFactor(); // Feudal land grant for vassals
         }
+        if (cost > 0 && crossServerDegraded()) {
+            // The claim itself is local-physical (20.4) and may run
+            // degraded - but its price is a charge on the SHARED
+            // treasury, and that charge is refused degraded (20.10).
+            return com.argutus.companies.logic.CrossServerMath.DEGRADED_REFUSAL;
+        }
         if (cost > 0 && !co.treasuryWithdraw(cost)) {
             return "The treasury cannot cover the claim cost (" + money(cost) + ").";
         }
@@ -688,6 +1661,11 @@ public final class CompanyManager {
             announce(co, "Claimed a new chunk of company land (" + co.claims().size() + " total).");
         }
         save();
+        if (isFirstClaim) {
+            // J2: the anchor landed HERE - if the record's owner is
+            // the peer, file the transfer for the old owner to execute.
+            fileHqMoveIfOwnerElsewhere(co, landlordId);
+        }
         return null;
     }
 
@@ -717,6 +1695,15 @@ public final class CompanyManager {
     }
 
     public String setHq(Player player, Company co) {
+        // N1: an HQ move is a shared-record act (J2/J9 re-home) - in
+        // degraded mode it refuses like its sibling acts instead of
+        // landing on the local copy and being silently converged
+        // away by resyncAfterRecovery.
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(co);
         if (co.roleOf(player.getUniqueId()) != Role.CEO) {
             return "Only the CEO can move the HQ (re-incorporating is a CEO decision).";
         }
@@ -733,9 +1720,36 @@ public final class CompanyManager {
                         + "may sit in its territory.";
             }
         }
+        if (shared != null) {
+            // J2 (20.4): an HQ move is structural - the transfer is a
+            // write the OLD owner executes before the anchor lands.
+            // Owned by the peer: file it (with the re-homing
+            // candidate) and land nothing yet.
+            Company fresh = freshCompany(co.id());
+            String owner = fresh != null && fresh.ownerServer() != null && !fresh.ownerServer().isEmpty()
+                    ? fresh.ownerServer() : shared.serverId();
+            if (!owner.equals(shared.serverId())) {
+                Map<String, String> extra = new java.util.TreeMap<>();
+                extra.put("hq-server", shared.serverId());
+                if (landlordId != null) {
+                    extra.put("home-faction", landlordId.toString());
+                }
+                String gate = structuralGate(player, co, "hq-move", extra);
+                if (gate != null) {
+                    return gate;
+                }
+            }
+        }
         co.setHqKey(key);
         Location loc = player.getLocation();
         co.setHome(loc.getWorld().getName(), loc.getX(), loc.getY(), loc.getZ(), loc.getYaw(), loc.getPitch());
+        if (shared != null
+                && com.argutus.companies.logic.CrossServerMath.hqMoveRehomes(co.homeFaction(), landlordId)) {
+            // J9 (20.5): re-incorporation - an HQ move into a DIFFERENT
+            // faction's territory rewrites the home faction. Same
+            // faction and wilderness moves never do.
+            co.setHomeFaction(landlordId);
+        }
         announce(co, "The HQ has moved. The company now answers to "
                 + (landlordId == null ? "no state (wilderness)" : "the government of its new home territory") + ".");
         save();
@@ -776,6 +1790,11 @@ public final class CompanyManager {
 
     /** Faction leadership grants tenancy: companies may hold land in their territory. */
     public String tenancyGrant(Player actor, Company target) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(target);
         FactionsHook.FactionInfo mine = factions == null ? null : factions.factionOf(actor.getUniqueId());
         if (mine == null) {
             return "You are not in a faction.";
@@ -794,6 +1813,11 @@ public final class CompanyManager {
     }
 
     public String tenancyRevoke(Player actor, Company target) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(target);
         FactionsHook.FactionInfo mine = factions == null ? null : factions.factionOf(actor.getUniqueId());
         if (mine == null) {
             return "You are not in a faction.";
@@ -902,6 +1926,12 @@ public final class CompanyManager {
 
     /** Called every minute by the main class; fires the daily upkeep once per Detroit date after upkeep-time. */
     public void dailyTick() {
+        if (crossServerDegraded()) {
+            // 20.10: the cycles charge the shared treasury - degraded
+            // they WAIT (the stamps stay untouched, so both cycles
+            // run on recovery). Nothing is written to a local book.
+            return;
+        }
         ZonedDateTime now = ZonedDateTime.now(zone());
         LocalTime upkeepTime = LocalTime.parse(plugin.getConfig().getString("upkeep-time", "04:00"));
         String today = LocalDate.now(zone()).toString();
@@ -921,6 +1951,15 @@ public final class CompanyManager {
     public void runUpkeep() {
         double perChunk = plugin.getConfig().getDouble("land.upkeep-per-chunk", 2);
         for (Company co : companies.values()) {
+            // J15 (20.7): claim upkeep is run by the server HOLDING
+            // the claims, for its own claims only. co.claims() is
+            // this server's physical slice, so a company with no
+            // claims here is charged nothing here - the peer charges
+            // for ITS claims against the same shared treasury, and
+            // the write-through in save() lands both on the one book.
+            if (shared != null && co.claims().isEmpty()) {
+                continue;
+            }
             double due = 0;
             Map<UUID, Integer> claimsPerLandlord = new HashMap<>();
             // 1.3.13 (quality pass): a landlord's government is resolved
@@ -970,7 +2009,23 @@ public final class CompanyManager {
     }
 
     public void runPayday() {
+        long intervalMs = plugin.getConfig().getLong("payday.interval-hours", 24) * 3_600_000L;
         for (Company co : companies.values()) {
+            if (shared != null) {
+                // J15 (20.7, L3): payday is OWNER-run per company -
+                // the peer runs payday for ITS companies, never this
+                // one twice. The record's own last-payday stamp is
+                // the second lock: even if ownership moved between
+                // the two servers' gates, a company paid inside the
+                // interval is not paid again.
+                if (!ownsCycle(co)) {
+                    continue;
+                }
+                if (!com.argutus.companies.logic.CrossServerMath.paydayDue(
+                        co.lastPaydayAt(), System.currentTimeMillis(), intervalMs)) {
+                    continue;
+                }
+            }
             if (co.wage() <= 0) {
                 continue;
             }
@@ -1025,6 +2080,11 @@ public final class CompanyManager {
 
     /** Call a pushout by record (1.3.10, audit L2) — see fire's note. */
     public String pushoutCall(Player caller, Company co, UUID candidateId) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(co);
         if (co.roleOf(caller.getUniqueId()) != Role.BOARD) {
             return "Only board members can call a pushout.";
         }
@@ -1051,6 +2111,11 @@ public final class CompanyManager {
     }
 
     public String pushoutVote(Player voter, Company co) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(co);
         if (!co.pushoutActive()) {
             return "No pushout vote is running.";
         }
@@ -1067,6 +2132,9 @@ public final class CompanyManager {
 
     /** Resolve the pushout if it has passed or expired. Called from votes and the minute tick. */
     public void checkPushout(Company co) {
+        if (crossServerDegraded()) {
+            return; // installing a CEO is a book write (J3): it waits out degraded mode
+        }
         if (!co.pushoutActive()) {
             return;
         }
@@ -1106,6 +2174,11 @@ public final class CompanyManager {
     }
 
     public String strikeCall(Player caller, Company co) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(co);
         if (co.roleOf(caller.getUniqueId()) != Role.EMPLOYEE) {
             return "Only employees (not board, not the CEO) can call a strike.";
         }
@@ -1137,6 +2210,11 @@ public final class CompanyManager {
     }
 
     public String strikeSettle(Player actor, Company co) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(co);
         Role role = co.roleOf(actor.getUniqueId());
         if (role == null || !role.atLeast(Role.BOARD)) {
             return "Only the CEO and board can settle a strike.";
@@ -1158,6 +2236,11 @@ public final class CompanyManager {
     }
 
     public String strikeFire(Player actor, Company co) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(co);
         if (co.roleOf(actor.getUniqueId()) != Role.CEO) {
             return "Only the CEO can fire the strikers.";
         }
@@ -1191,8 +2274,14 @@ public final class CompanyManager {
 
     /** Minute tick: strike expiry = collapse. */
     public void strikeTick() {
+        if (crossServerDegraded()) {
+            return;
+        }
         long now = System.currentTimeMillis();
         for (Company co : companies.values()) {
+            if (shared != null && !ownsCycle(co)) {
+                continue; // strike timers are owner-run (20.7, J15)
+            }
             if (co.striking() && co.strikeEndsAt() > 0 && now >= co.strikeEndsAt()) {
                 endStrike(co, "collapsed - the demand was never met");
                 save();
@@ -1203,6 +2292,11 @@ public final class CompanyManager {
     // ---------- debt & hostile takeover (SPEC section 8) ----------
 
     public String debtPay(Player player, Company co, double amount) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(co);
         Role role = co.roleOf(player.getUniqueId());
         if (role == null || !role.atLeast(Role.BOARD)) {
             return "Only the CEO and board manage company debt.";
@@ -1231,10 +2325,18 @@ public final class CompanyManager {
      * transfers remaining assets to the buyer.
      */
     public String debtBuyout(Player buyer, Company target, String mode, Player appointee) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(target);
         if (!target.inDebt()) {
             return target.name() + " is not in debt.";
         }
         Company buyerCo = companyOf(buyer.getUniqueId());
+        if (buyerCo != null) {
+            refreshCompany(buyerCo);
+        }
         FactionsHook.FactionInfo buyerFaction = factions == null ? null : factions.factionOf(buyer.getUniqueId());
         boolean viaCompany = buyerCo != null && buyerCo != target && buyerCo.roleOf(buyer.getUniqueId()) == Role.CEO;
         boolean viaFaction = buyerFaction != null && buyer.getUniqueId().equals(buyerFaction.leader())
@@ -1251,6 +2353,10 @@ public final class CompanyManager {
             Company appointeeCo = companyOf(appointee.getUniqueId());
             if (appointeeCo != null && appointeeCo != target) {
                 return appointee.getName() + " already belongs to another company.";
+            }
+            Company appointeeShared = sharedCompanyOf(appointee.getUniqueId());
+            if (appointeeShared != null && !appointeeShared.id().equals(target.id())) {
+                return appointee.getName() + " already belongs to another company (on the unified book).";
             }
         }
         double price = target.debt();
@@ -1278,8 +2384,21 @@ public final class CompanyManager {
             } else {
                 deposit(buyer.getUniqueId(), assets);
             }
-            disbandCompany(target, "debt bought out by " + buyerLabel + " and dissolved", buyer.getName());
             CompanyEvents.debtBuyout(plugin, target, buyerLabel);
+            // The dissolution leg is STRUCTURAL (20.4, L5): the money
+            // legs above are transactional and settle on the unified
+            // book either way, but the dissolution itself executes on
+            // the owner - on the peer's company it files (via marker,
+            // so the drain dissolves directly; the buyout already
+            // authorized it) instead of dissolving a cached copy.
+            Map<String, String> extra = new java.util.TreeMap<>();
+            extra.put("via", "debt-buyout");
+            String gate = structuralGate(buyer, target, "disband", extra);
+            if (gate != null) {
+                save(); // publish the settled money legs
+                return gate + " The buyout is paid; the dissolution is filed.";
+            }
+            disbandCompany(target, "debt bought out by " + buyerLabel + " and dissolved", buyer.getName());
             return null;
         }
         // seize (appointee already validated above)
@@ -1306,6 +2425,11 @@ public final class CompanyManager {
     // ---------- industry (SPEC section 5) ----------
 
     public String setIndustry(Player actor, Company co, String jobId) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(co);
         if (co.roleOf(actor.getUniqueId()) != Role.CEO) {
             return "Only the CEO sets the company's industry.";
         }
@@ -1352,6 +2476,12 @@ public final class CompanyManager {
         }
         if (reward <= 0) {
             return "The reward must be positive.";
+        }
+        if (type == Contract.PosterType.COMPANY && crossServerDegraded()) {
+            // A company-posted contract escrows from the SHARED
+            // treasury: refused degraded (20.10). Player/faction
+            // escrows move no shared-book figure and still post.
+            return com.argutus.companies.logic.CrossServerMath.DEGRADED_REFUSAL;
         }
         // One shared description limit for the GUI wizard and the text
         // post (SPEC 6 parity) — enforced here so no surface can exceed it.
@@ -1461,6 +2591,9 @@ public final class CompanyManager {
                     + " This contract can never be delivered and cannot be accepted.";
         }
         Company co = companyOf(actor.getUniqueId());
+        if (co != null) {
+            refreshCompany(co); // suspension/charter standing is judged on the fresh record
+        }
         boolean asCompany = co != null && co.roleOf(actor.getUniqueId()).atLeast(Role.BOARD);
         if (!asCompany && !ct.openToIndividuals()) {
             return "This contract is for companies only (CEO/board accept).";
@@ -1494,6 +2627,10 @@ public final class CompanyManager {
     }
 
     public String deliverContract(Player actor, Contract ct) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal; // completion pays the shared book: refused degraded (20.10)
+        }
         if (ct.state() != Contract.State.ACCEPTED || ct.kind() != Contract.Kind.DELIVERY) {
             return "That contract is not an accepted delivery contract.";
         }
@@ -1591,6 +2728,10 @@ public final class CompanyManager {
      * one verification, and neither invents its own tally.
      */
     public String creditChestDelivery(Player actor, Contract ct, int count) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
         if (ct.state() != Contract.State.ACCEPTED || ct.kind() != Contract.Kind.DELIVERY) {
             return "That contract is not an accepted delivery contract.";
         }
@@ -1624,6 +2765,22 @@ public final class CompanyManager {
         if (!isPoster(actor, ct)) {
             return "Only the poster can confirm completion.";
         }
+        // M6 hardening (Mmo SPEC section M6): a SERVICE contract
+        // carrying the module's reserved quest prefix settles ONLY
+        // on the module's verdict - the module sets the state
+        // COMPLETED itself when its objective is met. Poster
+        // confirmation is refused here, on the one path both the
+        // text and GUI legs route through, so an unmet quest
+        // objective can no longer be pushed through by its poster
+        // to pay the escrow out without the module ever ruling.
+        if (ContractMath.moduleVerdictRequired(ct.kind(), ct.description())) {
+            return "That contract is a module quest - it settles on the quest module's verdict, "
+                    + "not on poster confirmation.";
+        }
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
         completeContract(ct);
         save();
         return null;
@@ -1632,6 +2789,10 @@ public final class CompanyManager {
     public String cancelContract(Player actor, Contract ct) {
         if (!isPoster(actor, ct)) {
             return "Only the poster can cancel this contract.";
+        }
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal; // the escrow refund may repay a company treasury (20.10)
         }
         if (ct.state() == Contract.State.ACCEPTED) {
             // Republic rule: escrow enforcement - an accepted contract cannot be cancelled by the poster.
@@ -1787,6 +2948,9 @@ public final class CompanyManager {
 
     /** Minute tick: expire stale contracts and refund their escrow. */
     public void contractTick() {
+        if (crossServerDegraded()) {
+            return; // expiry refunds escrow into treasuries: waits out degraded mode
+        }
         long now = System.currentTimeMillis();
         boolean dirty = false;
         for (Contract ct : contracts.values()) {
@@ -1828,6 +2992,11 @@ public final class CompanyManager {
      * consumes nothing.
      */
     public String sellIndustryGoods(Player player, Company co) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal; // the exchange is treasury-funded (20.10)
+        }
+        refreshCompany(co);
         if (co.industry() == null) {
             return "Your company has no industry - the CEO sets one first.";
         }
@@ -1953,6 +3122,11 @@ public final class CompanyManager {
     }
 
     public String charterGrant(Player actor, Company target) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(target);
         FactionsHook.FactionInfo f = actorFaction(actor, false);
         if (f == null) {
             return "Only faction leadership (Officer+) can grant a charter.";
@@ -1966,6 +3140,11 @@ public final class CompanyManager {
     }
 
     public String charterRevoke(Player actor, Company target) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(target);
         FactionsHook.FactionInfo f = actorFaction(actor, false);
         if (f == null) {
             return "Only faction leadership (Officer+) can revoke a charter.";
@@ -1986,6 +3165,11 @@ public final class CompanyManager {
     }
 
     public String monopolyGrant(Player actor, Company target) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(target);
         FactionsHook.FactionInfo f = actorFaction(actor, true);
         if (f == null) {
             return "Only the faction leader can grant a monopoly.";
@@ -2015,6 +3199,11 @@ public final class CompanyManager {
     }
 
     public String bless(Player actor, Company target) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(target);
         FactionsHook.FactionInfo f = actorFaction(actor, false);
         if (f == null) {
             return "Only faction leadership can bless a company.";
@@ -2029,6 +3218,11 @@ public final class CompanyManager {
     }
 
     public String declareUnholy(Player actor, Company target) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(target);
         FactionsHook.FactionInfo f = actorFaction(actor, true);
         if (f == null) {
             return "Only the faction leader can declare a trade unholy.";
@@ -2050,6 +3244,11 @@ public final class CompanyManager {
     }
 
     public String vassalGrant(Player actor, Company target) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(target);
         FactionsHook.FactionInfo f = actorFaction(actor, false);
         if (f == null) {
             return "Only faction leadership can take a vassal company.";
@@ -2064,6 +3263,11 @@ public final class CompanyManager {
     }
 
     public String requisition(Player actor, Company target) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(target);
         FactionsHook.FactionInfo f = actorFaction(actor, true);
         if (f == null) {
             return "Only the faction leader can requisition.";
@@ -2115,6 +3319,7 @@ public final class CompanyManager {
     }
 
     public String nationalize(Player actor, Company target) {
+        refreshCompany(target);
         FactionsHook.FactionInfo f = actorFaction(actor, true);
         if (f == null) {
             return "Only the faction leader can nationalize.";
@@ -2133,6 +3338,13 @@ public final class CompanyManager {
         if (!govCooldownReady(f.id(), "nationalize", cooldownMs)) {
             return "Nationalization is on cooldown for your state.";
         }
+        // Nationalize EXECUTION is structural (20.4, L5): on a
+        // company owned by the other server it files - before any
+        // treasury is seized - and the owner executes it whole.
+        String gate = structuralGate(actor, target, "nationalize");
+        if (gate != null) {
+            return gate;
+        }
         double seized = target.treasury();
         target.setTreasury(0);
         factions.treasuryDeposit(f.id(), seized);
@@ -2144,6 +3356,11 @@ public final class CompanyManager {
     }
 
     public String collectivizeCall(Player actor, Company target) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(target);
         FactionsHook.FactionInfo f = actorFaction(actor, true);
         if (f == null) {
             return "Only the faction leader can call a collectivization.";
@@ -2157,6 +3374,12 @@ public final class CompanyManager {
         if (collectivizeVotes.containsKey(target.id())) {
             return "A collectivization vote is already running at " + target.name() + ".";
         }
+        // Collectivize execution is structural (20.4, L5): on the
+        // peer's company the call files and the owner opens the vote.
+        String gate = structuralGate(actor, target, "collectivize");
+        if (gate != null) {
+            return gate;
+        }
         long hours = plugin.getConfig().getLong("government-actions.collectivize-vote-hours", 24);
         collectivizeVotes.put(target.id(), new CollectivizeVote(f.id(), System.currentTimeMillis() + hours * 3_600_000L));
         announce(target, f.name() + " has called a COLLECTIVIZATION vote among your employees. "
@@ -2166,6 +3389,10 @@ public final class CompanyManager {
     }
 
     public String collectivizeVote(Player voter, Company co) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
         CollectivizeVote vote = collectivizeVotes.get(co.id());
         if (vote == null) {
             return "No collectivization vote is running at your company.";
@@ -2181,6 +3408,9 @@ public final class CompanyManager {
     }
 
     public void checkCollectivize(Company co) {
+        if (crossServerDegraded()) {
+            return; // installing the successor CEO is a book write: waits out degraded mode
+        }
         CollectivizeVote vote = collectivizeVotes.get(co.id());
         if (vote == null) {
             return;
@@ -2217,6 +3447,9 @@ public final class CompanyManager {
 
     /** Minute tick: collectivize vote expiry + Technocracy audits. */
     public void govTick() {
+        if (crossServerDegraded()) {
+            return; // audits write certification/freeze state to the book: they wait
+        }
         for (Company co : new ArrayList<>(companies.values())) {
             if (collectivizeVotes.containsKey(co.id())) {
                 checkCollectivize(co);
@@ -2249,6 +3482,12 @@ public final class CompanyManager {
     // ---------- corporate espionage (SPEC section 10) ----------
 
     public String spyIntel(Player actor, Company mine, Company target) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(mine);
+        refreshCompany(target);
         if (mine.roleOf(actor.getUniqueId()) != Role.CEO) {
             return "Only a CEO runs espionage.";
         }
@@ -2284,6 +3523,12 @@ public final class CompanyManager {
     }
 
     public String spySiphon(Player actor, Company mine, Company target) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(mine);
+        refreshCompany(target);
         if (mine.roleOf(actor.getUniqueId()) != Role.CEO) {
             return "Only a CEO runs espionage.";
         }

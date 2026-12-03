@@ -2699,6 +2699,512 @@ poster can ever create such a contract again:
    SERVICE untouched, and the reflective hook constructor refuses
    WOOL / accepts WHITE_WOOL. 203 → 210 tests per variant.
 
+## 20. Cross-server companies + the unified stock exchange (Wave 2 item 1, built 2026-11-30)
+
+**Header note (version supersession):** the design brief for this
+section (CROSS-SERVER-DESIGN.md) planned the build as Companies
+1.3.14, written when the live tree was 1.3.13. Wave 1 (§§68–72 +
+the vampire-church law) shipped as 1.3.14 and the delivery-item
+guard hotfix as 1.3.15 in the meantime, so §20 builds as
+**Companies 1.3.16 / 1.3.16-hybrid1** on the live 1.3.15 tree
+(suites 210/210 per variant at the base). Everything else in the
+brief stands as written; the brief's J1–J16 are confirmed
+implemented below, each marked.
+
+**Tyler's order, main chat, 2026-11-30:** "Finish it all" — Wave 2,
+brief 1 of 5. The company ENTITY layer (identity, treasury,
+membership, shares, the exchange) becomes ONE system across the
+hybrid (1.21.1) and vanilla (Paper 26.3) servers; the PHYSICAL
+layer (HQ anchor, claims, chests, industry sites) stays per-server.
+
+### 20.1 The spine — "Shard-and-Refresh"
+
+Shared state lives as ONE FILE PER RECORD (named by immutable
+record UUID, never by name) in a shared directory both servers
+bind-mount — the house wallet/skills/races pattern, formalised:
+
+1. **Load-fresh-on-read:** no long-lived in-memory copy of a shared
+   record; any read that judges money, membership, or standing
+   loads the record fresh from disk.
+2. **Atomic write:** temp file in the same directory + atomic
+   rename; readers never see a torn record.
+3. **Revision-checked mutation:** each record carries `revision`
+   (monotonic) + `writer` stamp. A mutation is read-fresh → modify
+   → write only if the on-disk revision still equals the revision
+   read, under a per-record lock (lock directory, stale-lock steal
+   after `cross-server.lock-stale-seconds`, default 30, steal
+   logged). Revision mismatch = abort, reload, retry once, then
+   fail the action honestly (never force-write).
+4. **Single logical owner per record:** the record names its owner
+   server; only the owner performs structural writes (§20.4).
+5. **Money:** a shared record's treasury figure is only ever
+   changed under rule 3; there is no second cached balance.
+
+Implementation: `store/SharedRecordStore` (filesystem discipline,
+Bukkit-free), `logic/RecordCodec` (CompanyRecord / ListingRecord
+flat-map codecs; a record missing revision/writer is REJECTED,
+never defaulted), `logic/CrossServerMath` (the spine's pure
+arithmetic). Failure modes are §20.10's table, implemented as
+written there: stale lock steal, claim races resolved by lock +
+revision, clock skew irrelevant to correctness, corrupt records
+quarantined (`<uuid>.yml.corrupt-<stamp>`, logged SEVERE, read as
+ABSENT — money is never invented from a torn read), and the honest
+limit: two players on two servers transacting on the SAME record
+in the same second serialize, or one retries and may be refused
+("The record changed under you — try again."); they never both
+silently win.
+
+### 20.2 What crosses, what stays
+
+Crosses (shared record): identity (UUID, name, industry, founding
+stamp, home government §20.5), treasury/debt/wage/bank flags,
+CEO/board/employees + pushout/strike/rejoin state, parent/owner
+links, governance state (tenancy grants, charters, monopoly,
+blessing, vassalage, certification, freeze/suspension flags), and
+the whole §19 equity registry. Stays local (per-server
+`companies-local.yml`): claim chunk lists, claim landlords,
+eviction deadlines, HQ/home location, storage contents, industry
+sites. The shared record carries only a holdings INDEX (per-server
+claim counts + which server holds the HQ, §20.3.1).
+
+Scope lines (J6, confirmed): the contract board (§6) and the bank
+book (§18) stay per-server in v1; the exception is §19.8 equity
+escrows, which live in the shared listing record — a loan on
+either server pledges against the one registry, and the loan's
+own server performs escrow draw/restore/execute as transactional
+writes. A contract's payout still moves the one shared treasury
+under rule 3 from whichever server completes it.
+
+### 20.3 Data model — the shared directory
+
+```
+<cross-server.shared-dir>/
+  companies/<company-uuid>.yml      CompanyRecord (entity)
+  listings/<company-uuid>.yml       ListingRecord (§19.2 registry)
+  journal/<tx-uuid>.yml             two-record trade journal (§20.6.3)
+  payouts/<server-id>/<intent-uuid>.yml   payout intents (§20.6.4)
+  structural/<intent-uuid>.yml      structural intents (§20.4)
+  close/<yyyy-mm-dd>.yml            market-close claim + DONE stamp (§20.7)
+  locks/                            per-record lock directories (transient)
+```
+
+CompanyRecord = every `model/Company` field EXCEPT the physical
+slice, plus `revision`, `writer`, `owner-server`,
+`founding-server`, `home-faction`, and the `holdings-index` map
+(server-id → {claims, hq}). ListingRecord = `model/MarketListing`
+whole (holdings, escrows + escrowSources, rings, price history,
+control book, intraday accumulators, tradedToday), plus
+`revision`/`writer`, the `citizen-home` map (§20.6.4) and the
+`last-close-date` stamp (§20.7). An unlisted company has NO
+listing record; listing creates it (structural, owner only).
+Not shared records: player wallets (DivinityEconomy, unchanged),
+citizen purses (NPCs, per-server), faction treasuries (Factions,
+per-server until Wave 2 brief 5), BlueMap markers, bridge events.
+
+### 20.4 Ownership and write classes
+
+**Owner = the HQ's server** (J2, confirmed). At founding, before
+any HQ exists, the founding server is owner; placing the HQ makes
+its server the owner; moving the HQ across servers transfers
+ownership (the move is a structural write executed by the old
+owner before the anchor lands).
+
+- **Structural (owner only):** found, disband/dissolve (any path),
+  list/delist (incl. squeeze-out), HQ move, ownership transfer,
+  collectivize/nationalize execution. A structural act INITIATED
+  on the non-owner server is not refused: it is written as a
+  structural intent (`structural/<uuid>.yml`) and the owner drains
+  intents on its minute tick, executing through the same manager
+  paths; the initiating player is told plainly: "Filed — executes
+  on ‹owner server› within a minute." (`CompanyManager.
+  structuralGate` / `drainStructuralIntents`; the queue is visible
+  via `/company admin structural`.)
+- **Transactional (either server, rule 3):** hire/fire/board
+  add-remove (record-based, §1.3.12), pushout call/vote/tally,
+  strike acts, wage/dividend-policy sets, treasury
+  deposits/withdrawals, payday/upkeep charges, all §19 trades,
+  escrow draw/restore/execute, §71/§72 acts, tenancy/charter/status
+  grants by a faction acting on its own server.
+- **Local physical (the server the land is on):** claim/unclaim,
+  HQ anchor placement, storage, eviction countdowns; the acting
+  server then updates the holdings index transactionally.
+- **CEO change is transactional, not structural** (J3,
+  confirmed): pushout completion (§4) and control exercise
+  (§19.8) install a CEO through the same manager path from either
+  server.
+
+The one-company-per-player rule (§1) is judged against the SHARED
+records (`CompanyManager.sharedCompanyOf`): a player in a company
+on vanilla is in that company on hybrid — same record, same role.
+
+### 20.5 Home government — the home faction's LIVE government (J9, confirmed)
+
+At founding the record stores `home-faction` = the faction owning
+the territory the founder stands in (null if wilderness). The
+stored fact is the FACTION, not a government snapshot: if that
+faction's government TYPE later changes, the company's home
+government is the faction's CURRENT type, read fresh through the
+Factions hook (`CompanyManager.homeGovernmentOf`); §7's climate,
+§17's table and §71's rows already read faction → government
+live, and §20 changes none of them. Re-homing happens only by
+re-incorporation: moving the HQ into a DIFFERENT faction's
+territory rewrites `home-faction`; same-faction and wilderness HQ
+moves do not (a company does not become homeless by building in
+the wild). A dissolved home faction leaves the stale pointer in
+place and every home-government read falls back to §71's homeless
+rule until re-incorporation. If Factions is absent, home reads
+degrade to the same homeless fallbacks. Hybrid-founded vs
+vanilla-founded is NOT a rule distinction (J10, confirmed):
+`founding-server` is metadata read only by the §20.8 collision
+tag.
+
+### 20.6 The unified exchange
+
+**J1, confirmed:** "one order book" is §19.2's ONE BOOK OF
+OWNERSHIP — the registry. §19's locked valuation-priced,
+company-as-counterparty model stands; NO bid/ask matching is
+introduced. What unifies is the registry itself: one listing set,
+one holder ledger, one price, one price history, one close.
+
+- **Reads (20.6.1):** `listedCompanyIds`, `marketPrice`,
+  `citizenShares`, `isListed`, `indicativePrice` (the §19.15
+  surface, signatures unchanged — J16) become fresh shared-record
+  reads when cross-server is on.
+- **Trades (20.6.2):** lock order is fixed — company record lock,
+  then listing record lock. Both records are re-read fresh under
+  the locks, §19.6's rules run unchanged (the daily trade cap now
+  counts a holder's trades on BOTH servers, which is the point of
+  unifying `tradedToday`), the external leg moves, the journal is
+  written (§20.6.3), both records are written (listing first,
+  company second), and the journal is deleted. Any failure before
+  the writes refuses in §19's existing voices; the external leg is
+  always the refundable leg. `MarketManager.syncSharedPair` runs
+  this protocol after every committed core buy/sell.
+- **The trade journal (20.6.3, J11, confirmed):** before either
+  write, `journal/<tx-uuid>.yml` records {company, listing
+  revision-after, company revision-after, treasury delta}. On
+  enable and before any close, each server scans the journal:
+  both target revisions on disk = fully applied (delete); only
+  the listing applied = ROLL FORWARD the company treasury delta
+  under rule 3, exactly once (idempotent — keyed on the recorded
+  revision-after); neither applied = discard (the external leg
+  was refunded or never moved).
+- **Payout intents (20.6.4, J7, confirmed):** citizen dividends
+  for a citizen homed on the other server, and faction-holder
+  dividends for a faction whose record lives on the other server,
+  are written as payout intents (`payouts/<home-server>/<uuid>.
+  yml`) instead of paying directly. The listing learns a citizen's
+  home server at their first `citizenBuy` (the calling server IS
+  the citizen's home). The home server drains its inbox on the
+  minute tick and at the close: citizen intents pay via the NPCs
+  purse seam, faction intents via the Factions treasury seam. A
+  drained intent is deleted (the delete is the commit); a failed
+  drain leaves the intent in place — money waits, it never
+  evaporates. Player dividends pay directly (shared Vault
+  wallet); company-holder dividends credit the shared record.
+  Garnishment is judged by the paying server against its own §18
+  book (the per-server bank book's named limit). A dividend
+  intent is FUNDED before it is written: the treasury withdraw
+  lands first, and a failed intent write refunds it in full — an
+  unfunded intent never reaches an inbox. The drain itself is
+  claim-first (S2): before paying, the drainer journals a payout
+  CLAIM (`payout-claims/<home-server>/<uuid>.yml`) carrying the
+  full intent payload plus the payer-side balance read in the
+  same breath, then deletes the intent (the delete is the
+  commit), then pays, then clears the claim; a failed pay
+  releases the claim and restores the intent under its original
+  UUID. Claims left by a crash are reconciled before any new
+  payment (`CrossServerMath.payoutClaimVerdict`): a claim whose
+  intent still exists is STALE (the pay was never attempted) and
+  is dropped; a claim whose intent is gone settles against the
+  recorded balance — a balance already carrying the payment is
+  ALREADY_PAID (clear the claim, pay nothing), anything else is
+  PAY_NOW (money never evaporates breaks every tie toward
+  paying, and the paid claim is logged).
+
+### 20.7 The one close
+
+§19.10's order stands, but the close runs ONCE for the unified
+market. **Runner: hybrid primary, vanilla standby** (J5,
+confirmed; `cross-server.close-primary-server`). At the 04:00
+America/Detroit beat the primary claims the close by creating
+`close/<date>.yml` (atomic create-if-absent — the filesystem is
+the arbiter) with state CLAIMED, runs §19.10 against the shared
+records, and stamps DONE with the per-close summary. The standby
+checks after `cross-server.close-standby-grace-minutes` (default
+15): no claim, or a CLAIMED file past the grace (stolen, logged),
+⇒ the standby claims and runs it. A DONE file ends the matter for
+both, and heals the standby's local close stamp without re-running.
+Both down at the beat: whichever server enables first after the
+beat runs the missed close during its daily cycle before opening
+trading — never skipped, never doubled; every listing carries
+the close date it was last closed at, and a step that sees
+today's date already applied skips that listing. §18 servicing
+stays per-server; payday/strike/pushout timers are OWNER-run per
+company; claim upkeep is run by the server holding the claims,
+charging the shared treasury under rule 3 for its own claims only
+(J15, confirmed). The Director/NPC machine step runs inside the
+one close on the close runner; a Director whose faction lives on
+the other server does not trade in that close (named gap, §20.11;
+brief 5 removes it).
+
+### 20.8 Migration — the one-time merge (offline, both servers stopped)
+
+Built, NOT run: `store/MigrationTool` (offline driver) +
+`logic/MigrationMerger` (pure merge). The merge is a UNION — a
+company exists on exactly one server, so nothing needs arithmetic
+to merge losslessly. Steps: (1) stop both servers, back up both
+data folders; (2) convert every company to a shared CompanyRecord
+(physical slice → its server's `companies-local.yml`, holdings
+index built from it, founding/owner = origin server — refined by
+HQ location per §20.4, home-faction = the faction owning its HQ
+claim on its origin server), every listing to a ListingRecord,
+bank books untouched; (3) collision report PRINTED BEFORE
+ANYTHING INSTALLS — company UUID collision HALTS; display-name
+collision: **both companies keep their names** (J4, confirmed),
+colliding names only carry a `[Hybrid]`/`[Vanilla]` founding tag
+on unified surfaces, and ambiguous bare-name resolution refuses
+and lists both with tags + short UUIDs (tag/UUID resolution
+always works; `CompanyManager.nameMatches` +
+`CompanyManager.displayNameOf`, used by both the GUI and text
+legs — §20.13 pin 18); player-membership collisions resolve by
+**seniority** for board/employees (J8, confirmed — the earlier
+joined-at survives, the drop is reported and the player notified;
+board seats carry no joined-at in the model, so a board seat's
+seniority is its company's founding stamp — build judgment call
+B1, §20.15), while a **CEO collision HALTS the merge** for a
+manual call in the offline window; share holdings are property
+and are NEVER touched; (4) zero-loss verification, printed:
+per-merge treasury sum, member count (net of reported seniority
+drops), outstanding shares and escrow totals must match the
+sources EXACTLY or nothing installs; a citizen-UUID collision
+across the two books also halts; (5) install + first boot: both
+servers start on 1.3.16 with `cross-server.enabled: true` and the
+boot log prints the shared-record census. The tool runs report-
+only by default; `--install` installs only a clean (non-halted,
+zero-loss) merge. The live merge executes in the deploy window,
+never from the plugin's enable path. Rollback = restore the
+pre-merge backups and the 1.3.15 jars; the shared directory is
+new state and is simply unmounted.
+
+### 20.9 Seams — what every other plugin sees
+
+- **NPCs — MarketHook:** `listedCompanyIds()` / `marketPrice(UUID)`
+  / `citizenShares(UUID,UUID)` / `citizenBuy(UUID,UUID,int)` /
+  `citizenSell` / `isListed` / `indicativePrice` — signatures
+  UNCHANGED (J16, confirmed: NO NPCs version bump). All become
+  fresh shared-record reads; a citizen on EITHER server sees and
+  buys into the one market. Citizen dividends route via §20.6.4
+  payout intents; Companies' home-server instance pays the purse
+  through the existing NpcsHook — NPCs changes nothing, and no
+  hook parameter was added: the citizen's home is the server
+  whose NPCs instance calls `citizenBuy`, which is the server
+  Companies is running on when called.
+- **NPCs — CompaniesHook (§56.5/§71/§72):**
+  `companyTreasuryWithdraw` / `companyTreasuryDeposit` /
+  `CompanyInfo` — same reflective signatures, now on
+  `CompanyManager` as rule-3 transactional writes/reads on the
+  shared record when cross-server is on (exactly the pre-§20
+  local behaviour when off). A §71 donation or §72 contribution
+  judged on hybrid lands in the same treasury a vanilla surface
+  reads. `CompanyInfo`'s HQ fields come from the shared record +
+  the holdings index (`Company.hqClaimKey`, unchanged).
+- **§71 seams and the 1.3.15 item guard:** untouched —
+  `recordCompanyGift` (NpcsHook + CompanyManager.bookCompanyGift)
+  and the Contract delivery-item guard keep their exact shipped
+  behaviour; the §20 build changed no §71/§72 signature or rule.
+- **Factions (brief 5):** dependency flagged, Factions' half NOT
+  designed here. Until brief 5, a faction UUID exists on one
+  server only: a cross-server grant displays from the shared
+  company record but its granting faction's current government
+  cannot be judged on the other server — home/cross government
+  reads fall back to the homeless rule and say so. When brief 5
+  lands, every such read resolves on both servers with NO
+  Companies change (records already store bare faction UUIDs).
+- **Justice:** registry reads are fresh shared reads from either
+  server; escrow execution is a transactional write. Garnishment
+  at payout is judged by the paying server against its own §18
+  book (§20.6.4's named limit).
+- **Core / Races:** no seam change; company tier is computed from
+  the shared record (treasury + holdings-index claim counts)
+  identically on both servers.
+- **MC Bridge / BlueMap:** events fire from the acting server with
+  its origin tag (structural-intent outcomes fire from the
+  owner); each server renders markers for HQs physically on it,
+  named from the shared record. No change in shape.
+
+### 20.10 Failure modes + recovery
+
+Implemented as the brief's table: stale lock (30s default, steal
+logged with the dead lock's writer + age; the revision check
+behind the lock is the real guard); both-servers-claim race (lock
++ revision — one wins, the loser aborts, reloads, retries once,
+then refuses honestly; the close claim is create-if-absent);
+clock skew (irrelevant to correctness — revision counters and
+claim files, never timestamps); record lost/corrupt (quarantine,
+reads as ABSENT, restore the single record from the nightly
+shared-directory backup); **shared directory unmounted at boot ⇒
+local-only DEGRADED mode** (J12, confirmed): shared-record actions
+refuse with a named message, local physical surfaces run from the
+local file, the plugin retries the mount on the minute tick and
+recovers without a restart — it NEVER falls back to writing a
+private companies.yml; owner server down (transactional life
+continues on the survivor, structural acts queue as intents, the
+close falls to the standby); crash mid-trade (the journal rolls
+forward or discards on next enable, before trading opens);
+payout-intent backlog (intents accumulate, amounts are final,
+drain is idempotent — the intent UUID is the payment's identity,
+kept true across a crash by the §20.6.4 claim journal).
+
+### 20.11 Honest gaps (named, not silent)
+
+1. Same-second contention is real: occasional retry-refusals on
+   the same record from two servers (§20.1).
+2. Cross-server Director trading waits on brief 5 (§20.7).
+3. Cross-server garnishment waits on a unified bank book.
+4. Unified contract board and bank book are follow-on designs,
+   deliberately out of v1 (§20.2).
+5. Holdings-index lag is the acting server's write itself
+   (sub-second in practice, not promised zero).
+6. Citizen home-server is learned, not declared: a citizen who
+   has never bought has no home stamp; estate settlement
+   (§19.15) stays a per-server NPCs-driven probe executed by
+   whichever server's NPCs reports the death, writing the listing
+   transactionally — a dead citizen's shares never depend on the
+   home stamp.
+7. Structural-intent execution runs through the manager paths
+   with their actor gates, so a filed disband/list/delist waits
+   for its actor to be online on the owner server; the intent is
+   never executed by fabricating an actor, and aged intents are
+   reported, never dropped (build judgment call B2, §20.15).
+
+### 20.12 Config (all under `cross-server:`)
+
+```
+cross-server.enabled: false            # migration flips it on; false = the per-server books, bit-for-bit
+cross-server.server-id: ""             # REQUIRED when enabled: hybrid | vanilla (enable refuses if unset)
+cross-server.shared-dir: ""            # REQUIRED when enabled: path of the bind-mounted shared directory
+cross-server.lock-stale-seconds: 30
+cross-server.revision-retries: 1       # spine rule 3's "retry once" - config-shaped, not a second retry loop
+cross-server.close-primary-server: hybrid
+cross-server.close-standby-grace-minutes: 15
+cross-server.structural-intent-max-age-hours: 72   # older intents are reported to admins, never silently dropped
+cross-server.name-collision-tag: true
+cross-server.payout-drain-per-tick: 50
+```
+
+No §19.13 `stock-market.*` value moves. No §15 knob moves.
+`cross-server.enabled: false` is the pre-migration and rollback
+posture: 1.3.16 with the flag off behaves exactly as 1.3.15.
+
+### 20.13 Tests (pins)
+
+Suites finish at **276/276 per variant** (210 baseline + 36 §20
+pins + 19 fix-wave pins + 11 pre-migration tail pins),
+in `CrossServerMathTest` (13), `RecordCodecTest` (6),
+`SharedRecordStoreTest` (16, temp-dir two-store fixtures = the
+two servers) and `MigrationMergerTest` (6): codec round-trips
+byte-stable with stamps, missing stamps rejected; revision gate
+(mismatch writes NOTHING, retry-once lands, refusing mutator
+writes nothing); lock discipline (fresh blocks, stale steals,
+company-before-listing the only trade order); trade pair commit
++ conservation across writers; journal roll-forward exactly once,
+discard, committed-delete; close claim single-winner, stale
+steal, DONE terminal, per-listing close-date skip; payout intent
+pay-once / undrained-waits; structural intent files without
+touching any record; membership visibility + one-company rule
+against the other server's writes; home-government rules (J9);
+migration conversion totals EXACT (MecCorp-shaped vanilla company
++ listed hybrid company with escrows), slices/index right, name
+collision tagged-not-renamed, seniority drop reported, CEO /
+UUID / citizen collisions HALT; degraded mode refuses with no
+local fallback file created; §19.15 seam parity and the §71/§72
+treasury seam are signature-unchanged code paths (the same
+methods, shared-backed when enabled). Pin 18 (parity): both GUI
+and text legs render company names through
+`CompanyManager.displayNameOf` and resolve names through
+`CompanyManager.nameMatches`, so collision tags and ambiguity
+refusals cannot diverge between legs. Tail pins (pre-migration,
+cross1 re-audit carry): the payout-claim verdict table and the
+claim lifecycle — claim-commits, release-restores-under-the-
+same-UUID, crash-before-pay pays exactly once, crash-after-pay
+never repays, stale claim drops (`CrossServerMathTest`,
+`SharedRecordStoreTest`); the manager wiring — setHq's degraded
+refusal (N1), refreshCompany's dirty guard (N2), the
+claim-first drain and the funded-first intent writes (S2) —
+in `TailFixWiringTest`; pin 18's GUI routing itself in
+`GuiNameParityTest`.
+
+### 20.14 Version
+
+- **Companies 1.3.16 / 1.3.16-hybrid1** (both variants,
+  byte-identical except the plugin.yml version string): shared
+  stores + spine, layer split, unified MarketManager, one close,
+  migration tool. (Supersedes the brief's 1.3.14 plan — see the
+  header note.)
+- **NPCs: NO version bump** (J16) — its reflective seams are
+  signature-stable; it consumes §20 unchanged.
+- **Factions / Justice / Core / Bridge: no bumps.**
+- Deploy follows the house train: build → test both variants →
+  stage → offline migration window (both servers stopped, Tyler
+  present for the CEO-collision report if any) → boot census
+  verified on both. NOT deployed by this build.
+
+### 20.15 Judgment calls
+
+The brief's calls, all confirmed implemented: **J1** "order book"
+= §19.2's registry, not a matching engine. **J2** owner follows
+the HQ. **J3** CEO changes transactional; only
+create/dissolve/list/HQ-move owner-only structural. **J4** name
+collisions: both keep the name, `[Hybrid]`/`[Vanilla]` tag on
+colliding names only, ambiguous resolution refuses + lists both.
+**J5** close: hybrid primary / vanilla standby, 15-minute grace,
+claim-file arbitration, first-up catch-up. **J6** contract board
++ bank book per-server in v1; only equity escrows cross. **J7**
+cross-server citizen/faction payouts via per-server payout-intent
+queues. **J8** migration membership collisions by seniority;
+CEO collisions halt for a manual call. **J9** home government =
+the home faction's LIVE government; wilderness HQ moves never
+orphan. **J10** founding server is metadata, not a rule axis.
+**J11** two-record trades use the write-ahead journal with
+roll-forward. **J12** shared-dir failure degrades to refusals,
+never a local fallback book. **J13** stale-lock timeout 30s,
+steal logged. **J14** holdings index (counts + HQ server) in the
+shared record; chunk-level facts never copy into shared state.
+**J15** §18 servicing, payday and upkeep partition by owner /
+physical location. **J16** no NPCs bump; seams signature-stable.
+
+Build judgment calls beyond the brief (numbered for reversal):
+- **B1 — Board-seat seniority in the merge** uses the company's
+  founding stamp (`createdAt`), because the model records no
+  joined-at for board seats (employees carry the real joined-at).
+  Reversal: record board joined-at in a future section and the
+  merger reads it instead — one field.
+- **B2 — Structural-intent execution waits for its actor** to be
+  online on the owner server, because execution runs through the
+  same manager paths with their actor gates (§20.9's parity law)
+  rather than a fabricated console actor. Intents are visible
+  (`/company admin structural`) and aged intents are reported,
+  never dropped. Reversal: an admin-force drain subcommand.
+- **B3 — Shared records serialize as sorted `key<TAB>value`
+  lines** (the RecordCodec flat maps), not nested YAML: the spine
+  needs byte-stable, diff-able, Bukkit-free records, and the
+  per-server books keep their YAML shape untouched. The `.yml`
+  extension is kept so the shared directory reads as house data.
+  Reversal: a YAML codec behind the same RecordCodec maps.
+- **B4 — Faction-dividend intents route to "the other server"**
+  when the faction is not resolvable locally: in a two-server
+  world the faction's home is the other server by elimination.
+  Brief 5 (unitary factions) deletes this branch. Reversal: none
+  needed beyond brief 5.
+- **B5 — With cross-server enabled, the managers boot FROM the
+  shared records** (shared entities/listings replace local copies
+  at load; local physical slices re-attach from
+  `companies-local.yml`), and every committed trade/treasury seam
+  mirrors its pair into the shared book through the journal
+  protocol; with the flag off none of this code runs. Reversal:
+  the flag itself.
+
 ## Provenance
 Designed in chat 2026-11-26/27 from the Armada #general-chat riffing
 (all4mario's "Ecological Logging and Forestry Guild / E.L.F.", Mr.Finch's

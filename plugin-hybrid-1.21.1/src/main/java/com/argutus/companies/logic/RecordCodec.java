@@ -1,0 +1,462 @@
+package com.argutus.companies.logic;
+
+import com.argutus.companies.model.Company;
+import com.argutus.companies.model.MarketListing;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.UUID;
+
+/**
+ * SPEC section 20.3: the shared-record codecs. A CompanyRecord /
+ * ListingRecord is a flat string map (sorted keys = byte-stable
+ * serialization in store/SharedRecordStore). The company codec
+ * carries the ENTITY slice only - claims, landlords, eviction
+ * deadlines, HQ/home location and storage are physical facts and
+ * never enter a shared record (20.2); they ride the per-server
+ * local slice instead ({@link #encodeLocalSlice}).
+ *
+ * Every record carries {@code revision} + {@code writer} (spine
+ * rule 3); a record missing either stamp is REJECTED on decode,
+ * never defaulted (20.13 pin 1).
+ */
+public final class RecordCodec {
+
+    private RecordCodec() {
+    }
+
+    // ---------- shared string plumbing ----------
+
+    private static String enc(String s) {
+        return s == null ? "" : Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(s.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String dec(String s) {
+        if (s == null || s.isEmpty()) {
+            return null;
+        }
+        return new String(Base64.getUrlDecoder().decode(s), StandardCharsets.UTF_8);
+    }
+
+    private static String joinUuid(Iterable<UUID> ids) {
+        List<String> out = new ArrayList<>();
+        ids.forEach(id -> out.add(id.toString()));
+        out.sort(String::compareTo);
+        return String.join(",", out);
+    }
+
+    private static List<UUID> parseUuids(String v) {
+        List<UUID> out = new ArrayList<>();
+        if (v != null && !v.isEmpty()) {
+            for (String s : v.split(",")) {
+                out.add(UUID.fromString(s));
+            }
+        }
+        return out;
+    }
+
+    private static String d(double v) {
+        return Double.toString(v);
+    }
+
+    private static double pd(Map<String, String> m, String k) {
+        String v = m.get(k);
+        return v == null ? 0 : Double.parseDouble(v);
+    }
+
+    private static long pl(Map<String, String> m, String k) {
+        String v = m.get(k);
+        return v == null ? 0 : Long.parseLong(v);
+    }
+
+    private static int pi(Map<String, String> m, String k) {
+        String v = m.get(k);
+        return v == null ? 0 : Integer.parseInt(v);
+    }
+
+    private static boolean pb(Map<String, String> m, String k) {
+        return Boolean.parseBoolean(m.getOrDefault(k, "false"));
+    }
+
+    private static UUID pu(Map<String, String> m, String k) {
+        String v = m.get(k);
+        return v == null || v.isEmpty() ? null : UUID.fromString(v);
+    }
+
+    private static void stamps(Map<String, String> m, long revision, String writer) {
+        m.put("revision", Long.toString(revision));
+        m.put("writer", writer == null ? "" : writer);
+    }
+
+    /** Spine rule 3 gate for decoders: both stamps must be present and parse. */
+    public static void requireStamps(Map<String, String> m) {
+        if (m.get("revision") == null || m.get("writer") == null || m.get("writer").isEmpty()) {
+            throw new IllegalArgumentException("shared record missing revision/writer stamp");
+        }
+        Long.parseLong(m.get("revision"));
+    }
+
+    public static long revisionOf(Map<String, String> m) {
+        return pl(m, "revision");
+    }
+
+    // ---------- CompanyRecord (20.3.1) ----------
+
+    public static Map<String, String> encodeCompany(Company co) {
+        Map<String, String> m = new TreeMap<>();
+        m.put("id", co.id().toString());
+        m.put("name", enc(co.name()));
+        m.put("ceo", co.ceo().toString());
+        m.put("board", joinUuid(co.board()));
+        List<String> emp = new ArrayList<>();
+        co.employees().forEach((id, joined) -> emp.add(id + "=" + joined));
+        emp.sort(String::compareTo);
+        m.put("employees", String.join(";", emp));
+        m.put("treasury", d(co.treasury()));
+        m.put("industry", enc(co.industry()));
+        m.put("industry-changed-at", Long.toString(co.industryChangedAt()));
+        m.put("created-at", Long.toString(co.createdAt()));
+        m.put("tenancy-grants", joinUuid(co.tenancyGrants()));
+        m.put("charters", joinUuid(co.charters()));
+        if (co.monopolyFaction() != null) {
+            m.put("monopoly.faction", co.monopolyFaction().toString());
+            m.put("monopoly.industry", enc(co.monopolyIndustry()));
+            m.put("monopoly.expires-at", Long.toString(co.monopolyExpiresAt()));
+        }
+        m.put("blessed-by", co.blessedBy() == null ? "" : co.blessedBy().toString());
+        m.put("vassal-of", co.vassalOf() == null ? "" : co.vassalOf().toString());
+        m.put("certified-until", Long.toString(co.certifiedUntil()));
+        m.put("expansion-frozen", Boolean.toString(co.expansionFrozen()));
+        m.put("last-audit-at", Long.toString(co.lastAuditAt()));
+        m.put("trade-suspended", Boolean.toString(co.tradeSuspended()));
+        m.put("suspended-by", co.suspendedBy() == null ? "" : co.suspendedBy().toString());
+        m.put("wage", d(co.wage()));
+        m.put("last-payday-at", Long.toString(co.lastPaydayAt()));
+        m.put("unpaid-wages", Boolean.toString(co.unpaidWages()));
+        m.put("debt", d(co.debt()));
+        m.put("debt-since", Long.toString(co.debtSince()));
+        if (co.pushoutCandidate() != null) {
+            m.put("pushout.candidate", co.pushoutCandidate().toString());
+            m.put("pushout.votes", joinUuid(co.pushoutVotes()));
+            m.put("pushout.ends-at", Long.toString(co.pushoutEndsAt()));
+        }
+        m.put("pushout.last-at", Long.toString(co.lastPushoutAt()));
+        m.put("strike.active", Boolean.toString(co.striking()));
+        m.put("strike.votes", joinUuid(co.strikeVotes()));
+        m.put("strike.strikers", joinUuid(co.strikers()));
+        m.put("strike.ends-at", Long.toString(co.strikeEndsAt()));
+        List<String> rc = new ArrayList<>();
+        co.rejoinCooldowns().forEach((id, until) -> rc.add(id + "=" + until));
+        rc.sort(String::compareTo);
+        m.put("rejoin-cooldowns", String.join(";", rc));
+        m.put("parent-company", co.parentCompany() == null ? "" : co.parentCompany().toString());
+        m.put("owner-faction", co.ownerFaction() == null ? "" : co.ownerFaction().toString());
+        m.put("bank.deposit-rate", d(co.bankDepositRate()));
+        m.put("bank.frozen", Boolean.toString(co.bankFrozen()));
+        m.put("bank.microloans", Boolean.toString(co.microloansEnabled()));
+        m.put("bank.npc", Boolean.toString(co.npcBank()));
+        m.put("bank.guarantee-faction", co.depositGuaranteeFaction() == null ? "" : co.depositGuaranteeFaction().toString());
+        m.put("owner-server", co.ownerServer() == null ? "" : co.ownerServer());
+        m.put("founding-server", co.foundingServer() == null ? "" : co.foundingServer());
+        m.put("home-faction", co.homeFaction() == null ? "" : co.homeFaction().toString());
+        List<String> hi = new ArrayList<>(co.holdingsIndex().keySet());
+        hi.sort(String::compareTo);
+        for (String server : hi) {
+            Company.HoldingsSummary h = co.holdingsIndex().get(server);
+            m.put("holdings." + server + ".claims", Integer.toString(h.claims()));
+            m.put("holdings." + server + ".hq", Boolean.toString(h.hq()));
+        }
+        stamps(m, co.revision(), co.writer());
+        return m;
+    }
+
+    public static Company decodeCompany(Map<String, String> m) {
+        requireStamps(m);
+        Company co = new Company(UUID.fromString(m.get("id")), dec(m.get("name")),
+                UUID.fromString(m.get("ceo")), pl(m, "created-at"));
+        co.board().addAll(parseUuids(m.get("board")));
+        String emp = m.get("employees");
+        if (emp != null && !emp.isEmpty()) {
+            for (String e : emp.split(";")) {
+                String[] kv = e.split("=", 2);
+                co.employees().put(UUID.fromString(kv[0]), Long.parseLong(kv[1]));
+            }
+        }
+        co.setTreasury(pd(m, "treasury"));
+        co.setIndustry(dec(m.get("industry")));
+        co.setIndustryChangedAt(pl(m, "industry-changed-at"));
+        co.tenancyGrants().addAll(parseUuids(m.get("tenancy-grants")));
+        co.charters().addAll(parseUuids(m.get("charters")));
+        if (pu(m, "monopoly.faction") != null) {
+            co.setMonopoly(pu(m, "monopoly.faction"), dec(m.get("monopoly.industry")), pl(m, "monopoly.expires-at"));
+        }
+        co.setBlessedBy(pu(m, "blessed-by"));
+        co.setVassalOf(pu(m, "vassal-of"));
+        co.setCertifiedUntil(pl(m, "certified-until"));
+        co.setExpansionFrozen(pb(m, "expansion-frozen"));
+        co.setLastAuditAt(pl(m, "last-audit-at"));
+        co.setTradeSuspended(pb(m, "trade-suspended"));
+        co.setSuspendedBy(pu(m, "suspended-by"));
+        co.setWage(pd(m, "wage"));
+        co.setLastPaydayAt(pl(m, "last-payday-at"));
+        co.setUnpaidWages(pb(m, "unpaid-wages"));
+        co.setDebt(pd(m, "debt"));
+        co.setDebtSince(pl(m, "debt-since"));
+        if (pu(m, "pushout.candidate") != null) {
+            co.setPushoutCandidate(pu(m, "pushout.candidate"));
+            co.pushoutVotes().addAll(parseUuids(m.get("pushout.votes")));
+            co.setPushoutEndsAt(pl(m, "pushout.ends-at"));
+        }
+        co.setLastPushoutAt(pl(m, "pushout.last-at"));
+        co.setStriking(pb(m, "strike.active"));
+        co.strikeVotes().addAll(parseUuids(m.get("strike.votes")));
+        co.strikers().addAll(parseUuids(m.get("strike.strikers")));
+        co.setStrikeEndsAt(pl(m, "strike.ends-at"));
+        String rc = m.get("rejoin-cooldowns");
+        if (rc != null && !rc.isEmpty()) {
+            for (String e : rc.split(";")) {
+                String[] kv = e.split("=", 2);
+                co.rejoinCooldowns().put(UUID.fromString(kv[0]), Long.parseLong(kv[1]));
+            }
+        }
+        co.setParentCompany(pu(m, "parent-company"));
+        co.setOwnerFaction(pu(m, "owner-faction"));
+        co.setBankDepositRate(pd(m, "bank.deposit-rate"));
+        co.setBankFrozen(pb(m, "bank.frozen"));
+        co.setMicroloansEnabled(Boolean.parseBoolean(m.getOrDefault("bank.microloans", "true")));
+        co.setNpcBank(pb(m, "bank.npc"));
+        co.setDepositGuaranteeFaction(pu(m, "bank.guarantee-faction"));
+        co.setOwnerServer(m.getOrDefault("owner-server", ""));
+        co.setFoundingServer(m.getOrDefault("founding-server", ""));
+        co.setHomeFaction(pu(m, "home-faction"));
+        for (String k : m.keySet()) {
+            if (k.startsWith("holdings.") && k.endsWith(".claims")) {
+                String server = k.substring("holdings.".length(), k.length() - ".claims".length());
+                co.holdingsIndex().put(server, new Company.HoldingsSummary(
+                        pi(m, k), pb(m, "holdings." + server + ".hq")));
+            }
+        }
+        co.setRevision(pl(m, "revision"));
+        co.setWriter(m.get("writer"));
+        return co;
+    }
+
+    // ---------- per-server local slice (20.3, companies-local.yml) ----------
+
+    /** The physical facts of ONE company on ONE server: never shared. */
+    public static Map<String, String> encodeLocalSlice(Company co) {
+        Map<String, String> m = new TreeMap<>();
+        m.put("id", co.id().toString());
+        List<String> claims = new ArrayList<>(co.claims());
+        claims.sort(String::compareTo);
+        m.put("claims", String.join(",", claims.stream().map(RecordCodec::enc).toList()));
+        List<String> ll = new ArrayList<>();
+        co.claimLandlords().forEach((k, v) -> ll.add(enc(k) + "=" + v));
+        ll.sort(String::compareTo);
+        m.put("claim-landlords", String.join(";", ll));
+        List<String> ev = new ArrayList<>();
+        co.evictionDeadlines().forEach((k, v) -> ev.add(enc(k) + "=" + v));
+        ev.sort(String::compareTo);
+        m.put("eviction-deadlines", String.join(";", ev));
+        m.put("hq", enc(co.hqKey()));
+        m.put("has-home", Boolean.toString(co.hasHome()));
+        if (co.hasHome()) {
+            m.put("home.world", enc(co.homeWorld()));
+            m.put("home.x", d(co.homeX()));
+            m.put("home.y", d(co.homeY()));
+            m.put("home.z", d(co.homeZ()));
+            m.put("home.yaw", Float.toString(co.homeYaw()));
+            m.put("home.pitch", Float.toString(co.homePitch()));
+        }
+        m.put("storage", co.storageData() == null ? "" : co.storageData());
+        return m;
+    }
+
+    public static void applyLocalSlice(Company co, Map<String, String> m) {
+        String claims = m.get("claims");
+        if (claims != null && !claims.isEmpty()) {
+            for (String s : claims.split(",")) {
+                co.claims().add(dec(s));
+            }
+        }
+        String ll = m.get("claim-landlords");
+        if (ll != null && !ll.isEmpty()) {
+            for (String e : ll.split(";")) {
+                String[] kv = e.split("=", 2);
+                co.claimLandlords().put(dec(kv[0]), UUID.fromString(kv[1]));
+            }
+        }
+        String ev = m.get("eviction-deadlines");
+        if (ev != null && !ev.isEmpty()) {
+            for (String e : ev.split(";")) {
+                String[] kv = e.split("=", 2);
+                co.evictionDeadlines().put(dec(kv[0]), Long.parseLong(kv[1]));
+            }
+        }
+        co.setHqKey(dec(m.get("hq")));
+        if (pb(m, "has-home")) {
+            co.setHome(dec(m.get("home.world")), pd(m, "home.x"), pd(m, "home.y"), pd(m, "home.z"),
+                    (float) pd(m, "home.yaw"), (float) pd(m, "home.pitch"));
+        }
+        String storage = m.get("storage");
+        co.setStorageData(storage == null || storage.isEmpty() ? null : storage);
+    }
+
+    // ---------- ListingRecord (20.3.2) ----------
+
+    public static Map<String, String> encodeListing(MarketListing l) {
+        Map<String, String> m = new TreeMap<>();
+        m.put("id", l.companyId().toString());
+        m.put("listed", Boolean.toString(l.listed()));
+        m.put("listed-at", Long.toString(l.listedAt()));
+        m.put("authorized", Integer.toString(l.authorized()));
+        m.put("last-price", d(l.lastPrice()));
+        m.put("prev-price", d(l.prevPrice()));
+        m.put("payout-ratio", d(l.payoutRatio()));
+        m.put("has-baseline", Boolean.toString(l.hasBaseline()));
+        m.put("treasury-at-last-close", d(l.treasuryAtLastClose()));
+        m.put("npc-trader", Boolean.toString(l.npcTrader()));
+        m.put("capital-flow-today", d(l.capitalFlowTodayValue()));
+        m.put("related-party-today", d(l.relatedPartyTodayValue()));
+        m.put("last-close-date", l.lastCloseDate());
+        List<String> h = new ArrayList<>();
+        l.holdings().forEach((k, v) -> {
+            if (v > 0) {
+                h.add(enc(k) + "=" + v);
+            }
+        });
+        h.sort(String::compareTo);
+        m.put("holdings", String.join(";", h));
+        List<String> es = new ArrayList<>();
+        l.escrows().forEach((loan, shares) -> es.add(loan + "=" + shares));
+        es.sort(String::compareTo);
+        m.put("escrows", String.join(";", es));
+        List<String> src = new ArrayList<>();
+        l.escrowSources().forEach((loan, split) -> {
+            List<String> parts = new ArrayList<>();
+            split.forEach((k, v) -> {
+                if (v > 0) {
+                    parts.add(enc(k) + ":" + v);
+                }
+            });
+            parts.sort(String::compareTo);
+            src.add(loan + "=" + String.join(",", parts));
+        });
+        src.sort(String::compareTo);
+        m.put("escrow-sources", String.join(";", src));
+        m.put("earnings-ring", joinDoubles(l.earningsRing()));
+        m.put("treasury-closes", joinDoubles(l.treasuryCloses()));
+        m.put("net-closes", joinDoubles(l.netCloses()));
+        m.put("price-history", joinDoubles(l.priceHistory()));
+        List<String> cs = new ArrayList<>();
+        l.controlSince().forEach((k, v) -> cs.add(enc(k) + "=" + v));
+        cs.sort(String::compareTo);
+        m.put("control-since", String.join(";", cs));
+        List<String> tt = new ArrayList<>();
+        l.tradedToday().forEach((k, v) -> {
+            if (v > 0) {
+                tt.add(enc(k) + "=" + v);
+            }
+        });
+        tt.sort(String::compareTo);
+        m.put("traded-today", String.join(";", tt));
+        List<String> ch = new ArrayList<>();
+        l.citizenHome().forEach((id, server) -> ch.add(id + "=" + server));
+        ch.sort(String::compareTo);
+        m.put("citizen-home", String.join(";", ch));
+        stamps(m, l.revision(), l.writer());
+        return m;
+    }
+
+    private static String joinDoubles(List<Double> values) {
+        List<String> out = new ArrayList<>();
+        values.forEach(v -> out.add(Double.toString(v)));
+        return String.join(",", out);
+    }
+
+    public static MarketListing decodeListing(Map<String, String> m) {
+        requireStamps(m);
+        MarketListing l = new MarketListing(UUID.fromString(m.get("id")));
+        l.setListed(pb(m, "listed"));
+        l.setListedAt(pl(m, "listed-at"));
+        l.setAuthorized(pi(m, "authorized"));
+        l.setLastPrice(pd(m, "last-price"));
+        l.setPrevPrice(pd(m, "prev-price"));
+        l.setPayoutRatio(pd(m, "payout-ratio"));
+        l.setHasBaseline(pb(m, "has-baseline"));
+        l.setTreasuryAtLastClose(pd(m, "treasury-at-last-close"));
+        l.setNpcTrader(pb(m, "npc-trader"));
+        l.setCapitalFlowToday(pd(m, "capital-flow-today"));
+        l.setRelatedPartyToday(pd(m, "related-party-today"));
+        l.setLastCloseDate(m.getOrDefault("last-close-date", ""));
+        String h = m.get("holdings");
+        if (h != null && !h.isEmpty()) {
+            for (String e : h.split(";")) {
+                String[] kv = e.split("=", 2);
+                l.holdings().put(dec(kv[0]), Integer.parseInt(kv[1]));
+            }
+        }
+        String es = m.get("escrows");
+        if (es != null && !es.isEmpty()) {
+            for (String e : es.split(";")) {
+                String[] kv = e.split("=", 2);
+                l.escrows().put(UUID.fromString(kv[0]), Integer.parseInt(kv[1]));
+            }
+        }
+        String src = m.get("escrow-sources");
+        if (src != null && !src.isEmpty()) {
+            for (String e : src.split(";")) {
+                String[] kv = e.split("=", 2);
+                Map<String, Integer> split = new java.util.HashMap<>();
+                if (!kv[1].isEmpty()) {
+                    for (String p : kv[1].split(",")) {
+                        String[] pv = p.split(":", 2);
+                        split.put(dec(pv[0]), Integer.parseInt(pv[1]));
+                    }
+                }
+                l.escrowSources().put(UUID.fromString(kv[0]), split);
+            }
+        }
+        parseDoubles(m.get("earnings-ring"), l.earningsRing());
+        parseDoubles(m.get("treasury-closes"), l.treasuryCloses());
+        parseDoubles(m.get("net-closes"), l.netCloses());
+        parseDoubles(m.get("price-history"), l.priceHistory());
+        String cs = m.get("control-since");
+        if (cs != null && !cs.isEmpty()) {
+            for (String e : cs.split(";")) {
+                String[] kv = e.split("=", 2);
+                l.controlSince().put(dec(kv[0]), Long.parseLong(kv[1]));
+            }
+        }
+        String tt = m.get("traded-today");
+        if (tt != null && !tt.isEmpty()) {
+            for (String e : tt.split(";")) {
+                String[] kv = e.split("=", 2);
+                l.tradedToday().put(dec(kv[0]), Integer.parseInt(kv[1]));
+            }
+        }
+        String ch = m.get("citizen-home");
+        if (ch != null && !ch.isEmpty()) {
+            for (String e : ch.split(";")) {
+                String[] kv = e.split("=", 2);
+                l.citizenHome().put(UUID.fromString(kv[0]), kv[1]);
+            }
+        }
+        l.setRevision(pl(m, "revision"));
+        l.setWriter(m.get("writer"));
+        return l;
+    }
+
+    private static void parseDoubles(String v, List<Double> out) {
+        if (v != null && !v.isEmpty()) {
+            for (String s : v.split(",")) {
+                out.add(Double.parseDouble(s));
+            }
+        }
+    }
+}

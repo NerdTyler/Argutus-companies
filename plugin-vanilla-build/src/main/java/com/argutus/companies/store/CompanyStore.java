@@ -269,6 +269,29 @@ public final class CompanyStore {
         write(companiesFile, yml);
     }
 
+    /**
+     * Section 20 posture (1.3.16 fix wave, L4/L7): with the shared
+     * book enabled, companies.yml keeps ONLY the per-server meta
+     * (scheduler stamps, government cooldowns, moles) and NO company
+     * entities - the shared records are the one entity book, and a
+     * local entity copy is exactly the forked book J12 forbids (and
+     * the resurrection vector for peer-dissolved companies). The
+     * loader reads the meta from a file with no companies section
+     * exactly as before.
+     */
+    public void saveMetaOnly() {
+        YamlConfiguration yml = new YamlConfiguration();
+        yml.set("meta.last-upkeep-date", lastUpkeepDate);
+        yml.set("meta.last-payday-at", lastPaydayAt);
+        for (Map.Entry<String, Long> e : govStamps.entrySet()) {
+            yml.set("meta.gov-stamps." + e.getKey(), e.getValue());
+        }
+        for (Map.Entry<UUID, UUID> e : moles.entrySet()) {
+            yml.set("moles." + e.getKey(), e.getValue().toString());
+        }
+        write(companiesFile, yml);
+    }
+
     // ------------------------------------------------------------------
 
     public List<Contract> loadContracts() {
@@ -360,7 +383,7 @@ public final class CompanyStore {
      * directory, then atomic-rename over the live file, so a crash or
      * power loss mid-save can never corrupt the only copy of the data.
      */
-    static void saveAtomic(File file, YamlConfiguration yml) throws IOException {
+    public static void saveAtomic(File file, YamlConfiguration yml) throws IOException {
         file.getParentFile().mkdirs();
         File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
         yml.save(tmp);

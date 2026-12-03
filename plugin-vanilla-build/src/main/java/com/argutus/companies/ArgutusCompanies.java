@@ -57,6 +57,11 @@ public final class ArgutusCompanies extends JavaPlugin {
         manager.setEconomy(economy);
         manager.setFactionsHook(new FactionsHook(getLogger()));
         manager.setCoreHook(new CoreHook(getLogger()));
+        // Cross-server spine (SPEC section 20): set BEFORE load so the
+        // shared records are the book the managers boot from.
+        if (!setupCrossServer()) {
+            return;
+        }
         manager.load();
         bankManager = new BankManager(this, manager, new BankStore(getDataFolder(), getLogger()));
         bankManager.load();
@@ -147,11 +152,84 @@ public final class ArgutusCompanies extends JavaPlugin {
         return prompts;
     }
 
+    /**
+     * Section 20.12 setup. Disabled (the default, and the rollback
+     * posture) = today's per-server books, bit-for-bit. Enabled
+     * without a server-id or shared-dir REFUSES enable - a half-
+     * configured unified book is worse than none. An enabled config
+     * whose shared directory is not mounted starts DEGRADED (J12):
+     * shared actions refuse, nothing falls back to a local book,
+     * and the minute tick retries the mount without a restart.
+     */
+    private boolean setupCrossServer() {
+        if (!getConfig().getBoolean("cross-server.enabled", false)) {
+            return true;
+        }
+        String serverId = getConfig().getString("cross-server.server-id", "");
+        String sharedDir = getConfig().getString("cross-server.shared-dir", "");
+        if (serverId == null || serverId.isBlank() || sharedDir == null || sharedDir.isBlank()) {
+            getLogger().severe("cross-server.enabled is true but cross-server.server-id / "
+                    + "cross-server.shared-dir are not both set - refusing to enable (SPEC 20.12).");
+            getServer().getPluginManager().disablePlugin(this);
+            return false;
+        }
+        int stale = getConfig().getInt("cross-server.lock-stale-seconds", 30);
+        com.argutus.companies.store.SharedRecordStore shared =
+                new com.argutus.companies.store.SharedRecordStore(
+                        java.nio.file.Path.of(sharedDir), serverId, stale, getLogger());
+        boolean degraded = !shared.available();
+        manager.setSharedStore(shared, degraded);
+        if (degraded) {
+            getLogger().severe("ArgutusCompanies cross-server: shared directory " + sharedDir
+                    + " is NOT available - starting in local-only DEGRADED mode (shared actions refuse; "
+                    + "no local fallback book is written). The mount is retried every minute.");
+        } else {
+            int[] recovered = shared.recoverJournals();
+            getLogger().info("ArgutusCompanies cross-server: server-id=" + serverId
+                    + ", shared book at " + sharedDir + " (journal recovery: "
+                    + recovered[0] + " committed, " + recovered[1] + " rolled forward, "
+                    + recovered[2] + " discarded).");
+        }
+        return true;
+    }
+
     private void minuteTick() {
+        // Cross-server degraded recovery (20.10): the mount may appear
+        // without a restart; journal recovery runs before trading.
+        if (manager.shared() != null && manager.crossServerDegraded() && manager.shared().available()) {
+            manager.setSharedStore(manager.shared(), false);
+            int[] recovered = manager.shared().recoverJournals();
+            // The local copies are a stale read view (every shared
+            // act refused while degraded): converge them on the book
+            // before anything else runs.
+            manager.resyncAfterRecovery();
+            if (marketManager != null) {
+                marketManager.resyncListingsAfterRecovery();
+            }
+            getLogger().info("ArgutusCompanies cross-server: shared directory recovered - degraded mode lifted "
+                    + "(journal recovery: " + recovered[0] + " committed, " + recovered[1]
+                    + " rolled forward, " + recovered[2] + " discarded).");
+        }
+        boolean degraded = manager.crossServerDegraded();
+        if (manager.shared() != null && !degraded) {
+            // Reconciliation (20.10, L7) FIRST: the local registries
+            // converge on the shared book before any drain or cycle
+            // judges them.
+            manager.refreshSharedBooks();
+            if (marketManager != null) {
+                marketManager.refreshSharedListings();
+            }
+            manager.drainStructuralIntents();
+        }
+        if (marketManager != null) {
+            marketManager.drainPayoutIntents();
+        }
         manager.dailyTick();
         // Banking servicing rides the same 04:00 cycle, AFTER wages/upkeep
         // (SPEC 18.5: a loan never starves a payroll into a strike).
-        if (bankManager != null) {
+        // In degraded mode servicing waits: its legs move shared
+        // treasuries and escrows (20.10).
+        if (bankManager != null && !degraded) {
             bankManager.dailyTick();
         }
         // The market close rides last (SPEC 19.10): sample, dividends,
@@ -164,7 +242,9 @@ public final class ArgutusCompanies extends JavaPlugin {
         manager.contractTick();
         manager.govTick();
         for (Company co : manager.companies().values()) {
-            if (co.pushoutActive()) {
+            if (co.pushoutActive() && manager.ownsCycle(co)) {
+                // Pushout tallies are owner-run (20.7, J15); vote-time
+                // calls from either server still resolve in the act.
                 manager.checkPushout(co);
             }
         }

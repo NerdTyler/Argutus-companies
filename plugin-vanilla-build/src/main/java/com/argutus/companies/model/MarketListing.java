@@ -61,6 +61,15 @@ public final class MarketListing {
     /** Machine-step flag (19.9): this company's treasury trades as an NPC investor. */
     private boolean npcTrader;
 
+    // Cross-server spine (SPEC section 20.3.2): stamps carried by the
+    // SHARED listing record only; inert when cross-server is disabled.
+    private long revision;
+    private String writer;
+    /** citizen uuid -> home server-id, learned at that citizen's first buy (20.6.4). */
+    private final Map<UUID, String> citizenHome = new HashMap<>();
+    /** Detroit date (yyyy-mm-dd) of the last unified close applied to this record (20.7). */
+    private String lastCloseDate = "";
+
     public MarketListing(UUID companyId) {
         this.companyId = companyId;
     }
@@ -328,4 +337,67 @@ public final class MarketListing {
     public Map<String, Integer> tradedToday() { return tradedToday; }
     public boolean npcTrader() { return npcTrader; }
     public void setNpcTrader(boolean v) { this.npcTrader = v; }
+
+    /**
+     * Section 20 refresh (1.3.16 fix wave): copy every field of
+     * {@code src} (a listing freshly decoded from the shared record)
+     * into this live object, preserving identity for holders of this
+     * reference. Listings carry no local physical slice (20.3.2), so
+     * the copy is total.
+     */
+    public void absorbFrom(MarketListing src) {
+        if (src == null || src == this) {
+            return;
+        }
+        this.listed = src.listed;
+        this.listedAt = src.listedAt;
+        this.authorized = src.authorized;
+        this.holdings.clear();
+        this.holdings.putAll(src.holdings);
+        this.escrows.clear();
+        this.escrows.putAll(src.escrows);
+        this.escrowSources.clear();
+        for (Map.Entry<UUID, Map<String, Integer>> e : src.escrowSources.entrySet()) {
+            this.escrowSources.put(e.getKey(), new java.util.HashMap<>(e.getValue()));
+        }
+        this.earningsRing.clear();
+        this.earningsRing.addAll(src.earningsRing);
+        this.treasuryCloses.clear();
+        this.treasuryCloses.addAll(src.treasuryCloses);
+        this.netCloses.clear();
+        this.netCloses.addAll(src.netCloses);
+        this.priceHistory.clear();
+        this.priceHistory.addAll(src.priceHistory);
+        this.lastPrice = src.lastPrice;
+        this.prevPrice = src.prevPrice;
+        this.payoutRatio = src.payoutRatio;
+        this.hasBaseline = src.hasBaseline;
+        this.treasuryAtLastClose = src.treasuryAtLastClose;
+        this.capitalFlowToday = src.capitalFlowToday;
+        this.relatedPartyToday = src.relatedPartyToday;
+        this.controlSince.clear();
+        this.controlSince.putAll(src.controlSince);
+        this.tradedToday.clear();
+        this.tradedToday.putAll(src.tradedToday);
+        this.npcTrader = src.npcTrader;
+        this.revision = src.revision;
+        this.writer = src.writer;
+        this.citizenHome.clear();
+        this.citizenHome.putAll(src.citizenHome);
+        this.lastCloseDate = src.lastCloseDate;
+    }
+
+    // ---------- cross-server spine stamps (section 20.3.2) ----------
+
+    public long revision() { return revision; }
+    public void setRevision(long v) { this.revision = Math.max(0, v); }
+    public String writer() { return writer; }
+    public void setWriter(String w) { this.writer = w; }
+    public Map<UUID, String> citizenHome() { return citizenHome; }
+    public String lastCloseDate() { return lastCloseDate; }
+    public void setLastCloseDate(String v) { this.lastCloseDate = v == null ? "" : v; }
+    public double capitalFlowTodayValue() { return capitalFlowToday; }
+    public void setCapitalFlowToday(double v) { this.capitalFlowToday = v; }
+    public double relatedPartyTodayValue() { return relatedPartyToday; }
+    public void setRelatedPartyToday(double v) { this.relatedPartyToday = Math.max(0, v); }
 }
