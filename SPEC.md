@@ -3205,6 +3205,46 @@ Build judgment calls beyond the brief (numbered for reversal):
   protocol; with the flag off none of this code runs. Reversal:
   the flag itself.
 
+## 21. Corporate HQ law — an HQ must exist, and its placement is judged (Companies 1.3.17, 2026-12-06, Tyler's order)
+
+Tyler's order, 2026-12-06: "allow a corporate office hq to must exist in faction territory depending on faction type and relation to company / who owns company etc." This section is that law. It does not replace §2/§3/§7 — it is the placement layer that sits on top of them and names, for the first time, the one question §3 and §7 answered only in pieces: **may this company designate an HQ here?**
+
+**The existence rule.** A company must have an HQ to build on its territory: the industry-site builds of NPCs §80 refuse a company whose HQ cannot be judged lawful (no HQ claim and no home-faction anchor reads as *no HQ*, and no HQ means no site). Founding a shell company still needs no land — incorporation (the first claim, which auto-designates the HQ under §2) is where the law first bites, exactly as §7's charter rows always implied.
+
+**The relation axis.** Judged against the faction owning the HQ's territory:
+
+- **STATE** — the faction's own company: anchored in its home faction and led by no player account (the state and NPC companies the faction's own machinery chartered into being; NPCs §25.8 state companies are the archetype).
+- **MEMBER** — the company's CEO belongs to that faction ("who owns the company" is the CEO, §1/§4).
+- **FOREIGN** — neither.
+
+**The matrix** (`logic/HqLawMath` defaults, tunable per cell under `hq-law.<gov>.state|member|foreign` in config; verdicts proven by `HqLawMathTest` over all 11 governments × 3 relations):
+
+| Government | STATE | MEMBER | FOREIGN |
+|---|---|---|---|
+| Fascist | free | **charter** | **charter** |
+| Monarchy | free | **charter** | **charter** |
+| Theocracy | free | tenancy | tenancy |
+| Feudal | free | tenancy | tenancy |
+| Junta | free | tenancy | tenancy |
+| Technocracy | free | free | tenancy |
+| Republic | free | free | tenancy |
+| Collective | free | free | tenancy |
+| Oligarchy | free | free | tenancy |
+| Warband | free | free | tenancy |
+| Anarchist | free | free | free |
+
+Wilderness (no territory faction) is always free. The charter rows are §7's granted-status rows verbatim — Fascist corporatism and the royal charter were always *incorporation* instruments; §21 extends them across the relation axis (a member's company is as chartered as a foreigner's: corporatism charters its own first). The tenancy rows name §3's grant as the designation instrument where no charter instrument exists: the theocracy's clerical licence, the feudal lord's fealty grant, and the junta's revocable favour are all, mechanically, the leadership's per-company grant. The open governments free their own members (a citizen's company is domestic) and ask the foreigner only for the §3 grant. The anarchist row is §7's: no permission regime exists to ask with.
+
+**Enforcement points** (and only these — §21 is not a standing audit):
+
+1. **Incorporation** — the first claim (which designates the HQ) is judged on the matrix. This supersedes the pre-1.3.17 climate-only charter check at that point, whose Fascist/Monarchy outcomes the matrix reproduces.
+2. **Relocation** — `/company sethq` is a fresh designation and is judged the same way (the pre-1.3.17 check there was likewise charter-only).
+3. **Industry sites** — NPCs §80 consults `CompanyManager.hqLawVerdict(companyId)` before starting a site or office build: the verdict over the company's *current* HQ (its HQ claim's landlord, or its home-faction anchor for claim-less NPC companies). Wilderness HQs judge free.
+
+**Grandfathering.** The law is never applied retroactively. A company already holding an HQ when 1.3.17 lands — MecCorp, the Argutus state miner, every live company — keeps it untouched; §21 speaks only at the next founding, relocation, or site build that company attempts. Nothing in this section seizes, evicts, or flags an existing HQ; §3 revocation and §17 keep their own processes for that.
+
+**The corporate office.** The HQ's physical seat is the CORPORATE_OFFICE build of NPCs §80 — a real structure raised by builders on the HQ territory once the site law above is satisfied. §21 governs *whether* it may stand; §80 governs the building of it.
+
 ## Provenance
 Designed in chat 2026-11-26/27 from the Armada #general-chat riffing
 (all4mario's "Ecological Logging and Forestry Guild / E.L.F.", Mr.Finch's

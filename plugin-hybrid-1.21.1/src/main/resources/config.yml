@@ -137,6 +137,25 @@ climate:
   oligarchy:   { charter-required: false, tax-rate: 0.01, upkeep-subsidy: 0,    contract-rate: 1.0,  first-window-min: 0 }
   anarchist:   { charter-required: false, tax-rate: 0,    upkeep-subsidy: 0,    contract-rate: 1.0,  first-window-min: 0, seizures-allowed: false }
 
+# Corporate HQ placement law (SPEC section 21). Whether a company may
+# designate an HQ in a faction's territory, per government x relation
+# (state = the faction's own company, member = the CEO belongs to the
+# faction, foreign = neither). Values: NONE (free), TENANCY (the
+# faction's tenancy grant), CHARTER (the faction's charter). These are
+# the SPEC defaults; retune a cell without touching the others.
+hq-law:
+  fascist:     { state: NONE, member: CHARTER, foreign: CHARTER }
+  monarchy:    { state: NONE, member: CHARTER, foreign: CHARTER }
+  theocracy:   { state: NONE, member: TENANCY, foreign: TENANCY }
+  feudal:      { state: NONE, member: TENANCY, foreign: TENANCY }
+  junta:       { state: NONE, member: TENANCY, foreign: TENANCY }
+  technocracy: { state: NONE, member: NONE,    foreign: TENANCY }
+  republic:    { state: NONE, member: NONE,    foreign: TENANCY }
+  collective:  { state: NONE, member: NONE,    foreign: TENANCY }
+  oligarchy:   { state: NONE, member: NONE,    foreign: TENANCY }
+  warband:     { state: NONE, member: NONE,    foreign: TENANCY }
+  anarchist:   { state: NONE, member: NONE,    foreign: NONE }
+
 # Cross-server companies + unified exchange (SPEC section 20).
 # Disabled by default: the pre-migration and rollback posture - with
 # the flag off, the per-server books behave exactly as before.

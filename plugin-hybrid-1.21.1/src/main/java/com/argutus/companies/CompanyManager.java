@@ -77,6 +77,7 @@ public final class CompanyManager {
     private final ArgutusCompanies plugin;
     private final CompanyStore store;
     private final ClimateTable climate;
+    private final com.argutus.companies.logic.HqLawTable hqLaw;
     private Economy economy;
     private FactionsHook factions;
     private CoreHook core;
@@ -107,6 +108,7 @@ public final class CompanyManager {
         this.plugin = plugin;
         this.store = store;
         this.climate = new ClimateTable(plugin.getConfig());
+        this.hqLaw = new com.argutus.companies.logic.HqLawTable(plugin.getConfig());
     }
 
     public void setEconomy(Economy economy) { this.economy = economy; }
@@ -1210,6 +1212,77 @@ public final class CompanyManager {
         return center == null ? null : factions.claimOwnerAt(center, null);
     }
 
+    // ---------- HQ placement law (SPEC section 21) ----------
+
+    public com.argutus.companies.logic.HqLawTable hqLaw() { return hqLaw; }
+
+    /**
+     * Section 21: the company's relation to a territory faction.
+     * STATE - the faction's own company: anchored in its home faction
+     * and led by no player account (NPC/state-led; the state chartered
+     * it into being at founding, section 25.8 in NPCs). MEMBER - the
+     * CEO belongs to the faction. FOREIGN - neither.
+     */
+    public com.argutus.companies.logic.HqLawMath.Relation relationOf(Company co, UUID landlordId) {
+        if (co == null || landlordId == null) return com.argutus.companies.logic.HqLawMath.Relation.FOREIGN;
+        if (landlordId.equals(co.homeFaction()) && factions != null
+                && factions.factionOf(co.ceo()) == null
+                && !org.bukkit.Bukkit.getOfflinePlayer(co.ceo()).hasPlayedBefore()) {
+            return com.argutus.companies.logic.HqLawMath.Relation.STATE;
+        }
+        if (factions != null) {
+            FactionsHook.FactionInfo mine = factions.factionOf(co.ceo());
+            if (mine != null && landlordId.equals(mine.id())) {
+                return com.argutus.companies.logic.HqLawMath.Relation.MEMBER;
+            }
+        }
+        return com.argutus.companies.logic.HqLawMath.Relation.FOREIGN;
+    }
+
+    /**
+     * Section 21: judge one HQ designation (incorporation claim or
+     * relocation) in a landlord's territory. Returns null when lawful,
+     * else the player-facing refusal naming the missing instrument.
+     * Wilderness (no landlord) is always lawful. Existing companies
+     * are never judged retroactively - this runs only at the moment
+     * of designation (section 21 grandfathering).
+     */
+    public String hqDesignationRefusal(Company co, FactionsHook.FactionInfo landlord) {
+        if (co == null || landlord == null) return null;
+        var verdict = hqLaw.verdict(landlord.governmentId(), relationOf(co, landlord.id()),
+                co.charters().contains(landlord.id()), co.tenancyGrants().contains(landlord.id()));
+        if (verdict.lawful()) return null;
+        if ("charter".equals(verdict.missing())) {
+            return landlord.name() + " (" + landlord.governmentId() + ") requires a charter before an HQ "
+                    + "may sit in its territory. Their leadership: /company charter grant " + co.name();
+        }
+        return landlord.name() + " (" + landlord.governmentId() + ") requires its tenancy permission before an HQ "
+                + "may sit in its territory. Their leadership: /company tenancy grant " + co.name();
+    }
+
+    /**
+     * Section 21: the standing verdict over a company's CURRENT HQ,
+     * for cross-plugin gates (NPCs industry sites). Returns null when
+     * the HQ is lawful (or sits in the wilderness), else the refusal.
+     * A company with no HQ claim is judged on its home-faction anchor
+     * (the NPC-company posture); a company with neither has no HQ and
+     * is refused - an HQ must exist before a site may be built.
+     */
+    public String hqLawVerdict(UUID companyId) {
+        Company co = byId(companyId);
+        if (co == null) return "Company not found.";
+        if (co.hqKey() != null) {
+            UUID landlordId = co.claimLandlords().get(co.hqKey());
+            if (landlordId == null) return null; // wilderness HQ: no state to answer to
+            if (factions == null) return null; // no Factions read: fail-soft, like the other seams
+            return hqDesignationRefusal(co, factions.byId(landlordId, null));
+        }
+        if (co.homeFaction() != null && factions != null) {
+            return hqDesignationRefusal(co, factions.byId(co.homeFaction(), null));
+        }
+        return co.name() + " has no HQ - designate one before building an industry site.";
+    }
+
     // ---------- founding / membership (SPEC section 1) ----------
 
     public String createCompany(Player founder, String name) {
@@ -1615,7 +1688,6 @@ public final class CompanyManager {
         String landlordGov = landlord == null ? null : landlord.governmentId();
         boolean isFirstClaim = co.claims().isEmpty();
         if (landlord != null) {
-            ClimateTable.Climate lc = climateOf(landlordGov);
             boolean anarchist = "anarchist".equalsIgnoreCase(landlordGov);
             if (!anarchist && !co.tenancyGrants().contains(landlordId)) {
                 return "This land belongs to " + landlord.name() + " - you need their tenancy permission first "
@@ -1629,9 +1701,16 @@ public final class CompanyManager {
                     return other.name() + " holds " + landlord.name() + "'s monopoly for your industry here.";
                 }
             }
-            if (isFirstClaim && lc.charterRequired() && !co.charters().contains(landlordId)) {
-                return landlord.name() + " (" + landlordGov + ") requires a charter before a company may "
-                        + "incorporate (HQ) in its territory. Their leadership: /company charter grant " + co.name();
+            // Section 21: the first claim IS the incorporation - the HQ
+            // designation is judged on the government x relation matrix
+            // (this supersedes the old climate charter-only check, whose
+            // Fascist/Monarchy rows the matrix reproduces, and adds the
+            // STATE exemption + the tenancy-instrument governments).
+            if (isFirstClaim) {
+                String hqRefusal = hqDesignationRefusal(co, landlord);
+                if (hqRefusal != null) {
+                    return hqRefusal;
+                }
             }
         }
         double cost = plugin.getConfig().getDouble("land.claim-cost", 25);
@@ -1713,11 +1792,12 @@ public final class CompanyManager {
         }
         UUID landlordId = co.claimLandlords().get(key);
         if (landlordId != null && factions != null) {
+            // Section 21: relocation is a fresh designation - judged on
+            // the same government x relation matrix as incorporation.
             FactionsHook.FactionInfo landlord = factions.byId(landlordId, player.getUniqueId());
-            if (landlord != null && climateOf(landlord.governmentId()).charterRequired()
-                    && !co.charters().contains(landlordId)) {
-                return landlord.name() + " (" + landlord.governmentId() + ") requires a charter before an HQ "
-                        + "may sit in its territory.";
+            String hqRefusal = hqDesignationRefusal(co, landlord);
+            if (hqRefusal != null) {
+                return hqRefusal;
             }
         }
         if (shared != null) {
