@@ -98,6 +98,20 @@ public final class CompanyManager {
     private final Map<UUID, Company> companies = new HashMap<>();
     private final Map<UUID, UUID> membership = new HashMap<>(); // player -> company id
     private final Map<UUID, Contract> contracts = new HashMap<>();
+    /**
+     * Section 22 (1.3.19): the shared-board bookkeeping. Baselines
+     * are the shard field-maps this server last wrote or absorbed,
+     * per contract - the dirty check that lets save() publish only
+     * real changes, and the peer-truth comparison when a publish is
+     * refused. publishedBoardIds is the set of contract ids this
+     * server's in-memory board held at the last publish: an id that
+     * vanishes from the map was removed by the NPCs Director undo
+     * (its hook deletes from the map and calls save), which the
+     * publish leg translates into a shard delete - gated on the
+     * fresh record still being OPEN.
+     */
+    private final Map<UUID, Map<String, String>> contractBaselines = new HashMap<>();
+    private final Set<UUID> publishedBoardIds = new HashSet<>();
     private final Map<UUID, Invite> invites = new HashMap<>();
     private final Map<UUID, Long> homeCooldowns = new HashMap<>();
     private final Map<UUID, CollectivizeVote> collectivizeVotes = new HashMap<>();
@@ -163,6 +177,13 @@ public final class CompanyManager {
                 membership.put(member, co.id());
             }
         }
+        // Section 22: the contract board converges the same way -
+        // the local file's entries install (a degraded first boot
+        // may never have migrated), map-held records publish, and
+        // the board refreshes from the shards before any act runs.
+        migrateLocalContracts();
+        publishContracts();
+        refreshContracts();
     }
 
     public com.argutus.companies.store.SharedRecordStore shared() { return shared; }
@@ -501,9 +522,361 @@ public final class CompanyManager {
             // save() writes no entity book until the mount recovers.
         }
         contracts.clear();
-        for (Contract ct : store.loadContracts()) {
-            if (ct.state() == Contract.State.OPEN || ct.state() == Contract.State.ACCEPTED) {
-                contracts.put(ct.id(), ct);
+        contractBaselines.clear();
+        publishedBoardIds.clear();
+        if (shared != null && shared.available()) {
+            // Section 22 (1.3.19): the board is the shared shards.
+            // First boot migrates the local contracts.yml into the
+            // book; every boot then reads the board from the shards.
+            loadSharedContracts();
+        } else {
+            // Cross-server off: the local board, exactly as before.
+            // Degraded (shared set but the mount is gone): the local
+            // file is the read view only - contract acts refuse and
+            // save() writes no board until the mount recovers (22.6).
+            for (Contract ct : store.loadContracts()) {
+                if (ct.state() == Contract.State.OPEN || ct.state() == Contract.State.ACCEPTED) {
+                    contracts.put(ct.id(), ct);
+                }
+            }
+        }
+    }
+
+    /**
+     * Section 22 boot: migrate this server's local board into the
+     * shared book (ContractMigration: create-if-absent, the shard
+     * wins a collision), empty the local file once nothing failed,
+     * then build the in-memory board from the shards - the peer's
+     * contracts included. Terminal shards stay in the book as
+     * history; the live board holds OPEN + ACCEPTED, as the local
+     * board always did.
+     */
+    private void loadSharedContracts() {
+        migrateLocalContracts();
+        int live = 0;
+        for (UUID id : shared.recordIds(
+                com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT)) {
+            var snap = shared.readFresh(
+                    com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT, id);
+            if (snap == null) {
+                continue;
+            }
+            try {
+                Contract ct = com.argutus.companies.logic.RecordCodec.decodeContract(snap.fields());
+                contractBaselines.put(id, snap.fields());
+                if (ContractMath.isLive(ct.state())) {
+                    contracts.put(id, ct);
+                    publishedBoardIds.add(id);
+                    live++;
+                }
+            } catch (IllegalArgumentException e) {
+                plugin.getLogger().warning("ArgutusCompanies cross-server: skipping malformed"
+                        + " shared contract " + id + ": " + e.getMessage());
+            }
+        }
+        plugin.getLogger().info("ArgutusCompanies cross-server: shared contract board loaded - "
+                + live + " live contract(s) across both servers.");
+    }
+
+    /**
+     * The section 22 migration step, shared by the boot load and
+     * the degraded-recovery resync: install every local contracts.yml
+     * entry into the shared book (create-if-absent; the shard wins a
+     * collision), then empty the local file once nothing failed.
+     */
+    private void migrateLocalContracts() {
+        List<Contract> local = store.loadContracts();
+        if (local.isEmpty()) {
+            return;
+        }
+        var result = com.argutus.companies.store.ContractMigration.migrate(
+                shared, local, plugin.getLogger());
+        plugin.getLogger().info("ArgutusCompanies cross-server: contract board migration - "
+                + result.created() + " installed, " + result.collisions()
+                + " already shared (shared record kept), " + result.failed() + " failed.");
+        if (result.failed() == 0) {
+            store.clearContracts();
+        }
+    }
+
+    // ---------- cross-server contract board (SPEC section 22) ----------
+
+    /** This server's cross-server id, or null when the spine is off. */
+    public String serverId() {
+        return shared == null ? null : shared.serverId();
+    }
+
+    /** After a successful shard write of ct: adopt the disk stamps + baseline. */
+    private void primeContract(Contract ct) {
+        var snap = shared.readFresh(
+                com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT, ct.id());
+        if (snap != null) {
+            ct.setRevision(snap.revision());
+            ct.setWriter(snap.writer());
+            contractBaselines.put(ct.id(), snap.fields());
+        }
+    }
+
+    /** Record equality for the dirty check: everything but the spine stamps. */
+    private static boolean sameContractRecord(Map<String, String> a, Map<String, String> b) {
+        if (a == null || b == null) {
+            return a == b;
+        }
+        Map<String, String> x = new java.util.TreeMap<>(a);
+        Map<String, String> y = new java.util.TreeMap<>(b);
+        x.remove("revision");
+        x.remove("writer");
+        y.remove("revision");
+        y.remove("writer");
+        return x.equals(y);
+    }
+
+    /**
+     * Refresh one contract from its shard before an act JUDGES it
+     * (spine rule 1, the refreshCompany discipline): the peer's
+     * writes from seconds ago are the state this server acts on.
+     * Skipped while the local copy carries an unsynced change (the
+     * next save publishes it first - the N2 guard).
+     */
+    public void refreshContract(Contract ct) {
+        if (shared == null || ct == null || crossServerDegraded()) {
+            return;
+        }
+        Map<String, String> baseline = contractBaselines.get(ct.id());
+        if (baseline != null && !sameContractRecord(
+                com.argutus.companies.logic.RecordCodec.encodeContract(ct), baseline)) {
+            return;
+        }
+        var snap = shared.readFresh(
+                com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT, ct.id());
+        if (snap == null) {
+            return;
+        }
+        try {
+            ct.absorbFrom(com.argutus.companies.logic.RecordCodec.decodeContract(snap.fields()));
+            contractBaselines.put(ct.id(), snap.fields());
+        } catch (IllegalArgumentException ignored) {
+        }
+    }
+
+    /**
+     * Refresh the whole board from the shards: absorb the peer's
+     * transitions into the local copies and pick up contracts the
+     * peer posted since the last refresh. Runs at board renders, at
+     * the minute tick's reconciliation and at the expiry sweep.
+     */
+    public void refreshContracts() {
+        if (shared == null || crossServerDegraded()) {
+            return;
+        }
+        // A baseline-tracked contract whose shard is gone was
+        // retracted by the peer's undo (or quarantined corrupt):
+        // it leaves this board too - trading on a vanished record
+        // would invent a job the book no longer holds.
+        java.util.Set<UUID> shardIds = new java.util.HashSet<>(shared.recordIds(
+                com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT));
+        for (UUID id : new ArrayList<>(contracts.keySet())) {
+            if (contractBaselines.containsKey(id) && !shardIds.contains(id)) {
+                contracts.remove(id);
+                contractBaselines.remove(id);
+                publishedBoardIds.remove(id);
+                plugin.getLogger().info("ArgutusCompanies cross-server: contract " + id
+                        + " vanished from the shared book - removed from the local board.");
+            }
+        }
+        for (UUID id : shardIds) {
+            var snap = shared.readFresh(
+                    com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT, id);
+            if (snap == null) {
+                continue;
+            }
+            try {
+                Contract fresh = com.argutus.companies.logic.RecordCodec.decodeContract(snap.fields());
+                Contract local = contracts.get(id);
+                if (local == null) {
+                    contractBaselines.put(id, snap.fields());
+                    if (ContractMath.isLive(fresh.state())) {
+                        contracts.put(id, fresh);
+                        publishedBoardIds.add(id);
+                    }
+                } else {
+                    Map<String, String> baseline = contractBaselines.get(id);
+                    if (baseline == null || sameContractRecord(
+                            com.argutus.companies.logic.RecordCodec.encodeContract(local), baseline)) {
+                        local.absorbFrom(fresh);
+                        contractBaselines.put(id, snap.fields());
+                    }
+                }
+            } catch (IllegalArgumentException e) {
+                plugin.getLogger().warning("ArgutusCompanies cross-server: skipping malformed"
+                        + " shared contract " + id + ": " + e.getMessage());
+            }
+        }
+    }
+
+    /** The outcome of a gated shard transition (22.3). */
+    private enum Claim { WON, LOST, LOCAL }
+
+    /**
+     * Claim a state transition on the shard (22.3): under the
+     * store's lock + revision gate, the FRESH record must still
+     * stand in a state {@code target} can be claimed from
+     * (ContractMath.transitionClaimable); the local copy's intended
+     * state is written only then. WON = this server owns the
+     * transition and may move the escrow money; LOST = the peer
+     * moved the record first (the local copy is converged on the
+     * disk truth before returning) and NO money may move; LOCAL =
+     * cross-server off, the caller proceeds exactly as before.
+     * Callers mutate the local copy to the intended state BEFORE
+     * claiming and move money only on WON/LOCAL.
+     */
+    private Claim claimContract(Contract ct, Contract.State target) {
+        if (shared == null) {
+            return Claim.LOCAL;
+        }
+        if (crossServerDegraded()) {
+            return Claim.LOST;
+        }
+        var result = shared.mutate(
+                com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT, ct.id(), fields -> {
+                    Contract fresh;
+                    try {
+                        fresh = com.argutus.companies.logic.RecordCodec.decodeContract(fields);
+                    } catch (IllegalArgumentException e) {
+                        return null;
+                    }
+                    if (!ContractMath.transitionClaimable(fresh.state(), target)) {
+                        return null;
+                    }
+                    int freshDelivered = fresh.delivered();
+                    fresh.absorbFrom(ct);
+                    // Delivered counts only ever grow (applyDelivery's
+                    // own merge): a peer delivery that landed after
+                    // the caller's refresh must not regress.
+                    fresh.setDelivered(Math.max(freshDelivered, ct.delivered()));
+                    return com.argutus.companies.logic.RecordCodec.encodeContract(fresh);
+                });
+        var snap = shared.readFresh(
+                com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT, ct.id());
+        if (snap != null) {
+            try {
+                ct.absorbFrom(com.argutus.companies.logic.RecordCodec.decodeContract(snap.fields()));
+                contractBaselines.put(ct.id(), snap.fields());
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        return result == com.argutus.companies.store.SharedRecordStore.MutateResult.OK
+                ? Claim.WON : Claim.LOST;
+    }
+
+    /**
+     * The save() contract leg with the spine on (22.5): publish the
+     * in-memory board to the shards. New records (posted here, or
+     * inserted into the map by the NPCs hook) are created; changed
+     * records go through the publish gate
+     * (ContractMath.publishTransitionLegal) so a map-driven write
+     * can never overwrite a peer's settled state; removals from the
+     * map (the NPCs Director undo) delete the shard only while the
+     * fresh record is still OPEN. Refused publishes converge the
+     * local copy on the peer's truth and log - money never follows
+     * a refused publish from this path (the hook that moved the
+     * record owns its settlement, as it did per-server).
+     */
+    public void publishContracts() {
+        if (shared == null || crossServerDegraded()) {
+            return;
+        }
+        for (Contract ct : new ArrayList<>(contracts.values())) {
+            Map<String, String> baseline = contractBaselines.get(ct.id());
+            if (baseline == null) {
+                if (ct.originServer() == null) {
+                    ct.setOriginServer(shared.serverId());
+                }
+                if (shared.create(com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT,
+                        ct.id(), com.argutus.companies.logic.RecordCodec.encodeContract(ct))) {
+                    primeContract(ct);
+                    publishedBoardIds.add(ct.id());
+                    continue;
+                }
+                var snap = shared.readFresh(
+                        com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT, ct.id());
+                if (snap == null) {
+                    plugin.getLogger().warning("ArgutusCompanies cross-server: contract "
+                            + ct.id() + " could not be installed into the shared book.");
+                    continue;
+                }
+                contractBaselines.put(ct.id(), snap.fields());
+                baseline = snap.fields();
+            }
+            if (sameContractRecord(
+                    com.argutus.companies.logic.RecordCodec.encodeContract(ct), baseline)) {
+                publishedBoardIds.add(ct.id());
+                continue;
+            }
+            var result = shared.mutate(
+                    com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT, ct.id(), fields -> {
+                        Contract fresh;
+                        try {
+                            fresh = com.argutus.companies.logic.RecordCodec.decodeContract(fields);
+                        } catch (IllegalArgumentException e) {
+                            return null;
+                        }
+                        if (!ContractMath.publishTransitionLegal(fresh.state(), ct.state())) {
+                            return null;
+                        }
+                        int freshDelivered = fresh.delivered();
+                        fresh.absorbFrom(ct);
+                        fresh.setDelivered(Math.max(freshDelivered, ct.delivered()));
+                        return com.argutus.companies.logic.RecordCodec.encodeContract(fresh);
+                    });
+            if (result == com.argutus.companies.store.SharedRecordStore.MutateResult.OK) {
+                primeContract(ct);
+            } else {
+                plugin.getLogger().warning("ArgutusCompanies cross-server: contract " + ct.id()
+                        + " publish refused - the shared record has moved on;"
+                        + " the local copy is refreshed to the shared truth.");
+                refreshContract(ct);
+            }
+            publishedBoardIds.add(ct.id());
+        }
+        for (UUID id : new ArrayList<>(publishedBoardIds)) {
+            if (contracts.containsKey(id)) {
+                continue;
+            }
+            publishedBoardIds.remove(id);
+            var snap = shared.readFresh(
+                    com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT, id);
+            if (snap == null) {
+                contractBaselines.remove(id);
+                continue;
+            }
+            Contract fresh;
+            try {
+                fresh = com.argutus.companies.logic.RecordCodec.decodeContract(snap.fields());
+            } catch (IllegalArgumentException e) {
+                contractBaselines.remove(id);
+                continue;
+            }
+            switch (fresh.state()) {
+                case OPEN -> {
+                    if (shared.delete(
+                            com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT, id)) {
+                        contractBaselines.remove(id);
+                        plugin.getLogger().info("ArgutusCompanies cross-server: contract " + id
+                                + " removed from the shared board (local undo).");
+                    }
+                }
+                case ACCEPTED -> {
+                    // The undo raced an acceptance on the peer: live
+                    // work now, not a posting to retract.
+                    contracts.put(id, fresh);
+                    publishedBoardIds.add(id);
+                    contractBaselines.put(id, snap.fields());
+                    plugin.getLogger().warning("ArgutusCompanies cross-server: contract " + id
+                            + " was accepted on the peer while a local undo was pending"
+                            + " - restored to the board.");
+                }
+                default -> contractBaselines.remove(id); // settled history stays sharded
             }
         }
     }
@@ -522,7 +895,13 @@ public final class CompanyManager {
         // can resurrect a peer-dissolved company from a stale file.
         store.saveMetaOnly();
         saveLocalSlices();
-        store.saveContracts(new ArrayList<>(contracts.values()));
+        // Section 22 (1.3.19): with the spine on, contracts publish
+        // to the shared shards - contracts.yml is never written
+        // again, so no degraded window can fork a private board
+        // (the same J12 posture as the company entities). While
+        // degraded the publish leg itself refuses: the in-memory
+        // board is a read view and nothing is written anywhere.
+        publishContracts();
         if (!crossServerDegraded()) {
             for (Company co : new ArrayList<>(companies.values())) {
                 syncSharedCompany(co);
@@ -658,6 +1037,8 @@ public final class CompanyManager {
         if (shared == null || bookSync == null || crossServerDegraded()) {
             return;
         }
+        // Section 22: the contract board converges on the same tick.
+        refreshContracts();
         Set<UUID> bookIds = bookSync.sharedCompanyIds();
         Map<UUID, Map<String, String>> slices = null;
         for (UUID id : bookIds) {
@@ -1359,13 +1740,16 @@ public final class CompanyManager {
         }
         // Contracts accepted by this company fall back to refunded escrow.
         for (Contract ct : new ArrayList<>(contracts.values())) {
+            refreshContract(ct); // judged on the fresh record (22.3)
             if (co.id().equals(ct.acceptorCompany()) && ct.state() == Contract.State.ACCEPTED) {
-                refundEscrow(ct);
                 ct.setState(Contract.State.CANCELLED);
-            }
-            if (ct.posterType() == Contract.PosterType.COMPANY && co.id().equals(ct.posterId())
+                if (claimContract(ct, Contract.State.CANCELLED) != Claim.LOST) {
+                    refundEscrow(ct);
+                }
+            } else if (ct.posterType() == Contract.PosterType.COMPANY && co.id().equals(ct.posterId())
                     && ct.state() == Contract.State.OPEN) {
                 ct.setState(Contract.State.CANCELLED); // its escrow dies with the company treasury
+                claimContract(ct, Contract.State.CANCELLED);
             }
         }
         store.moles().values().removeIf(v -> v.equals(co.id()));
@@ -2557,10 +2941,12 @@ public final class CompanyManager {
         if (reward <= 0) {
             return "The reward must be positive.";
         }
-        if (type == Contract.PosterType.COMPANY && crossServerDegraded()) {
-            // A company-posted contract escrows from the SHARED
-            // treasury: refused degraded (20.10). Player/faction
-            // escrows move no shared-book figure and still post.
+        if (crossServerDegraded()) {
+            // Section 22: with the spine on, EVERY posting creates a
+            // shared shard (before 1.3.19 only company postings
+            // refused degraded, when the board was local and only
+            // their escrow touched the shared book). A local-only
+            // post would fork the unified board - refused (20.10).
             return com.argutus.companies.logic.CrossServerMath.DEGRADED_REFUSAL;
         }
         // One shared description limit for the GUI wizard and the text
@@ -2611,6 +2997,26 @@ public final class CompanyManager {
                 item, amount, description, reward, openToIndividuals,
                 System.currentTimeMillis(), System.currentTimeMillis() + hours * 3_600_000L);
         contracts.put(ct.id(), ct);
+        if (shared != null) {
+            // Section 22: the posting IS the shard create - stamped
+            // with this server as the origin (delivery is physical:
+            // the designated chest lives here). A failed create
+            // refunds the escrow in full and refuses: no shard, no
+            // contract, no held money.
+            ct.setOriginServer(shared.serverId());
+            if (!shared.create(com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT,
+                    ct.id(), com.argutus.companies.logic.RecordCodec.encodeContract(ct))) {
+                contracts.remove(ct.id());
+                refundEscrow(ct);
+                plugin.getLogger().severe("ArgutusCompanies cross-server: contract " + ct.id()
+                        + " could not be installed into the shared book - posting refused,"
+                        + " escrow refunded.");
+                return "The shared contract board is unavailable - contract not posted,"
+                        + " escrow refunded.";
+            }
+            primeContract(ct);
+            publishedBoardIds.add(ct.id());
+        }
         save();
         return null;
     }
@@ -2646,6 +3052,11 @@ public final class CompanyManager {
      * waived payout books as a gift (see completeContract).
      */
     public String acceptContract(Player actor, Contract ct, boolean asGift) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal; // acceptance claims a shard transition: refused degraded (22.6)
+        }
+        refreshContract(ct); // judged on the fresh record, not the cached copy (22.3)
         if (asGift) {
             Company giftCo = companyOf(actor.getUniqueId());
             boolean ceo = giftCo != null && giftCo.roleOf(actor.getUniqueId()) == Role.CEO;
@@ -2702,6 +3113,12 @@ public final class CompanyManager {
         if (asGift) {
             ct.setGiftDeclared(true);
         }
+        if (claimContract(ct, Contract.State.ACCEPTED) == Claim.LOST) {
+            // The peer accepted it in the window since the refresh:
+            // exactly one winner (22.3) - the local copy already
+            // shows the winner's stamp.
+            return "That contract was just taken - it is no longer open.";
+        }
         save();
         return null;
     }
@@ -2711,6 +3128,7 @@ public final class CompanyManager {
         if (refusal != null) {
             return refusal; // completion pays the shared book: refused degraded (20.10)
         }
+        refreshContract(ct); // the quota tally is judged on the fresh record (22.3)
         if (ct.state() != Contract.State.ACCEPTED || ct.kind() != Contract.Kind.DELIVERY) {
             return "That contract is not an accepted delivery contract.";
         }
@@ -2747,26 +3165,98 @@ public final class CompanyManager {
                 toRemove -= take;
             }
         }
-        applyDelivery(ct, give);
+        int credited = applyDelivery(ct, give);
+        if (credited < give) {
+            // The tally moved under us (22.3): the un-credited part
+            // goes back into the hauler's hands - items never vanish
+            // into a quota the peer already filled.
+            int back = give - credited;
+            var leftover = actor.getInventory().addItem(new ItemStack(mat, back));
+            leftover.values().forEach(it -> actor.getWorld().dropItemNaturally(actor.getLocation(), it));
+        }
+        if (credited <= 0) {
+            return "That contract was just settled on the other server - your items were returned.";
+        }
         return null;
     }
 
-    /** Shared delivery tail: credit the quota; meeting it pays out (command and chest paths alike). */
-    private void applyDelivery(Contract ct, int give) {
-        ct.setDelivered(ct.delivered() + give);
-        if (ct.delivered() >= ct.amount()) {
+    /**
+     * Shared delivery tail: credit the quota; meeting it pays out
+     * (command and chest paths alike). Returns the count actually
+     * credited. With the spine on (22.3) the count merges onto the
+     * FRESH shard under the revision gate - two haulers on two
+     * servers add to one tally, and only the write that crosses the
+     * quota flips the record to COMPLETED, so only that server pays
+     * out. A lost race credits 0 and the caller refunds the items.
+     */
+    private int applyDelivery(Contract ct, int give) {
+        if (shared == null) {
+            ct.setDelivered(ct.delivered() + give);
+            if (ct.delivered() >= ct.amount()) {
+                completeContract(ct);
+                // Audit-fix SMALL-3: a gift-declared completion was NOT
+                // paid out (completeContract already announced the
+                // waiver) — the paid-out line fires only for non-gift
+                // deliveries, exactly as before. The contract's
+                // giftDeclared flag is still readable here; no money
+                // behaviour changes.
+                if (DonationMath.deliveryPaidOutApplies(ct.giftDeclared())) {
+                    announceAcceptor(ct, "Delivery complete - contract paid out.");
+                }
+            }
+            save();
+            return give;
+        }
+        java.util.concurrent.atomic.AtomicInteger credited =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicBoolean crossed =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        var result = shared.mutate(
+                com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT, ct.id(), fields -> {
+                    credited.set(0);
+                    crossed.set(false);
+                    Contract fresh;
+                    try {
+                        fresh = com.argutus.companies.logic.RecordCodec.decodeContract(fields);
+                    } catch (IllegalArgumentException e) {
+                        return null;
+                    }
+                    if (fresh.state() != Contract.State.ACCEPTED) {
+                        return null;
+                    }
+                    int add = ContractMath.mergedDelivered(
+                            fresh.delivered(), give, fresh.amount()) - fresh.delivered();
+                    if (add <= 0) {
+                        return null;
+                    }
+                    fresh.setDelivered(fresh.delivered() + add);
+                    credited.set(add);
+                    if (fresh.delivered() >= fresh.amount()) {
+                        fresh.setState(Contract.State.COMPLETED);
+                        crossed.set(true);
+                    }
+                    return com.argutus.companies.logic.RecordCodec.encodeContract(fresh);
+                });
+        var snap = shared.readFresh(
+                com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT, ct.id());
+        if (snap != null) {
+            try {
+                ct.absorbFrom(com.argutus.companies.logic.RecordCodec.decodeContract(snap.fields()));
+                contractBaselines.put(ct.id(), snap.fields());
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        if (result != com.argutus.companies.store.SharedRecordStore.MutateResult.OK) {
+            return 0; // settled or filled by the peer first - nothing credited here
+        }
+        if (crossed.get()) {
             completeContract(ct);
-            // Audit-fix SMALL-3: a gift-declared completion was NOT
-            // paid out (completeContract already announced the
-            // waiver) — the paid-out line fires only for non-gift
-            // deliveries, exactly as before. The contract's
-            // giftDeclared flag is still readable here; no money
-            // behaviour changes.
             if (DonationMath.deliveryPaidOutApplies(ct.giftDeclared())) {
                 announceAcceptor(ct, "Delivery complete - contract paid out.");
             }
         }
         save();
+        return credited.get();
     }
 
     /**
@@ -2783,6 +3273,15 @@ public final class CompanyManager {
         }
         for (Contract ct : contracts.values()) {
             if (ct.state() != Contract.State.ACCEPTED || ct.kind() != Contract.Kind.DELIVERY) {
+                continue;
+            }
+            // Section 22: the designated chest is a physical block on
+            // the ORIGIN server - a same-named world at the same
+            // coords on the peer is a different chest, and deposits
+            // there must not credit this contract. The acceptor
+            // travels to the origin server to deliver into it.
+            if (shared != null && ct.originServer() != null
+                    && !ct.originServer().equals(shared.serverId())) {
                 continue;
             }
             String[] p = ct.pointParts();
@@ -2812,6 +3311,7 @@ public final class CompanyManager {
         if (refusal != null) {
             return refusal;
         }
+        refreshContract(ct); // the quota tally is judged on the fresh record (22.3)
         if (ct.state() != Contract.State.ACCEPTED || ct.kind() != Contract.Kind.DELIVERY) {
             return "That contract is not an accepted delivery contract.";
         }
@@ -2822,11 +3322,21 @@ public final class CompanyManager {
         if (give <= 0) {
             return "The contract quota is already met.";
         }
-        applyDelivery(ct, give);
+        if (applyDelivery(ct, give) <= 0) {
+            // The tally was settled by the peer in the window; the
+            // deposited items stay in the chest, as they always did
+            // when a quota filled first.
+            return "That contract was just settled on the other server.";
+        }
         return null;
     }
 
     public String requestCompletion(Player actor, Contract ct) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal; // the flag is a shard write: refused degraded (22.6)
+        }
+        refreshContract(ct);
         if (ct.state() != Contract.State.ACCEPTED || ct.kind() != Contract.Kind.SERVICE) {
             return "That contract is not an accepted service contract.";
         }
@@ -2835,10 +3345,15 @@ public final class CompanyManager {
         }
         ct.setCompletionRequested(true);
         save();
+        if (shared != null && (ct.state() != Contract.State.ACCEPTED || !ct.completionRequested())) {
+            // The publish was refused: the peer settled it first.
+            return "That contract was just settled on the other server.";
+        }
         return null;
     }
 
     public String confirmContract(Player actor, Contract ct) {
+        refreshContract(ct); // judged on the fresh record (22.3)
         if (ct.state() != Contract.State.ACCEPTED || !ct.completionRequested()) {
             return "That contract is not awaiting confirmation.";
         }
@@ -2861,12 +3376,19 @@ public final class CompanyManager {
         if (refusal != null) {
             return refusal;
         }
+        ct.setState(Contract.State.COMPLETED);
+        if (claimContract(ct, Contract.State.COMPLETED) == Claim.LOST) {
+            return "That contract was just settled on the other server.";
+        }
+        // The claim owns the state flip; the settlement pays out on
+        // the strength of the won claim (22.3).
         completeContract(ct);
         save();
         return null;
     }
 
     public String cancelContract(Player actor, Contract ct) {
+        refreshContract(ct); // judged on the fresh record (22.3)
         if (!isPoster(actor, ct)) {
             return "Only the poster can cancel this contract.";
         }
@@ -2879,11 +3401,17 @@ public final class CompanyManager {
             if ("republic".equalsIgnoreCase(ct.posterGov())) {
                 return "Republic law: an accepted contract's escrow is enforced - it cannot be cancelled.";
             }
-            announceAcceptor(ct, "The poster cancelled your contract; escrow refunded to the poster.");
         }
         if (ct.state() == Contract.State.OPEN || ct.state() == Contract.State.ACCEPTED) {
-            refundEscrow(ct);
+            boolean wasAccepted = ct.state() == Contract.State.ACCEPTED;
             ct.setState(Contract.State.CANCELLED);
+            if (claimContract(ct, Contract.State.CANCELLED) == Claim.LOST) {
+                return "That contract has already been settled.";
+            }
+            if (wasAccepted) {
+                announceAcceptor(ct, "The poster cancelled your contract; escrow refunded to the poster.");
+            }
+            refundEscrow(ct);
             save();
         }
         return null;
@@ -3031,13 +3559,17 @@ public final class CompanyManager {
         if (crossServerDegraded()) {
             return; // expiry refunds escrow into treasuries: waits out degraded mode
         }
+        refreshContracts(); // the sweep judges the shared board, not the cached one (22.3)
         long now = System.currentTimeMillis();
         boolean dirty = false;
         for (Contract ct : contracts.values()) {
             if ((ct.state() == Contract.State.OPEN || ct.state() == Contract.State.ACCEPTED)
                     && ct.expiresAt() <= now) {
-                refundEscrow(ct);
                 ct.setState(Contract.State.EXPIRED);
+                if (claimContract(ct, Contract.State.EXPIRED) == Claim.LOST) {
+                    continue; // the peer settled it - its escrow already moved there (22.3)
+                }
+                refundEscrow(ct);
                 announceAcceptor(ct, "A contract you accepted has expired; escrow refunded to the poster.");
                 dirty = true;
             }

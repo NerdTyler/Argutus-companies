@@ -20,7 +20,8 @@ import java.util.logging.Logger;
 /**
  * SPEC section 20.3: the shared directory, Shard-and-Refresh.
  * One file per record ({@code companies/<uuid>.yml},
- * {@code listings/<uuid>.yml}) plus the journal, payout-intent,
+ * {@code listings/<uuid>.yml}, {@code contracts/<uuid>.yml} since
+ * 1.3.19 / section 22) plus the journal, payout-intent,
  * payout-claim, structural-intent and close-claim files of 20.6/20.7. Records are
  * the flat maps of logic/RecordCodec, serialized as sorted
  * {@code key<tab>value} lines - byte-stable for a given map.
@@ -38,7 +39,7 @@ import java.util.logging.Logger;
 public final class SharedRecordStore {
 
     public enum Kind {
-        COMPANY("companies"), LISTING("listings");
+        COMPANY("companies"), LISTING("listings"), CONTRACT("contracts");
         final String dir;
 
         Kind(String dir) {

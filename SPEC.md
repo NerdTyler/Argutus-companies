@@ -869,6 +869,11 @@ the nationalization interlock: a corrections company is a normal
 - On completion, escrow pays the performing company's treasury (or the
   individual). On expiry/failure, escrow refunds the poster.
 - This is the system that makes "hired by the Imperium" a transaction.
+- **Cross-server (1.3.19, §22):** the board is ONE board across both
+  Argutus servers - contracts live as shards in the §20 shared book,
+  either server's players post/accept/deliver against the same
+  records, and delivery stays physical (the designated chest exists
+  on the origin server, which the record names).
 
 ## 7. Government power over companies (via ArgutusFactions)
 The government type of the faction owning the land a company sits on sets
@@ -2767,9 +2772,12 @@ eviction deadlines, HQ/home location, storage contents, industry
 sites. The shared record carries only a holdings INDEX (per-server
 claim counts + which server holds the HQ, §20.3.1).
 
-Scope lines (J6, confirmed): the contract board (§6) and the bank
-book (§18) stay per-server in v1; the exception is §19.8 equity
-escrows, which live in the shared listing record — a loan on
+Scope lines (J6, confirmed; amended 1.3.19): the bank book (§18)
+stays per-server; the contract board (§6) stayed per-server in v1
+and moved into the shared book in 1.3.19 (§22, Tyler's order
+2026-12-07) — contracts are shards under the same spine, and the
+v1 sentence below now describes only the bank book. The §19.8
+equity escrows live in the shared listing record — a loan on
 either server pledges against the one registry, and the loan's
 own server performs escrow draw/restore/execute as transactional
 writes. A contract's payout still moves the one shared treasury
@@ -2781,6 +2789,7 @@ under rule 3 from whichever server completes it.
 <cross-server.shared-dir>/
   companies/<company-uuid>.yml      CompanyRecord (entity)
   listings/<company-uuid>.yml       ListingRecord (§19.2 registry)
+  contracts/<contract-uuid>.yml     ContractRecord (§22, 1.3.19)
   journal/<tx-uuid>.yml             two-record trade journal (§20.6.3)
   payouts/<server-id>/<intent-uuid>.yml   payout intents (§20.6.4)
   structural/<intent-uuid>.yml      structural intents (§20.4)
@@ -3062,8 +3071,9 @@ kept true across a crash by the §20.6.4 claim journal).
    the same record from two servers (§20.1).
 2. Cross-server Director trading waits on brief 5 (§20.7).
 3. Cross-server garnishment waits on a unified bank book.
-4. Unified contract board and bank book are follow-on designs,
-   deliberately out of v1 (§20.2).
+4. The unified bank book remains a follow-on design, deliberately
+   out of v1 (§20.2). The unified contract board landed in 1.3.19
+   (§22).
 5. Holdings-index lag is the acting server's write itself
    (sub-second in practice, not promised zero).
 6. Citizen home-server is learned, not declared: a citizen who
@@ -3160,7 +3170,8 @@ collisions: both keep the name, `[Hybrid]`/`[Vanilla]` tag on
 colliding names only, ambiguous resolution refuses + lists both.
 **J5** close: hybrid primary / vanilla standby, 15-minute grace,
 claim-file arbitration, first-up catch-up. **J6** contract board
-+ bank book per-server in v1; only equity escrows cross. **J7**
++ bank book per-server in v1; only equity escrows cross. (The
+contract board half is superseded by §22 in 1.3.19.) **J7**
 cross-server citizen/faction payouts via per-server payout-intent
 queues. **J8** migration membership collisions by seniority;
 CEO collisions halt for a manual call. **J9** home government =
@@ -3244,6 +3255,126 @@ Wilderness (no territory faction) is always free. The charter rows are §7's gra
 **Grandfathering.** The law is never applied retroactively. A company already holding an HQ when 1.3.17 lands — MecCorp, the Argutus state miner, every live company — keeps it untouched; §21 speaks only at the next founding, relocation, or site build that company attempts. Nothing in this section seizes, evicts, or flags an existing HQ; §3 revocation and §17 keep their own processes for that.
 
 **The corporate office.** The HQ's physical seat is the CORPORATE_OFFICE build of NPCs §80 — a real structure raised by builders on the HQ territory once the site law above is satisfied. §21 governs *whether* it may stand; §80 governs the building of it.
+
+## 22. The cross-server contract board (Companies 1.3.19, 2026-12-07, Tyler's order)
+
+Tyler's order, 2026-12-07: "please make contracts cross argutus
+server possible." This supersedes the §20.2 scope line (J6) that
+kept the §6 board world-bound in v1: the board is now ONE board
+across the hybrid and vanilla servers, on the §20 spine, like
+the company entities and the equity registry before it. The bank
+book (§18) is untouched and stays per-server.
+
+### 22.1 Shards + the migration
+
+A contract is a shared record: `contracts/<contract-uuid>.yml`
+in the shared directory (§20.3), a ContractRecord carrying every
+field of `model/Contract` plus the spine stamps and the
+origin-server tag (22.2), serialized by `logic/RecordCodec`
+alongside the company/listing codecs. On the first 1.3.19 boot
+with the shared book available, each server migrates its own
+local `contracts.yml` into the book (`store/ContractMigration`):
+create-if-absent per record; a local id that is already sharded
+is dropped - **the shard wins** - and the collision is logged
+(contract ids are random UUIDs, so a collision is the same
+contract carried to both boards, never two different jobs). Once
+a server's migration completes with no failures it empties its
+local file, and `contracts.yml` is never written again while the
+spine is on (the J12 posture: no local fallback book to fork).
+A failed install keeps its local copy and retries next boot.
+
+### 22.2 One board, physical delivery, the origin tag
+
+Both servers list the same contracts: the in-memory board is a
+view over the shards, refreshed fresh-from-disk at board renders,
+at the minute tick's reconciliation and before any act judges a
+contract (spine rule 1, the `refreshCompany` discipline). Every
+record carries `origin-server` - the server-id it was posted on
+(postings stamp it at creation; the migration stamps local
+records with their own server). The GUI lore and the
+`/company contract list` text print the tag, and a DELIVERY
+contract viewed from the other server says where its chest is:
+**delivery is physical** - the designated delivery chest
+(§6/1.3.4 stamp: origin town + `world;x;y;z`) exists on the
+origin server, the deposit-only chest guard arms only there
+(`deliveryContractFor` skips foreign-origin records), and an
+acceptor on the other server travels there to deliver into it.
+The inventory-carry delivery command works wherever the hauler
+stands, as before. A shard naming an item the reading server
+cannot resolve (a modded item read on the vanilla server) still
+decodes and lists - the codec's restore path skips the
+delivery-item guard, which continues to refuse acceptance and
+delivery, naming the item, on any server that cannot resolve it.
+
+### 22.3 Single-winner transitions
+
+Accept, completion-confirm, cancel, expiry, the disband
+fallbacks and delivery credit are state transitions on the
+shard under fresh-apply-then-mutate: the fresh record must
+still stand in a state the transition can be claimed from
+(`ContractMath.transitionClaimable` - ACCEPTED only from OPEN,
+COMPLETED only from ACCEPTED, CANCELLED/EXPIRED from either live
+state) and the write lands through the store's lock + revision
+gate. Exactly one server wins a race; the loser converges its
+local copy on the disk truth and refuses cleanly ("just taken",
+"already settled") with **no money moved**. Money moves only on
+a won claim, and it moves through the shared seams as before -
+player wallets through the one Vault economy, company payouts
+into the shared treasury record, faction legs through Factions'
+unitary book - so a completion claimed on the non-origin server
+pays exactly as one claimed at home. Delivered counts merge on
+the fresh record (`ContractMath.mergedDelivered`): two haulers
+on two servers add to one tally, only the write that crosses
+the quota flips the record to COMPLETED (so only that server
+pays), and a delivery that loses the race credits nothing - the
+command path hands the un-credited items back to the hauler.
+
+### 22.4 The escrow model
+
+Unchanged in substance, now stated for the shared board: the
+escrow is not a balance anywhere. The reward leaves the poster
+at post time (wallet / company treasury / faction treasury) and
+the record's `reward` figure is the whole of the escrow; a won
+completion pays it out (with the §6/§7 climate adjustments) and
+a won cancel/expiry refunds it, from whichever server claims
+the transition. A posting whose shard create fails refunds the
+escrow in full and refuses - no shard, no contract, no held
+money.
+
+### 22.5 The NPCs seam is unchanged
+
+NPCs' CompaniesHook consumes the same surface it always did -
+the `contracts()` map, `save()`, the Contract constructor and
+setters - and no NPCs build is required (J16). Companies-side,
+the save() publish leg carries map-driven writes to the shards
+through the publish gate (`ContractMath.publishTransitionLegal`:
+same-state field sync within a live state, or a legal claim
+transition; a settled shard never moves again). The Director
+undo (remove from map + save) deletes the shard only while the
+fresh record is still OPEN; if the peer accepted it in the
+window, the contract is restored to the board and the race is
+logged. Known residual, stated plainly: the NPC settlement rail
+(`npcCompleteDelivery`) pays its treasury deposit itself after
+save() returns, outside the gate - if both servers' NPCs settle
+the same contract in the same window, the publish refusal is
+logged SEVERE-adjacent (warning) but the second deposit is
+NPCs' act, exactly as its §39 note already framed exactly-once
+as resting on the live record. Within one server nothing
+changed; across servers the window needs the same NPC company
+settling the same contract on both servers at once.
+
+### 22.6 Degraded posture
+
+With cross-server enabled but the shared directory unreachable,
+the plugin starts degraded as in §20.10/J12: the local file (by
+then empty in the normal course) is a read view only, every
+contract act that would write a shard or move escrow refuses -
+posting now included, for every poster type - the expiry sweep
+waits, and `save()` writes no board anywhere. On recovery the
+resync runs the migration step, publishes map-held records and
+refreshes the board from the shards before acts resume. With
+cross-server disabled entirely, the board is the local
+`contracts.yml` exactly as before 1.3.19.
 
 ## Provenance
 Designed in chat 2026-11-26/27 from the Armada #general-chat riffing

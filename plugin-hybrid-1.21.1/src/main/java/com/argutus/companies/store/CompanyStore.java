@@ -341,6 +341,17 @@ public final class CompanyStore {
         return out;
     }
 
+    /**
+     * Section 22 migration tail (1.3.19): once every local contract
+     * has been installed into the shared book (or found already
+     * sharded), the local board file is emptied so no later boot -
+     * including a cross-server-disabled rollback boot - can resurrect
+     * the stale per-server board. The shards are the book from here.
+     */
+    public void clearContracts() {
+        write(contractsFile, new YamlConfiguration());
+    }
+
     public void saveContracts(List<Contract> contracts) {
         YamlConfiguration yml = new YamlConfiguration();
         for (Contract ct : contracts) {

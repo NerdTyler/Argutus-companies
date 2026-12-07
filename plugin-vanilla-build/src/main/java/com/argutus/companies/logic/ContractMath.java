@@ -111,4 +111,58 @@ public final class ContractMath {
     public static double escrowFee(double reward, double feePercent) {
         return reward * Math.max(0, feePercent) / 100.0;
     }
+
+    // ---------- cross-server board verdicts (section 22, 1.3.19) ----------
+
+    /** A state the board still trades in: not yet settled. */
+    public static boolean isLive(Contract.State state) {
+        return state == Contract.State.OPEN || state == Contract.State.ACCEPTED;
+    }
+
+    /**
+     * The single-winner claim gate (22.3): a transition to
+     * {@code target} may be claimed on the shard only while the
+     * FRESH record still stands in a state the transition starts
+     * from. Two servers racing the same transition read the same
+     * fresh state; the revision gate lets exactly one write land,
+     * and the loser's gate fails on its retry read because the
+     * record has already moved. Pure - the manager's claim path and
+     * the store tests run the same verdict.
+     */
+    public static boolean transitionClaimable(Contract.State fresh, Contract.State target) {
+        if (fresh == null || target == null) {
+            return false;
+        }
+        return switch (target) {
+            case ACCEPTED -> fresh == Contract.State.OPEN;
+            case COMPLETED -> fresh == Contract.State.ACCEPTED;
+            case CANCELLED, EXPIRED -> isLive(fresh);
+            case OPEN -> false;
+        };
+    }
+
+    /**
+     * The publish gate for map-driven writes (22.5 - the NPCs/Director
+     * rail mutates the in-memory record and calls save): the local
+     * state may be written over the fresh shard only when it is the
+     * same state (a field sync within a live state: delivered
+     * counts, the completion flag, the delivery stamp) or a legal
+     * claim transition from the fresh state. A terminal fresh record
+     * never moves again - peer truth wins and the local copy is
+     * refreshed, never the other way round.
+     */
+    public static boolean publishTransitionLegal(Contract.State fresh, Contract.State local) {
+        if (fresh == null || local == null) {
+            return false;
+        }
+        if (fresh == local) {
+            return isLive(fresh);
+        }
+        return transitionClaimable(fresh, local);
+    }
+
+    /** Delivered-count merge under a race (22.3): fresh count plus this delivery, capped at the quota. */
+    public static int mergedDelivered(int freshDelivered, int give, int amount) {
+        return Math.min(amount, Math.max(0, freshDelivered) + Math.max(0, give));
+    }
 }

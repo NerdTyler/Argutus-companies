@@ -43,6 +43,12 @@ public final class RecordCodec {
         return new String(Base64.getUrlDecoder().decode(s), StandardCharsets.UTF_8);
     }
 
+    /** dec() with the empty string preserved: fields that are "" rather than null by model contract. */
+    private static String decOrEmpty(String s) {
+        String v = dec(s);
+        return v == null ? "" : v;
+    }
+
     private static String joinUuid(Iterable<UUID> ids) {
         List<String> out = new ArrayList<>();
         ids.forEach(id -> out.add(id.toString()));
@@ -458,5 +464,78 @@ public final class RecordCodec {
                 out.add(Double.parseDouble(s));
             }
         }
+    }
+
+    // ---------- ContractRecord (section 22, 1.3.19) ----------
+
+    /**
+     * The whole contract (SPEC section 6) as one shared shard: every
+     * field the other server needs to render and settle the contract
+     * honestly - poster, terms, pay, the delivery stamp (origin town
+     * + chest point) and the origin-server tag (22.2). The escrow is
+     * NOT a field: it was withdrawn from the poster at post time and
+     * the reward figure on this record is the whole of it (22.4).
+     */
+    public static Map<String, String> encodeContract(
+            com.argutus.companies.model.Contract ct) {
+        Map<String, String> m = new TreeMap<>();
+        m.put("id", ct.id().toString());
+        m.put("poster-type", ct.posterType().name());
+        m.put("poster-id", ct.posterId().toString());
+        m.put("poster-name", enc(ct.posterName()));
+        m.put("poster-gov", enc(ct.posterGov()));
+        m.put("kind", ct.kind().name());
+        m.put("item", enc(ct.item()));
+        m.put("amount", Integer.toString(ct.amount()));
+        m.put("delivered", Integer.toString(ct.delivered()));
+        m.put("description", enc(ct.description()));
+        m.put("reward", d(ct.reward()));
+        m.put("state", ct.state().name());
+        m.put("acceptor-company", ct.acceptorCompany() == null ? "" : ct.acceptorCompany().toString());
+        m.put("acceptor-player", ct.acceptorPlayer() == null ? "" : ct.acceptorPlayer().toString());
+        m.put("open-to-individuals", Boolean.toString(ct.openToIndividuals()));
+        m.put("created-at", Long.toString(ct.createdAt()));
+        m.put("expires-at", Long.toString(ct.expiresAt()));
+        m.put("accepted-at", Long.toString(ct.acceptedAt()));
+        m.put("completion-requested", Boolean.toString(ct.completionRequested()));
+        m.put("gift-declared", Boolean.toString(ct.giftDeclared()));
+        m.put("origin-town", enc(ct.originTown()));
+        m.put("delivery-point", enc(ct.deliveryPoint()));
+        m.put("origin-server", ct.originServer() == null ? "" : ct.originServer());
+        stamps(m, ct.revision(), ct.writer());
+        return m;
+    }
+
+    public static com.argutus.companies.model.Contract decodeContract(Map<String, String> m) {
+        requireStamps(m);
+        com.argutus.companies.model.Contract ct = com.argutus.companies.model.Contract.restore(
+                UUID.fromString(m.get("id")),
+                com.argutus.companies.model.Contract.PosterType.valueOf(m.get("poster-type")),
+                UUID.fromString(m.get("poster-id")),
+                dec(m.get("poster-name")),
+                dec(m.get("poster-gov")),
+                com.argutus.companies.model.Contract.Kind.valueOf(m.get("kind")),
+                decOrEmpty(m.get("item")),
+                pi(m, "amount"),
+                decOrEmpty(m.get("description")),
+                pd(m, "reward"),
+                pb(m, "open-to-individuals"),
+                pl(m, "created-at"),
+                pl(m, "expires-at"));
+        ct.setDelivered(pi(m, "delivered"));
+        ct.setState(com.argutus.companies.model.Contract.State.valueOf(
+                m.getOrDefault("state", "OPEN")));
+        ct.setAcceptorCompany(pu(m, "acceptor-company"));
+        ct.setAcceptorPlayer(pu(m, "acceptor-player"));
+        ct.setAcceptedAt(pl(m, "accepted-at"));
+        ct.setCompletionRequested(pb(m, "completion-requested"));
+        ct.setGiftDeclared(pb(m, "gift-declared"));
+        ct.setOriginTown(dec(m.get("origin-town")));
+        ct.setDeliveryPoint(dec(m.get("delivery-point")));
+        String origin = m.getOrDefault("origin-server", "");
+        ct.setOriginServer(origin.isEmpty() ? null : origin);
+        ct.setRevision(pl(m, "revision"));
+        ct.setWriter(m.get("writer"));
+        return ct;
     }
 }

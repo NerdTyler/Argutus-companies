@@ -559,11 +559,18 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
 
     private void contract(CommandSender sender, Player player, String[] args) {
         if (args.length < 2 || args[1].equalsIgnoreCase("list")) {
+            manager().refreshContracts(); // the board prints the shared book, not the cache (22.2)
             tell(sender, "Contracts board (" + manager().contracts().size() + "):");
             for (Contract ct : manager().contracts().values()) {
                 String line = " - [" + ct.id().toString().substring(0, 8) + "] " + ct.state() + " · "
                         + ct.kind() + " · " + CompanyManager.money(ct.reward()) + " · " + ct.description()
                         + " · by " + ct.posterName();
+                // Section 22 (1.3.19): the origin-server tag - one
+                // board across both servers, delivery physical on
+                // the origin server.
+                if (ct.originServer() != null) {
+                    line += " · posted on " + ct.originServer();
+                }
                 // Audit-fix SMALL-2: the §71 gift flag prints on the
                 // text board too, matching the GUI lore's wording
                 // (SPEC §71.6 note item 2 claims both legs).

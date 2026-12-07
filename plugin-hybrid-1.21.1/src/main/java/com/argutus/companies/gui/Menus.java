@@ -1822,6 +1822,19 @@ public final class Menus implements Listener {
         if (ct.originTown() != null) {
             lore.add("Origin: " + ct.originLine());
         }
+        // Section 22 (1.3.19): one board across both servers - the
+        // origin-server tag says where the contract was posted, and
+        // for a delivery contract viewed from the OTHER server it
+        // says where the designated chest physically is.
+        if (ct.originServer() != null) {
+            lore.add("Posted on: " + ct.originServer());
+            String here = manager().serverId();
+            if (here != null && !here.equals(ct.originServer())
+                    && ct.kind() == Contract.Kind.DELIVERY) {
+                lore.add("Its delivery chest is on the " + ct.originServer()
+                        + " server - travel there to deliver");
+            }
+        }
         lore.add("Reward: " + CompanyManager.money(ct.reward()));
         if (ct.kind() == Contract.Kind.DELIVERY) {
             lore.add("Deliver: " + ct.delivered() + "/" + ct.amount() + " × " + ct.item());
@@ -1840,6 +1853,7 @@ public final class Menus implements Listener {
     }
 
     private void screenContracts(Player player, MenuHolder holder) {
+        manager().refreshContracts(); // the board renders the shared book, not the cache (22.2)
         Inventory inv = build(player, holder, "&6Contracts board", 54);
         List<Contract> all = new ArrayList<>(manager().contracts().values());
         all.sort((a, b) -> Long.compare(b.createdAt(), a.createdAt()));
@@ -1863,6 +1877,7 @@ public final class Menus implements Listener {
             open(player, holder("contracts", null));
             return;
         }
+        manager().refreshContract(ct); // detail renders the fresh record (22.2)
         Inventory inv = build(player, holder, "&6Contract", 27);
         inv.setItem(4, item(Material.PAPER, "&f" + contractTitle(ct), contractLore(ct), null));
         Company co = own(player);

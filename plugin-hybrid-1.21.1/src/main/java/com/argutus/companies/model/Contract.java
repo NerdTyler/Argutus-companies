@@ -56,6 +56,20 @@ public final class Contract {
      */
     private String originTown;
     private String deliveryPoint;
+    /**
+     * Cross-server board (1.3.19, SPEC section 22): the server-id of
+     * the server this contract was POSTED on. The board is one board
+     * across both servers (the record lives as a shard in the shared
+     * store), but delivery is physical - the designated delivery
+     * chest exists on the origin server - so the tag rides the record
+     * and the board surfaces print it. Null on contracts from a
+     * per-server (cross-server disabled) book and on records written
+     * before 1.3.19 until the migration stamps them.
+     */
+    private String originServer;
+    /** Spine stamps of the shared record (section 20 rule 3); local books leave them 0/null. */
+    private long revision;
+    private String writer;
 
     /**
      * The delivery-item guard (1.3.15): true only when the id resolves
@@ -78,6 +92,13 @@ public final class Contract {
     public Contract(UUID id, PosterType posterType, UUID posterId, String posterName, String posterGov,
                     Kind kind, String item, int amount, String description, double reward,
                     boolean openToIndividuals, long createdAt, long expiresAt) {
+        this(id, posterType, posterId, posterName, posterGov, kind, item, amount, description, reward,
+                openToIndividuals, createdAt, expiresAt, false);
+    }
+
+    private Contract(UUID id, PosterType posterType, UUID posterId, String posterName, String posterGov,
+                    Kind kind, String item, int amount, String description, double reward,
+                    boolean openToIndividuals, long createdAt, long expiresAt, boolean restoring) {
         // 1.3.15 guard rail, at the ONE chokepoint every creation path
         // funnels through: CompanyManager.postContract (player command
         // + GUI wizard), the NPCs Director/shortfall hook (which builds
@@ -92,7 +113,7 @@ public final class Contract {
         // catches IllegalArgumentException per record and skips only
         // the bad record, with a log line naming the item. SERVICE
         // contracts carry no item and are untouched.
-        if (kind == Kind.DELIVERY && !deliverableItem(item)) {
+        if (!restoring && kind == Kind.DELIVERY && !deliverableItem(item)) {
             throw new IllegalArgumentException(unknownItemMessage(item)
                     + " Delivery contract not created.");
         }
@@ -149,6 +170,58 @@ public final class Contract {
     public void stampDelivery(String originTown, String deliveryPoint) {
         this.originTown = originTown;
         this.deliveryPoint = deliveryPoint;
+    }
+
+    /**
+     * Load-path-only construction (1.3.19): rebuild a contract from a
+     * persisted shared shard WITHOUT the delivery-item guard. The
+     * guard exists to refuse NEW undeliverable postings; a shard
+     * written by the peer server may name an item this server cannot
+     * resolve (a modded item on the hybrid server is not a Material
+     * on the vanilla server), and the unified board must still LIST
+     * it here - acceptance and delivery keep their own guards, which
+     * refuse with the naming message on any server that cannot
+     * resolve the item. Never use for a fresh posting.
+     */
+    public static Contract restore(UUID id, PosterType posterType, UUID posterId, String posterName,
+                                   String posterGov, Kind kind, String item, int amount,
+                                   String description, double reward, boolean openToIndividuals,
+                                   long createdAt, long expiresAt) {
+        return new Contract(id, posterType, posterId, posterName, posterGov, kind, item, amount,
+                description, reward, openToIndividuals, createdAt, expiresAt, true);
+    }
+
+    public String originServer() { return originServer; }
+    public void setOriginServer(String v) { this.originServer = v; }
+    public long revision() { return revision; }
+    public void setRevision(long v) { this.revision = v; }
+    public String writer() { return writer; }
+    public void setWriter(String v) { this.writer = v; }
+
+    /**
+     * Absorb the MUTABLE state of a fresher copy of this same
+     * contract (the shared-board refresh, section 22): state,
+     * delivered count, acceptor stamps, flags and the delivery
+     * stamps. The identity fields (poster, kind, item, quota,
+     * reward, timestamps of creation/expiry) are final and identical
+     * across copies by construction, so they are not copied.
+     */
+    public void absorbFrom(Contract fresh) {
+        if (fresh == null || !fresh.id.equals(this.id)) {
+            return;
+        }
+        this.delivered = fresh.delivered;
+        this.state = fresh.state;
+        this.acceptorCompany = fresh.acceptorCompany;
+        this.acceptorPlayer = fresh.acceptorPlayer;
+        this.acceptedAt = fresh.acceptedAt;
+        this.completionRequested = fresh.completionRequested;
+        this.giftDeclared = fresh.giftDeclared;
+        this.originTown = fresh.originTown;
+        this.deliveryPoint = fresh.deliveryPoint;
+        this.originServer = fresh.originServer;
+        this.revision = fresh.revision;
+        this.writer = fresh.writer;
     }
 
     /**
