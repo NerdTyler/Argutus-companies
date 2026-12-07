@@ -1639,6 +1639,29 @@ public final class Menus implements Listener {
 
     // ---------- industry ----------
 
+    private static final Map<String, Material> INDUSTRY_ICONS = Map.of(
+            "miner", Material.IRON_PICKAXE,
+            "woodcutter", Material.IRON_AXE,
+            "digger", Material.IRON_SHOVEL,
+            "farmer", Material.WHEAT,
+            "fisher", Material.FISHING_ROD,
+            "hunter", Material.IRON_SWORD,
+            "banking", Material.GOLD_INGOT);
+
+    /**
+     * The industry screen's icon for a job id (1.3.18): banking had no
+     * entry in the old inline map, so icons.get("banking") handed null
+     * to item(...) and the screen died on new ItemStack(null). Any
+     * unmapped id — including a future industry — falls back to PAPER,
+     * so this screen can never crash that way again.
+     */
+    static Material industryIcon(String jobId) {
+        if (jobId == null) {
+            return Material.PAPER;
+        }
+        return INDUSTRY_ICONS.getOrDefault(jobId.toLowerCase(), Material.PAPER);
+    }
+
     private void screenIndustry(Player player, MenuHolder holder) {
         Company co = subject(holder, player);
         if (co == null) {
@@ -1646,13 +1669,6 @@ public final class Menus implements Listener {
             return;
         }
         Inventory inv = build(player, holder, "&6Industry - " + manager().displayNameOf(co), 27);
-        Map<String, Material> icons = Map.of(
-                "miner", Material.IRON_PICKAXE,
-                "woodcutter", Material.IRON_AXE,
-                "digger", Material.IRON_SHOVEL,
-                "farmer", Material.WHEAT,
-                "fisher", Material.FISHING_ROD,
-                "hunter", Material.IRON_SWORD);
         int slot = 10;
         // 1.3.10 (audit S8): only the CEO is offered the set action
         // (the manager refuses everyone else) — non-CEOs see the
@@ -1660,12 +1676,20 @@ public final class Menus implements Listener {
         boolean canSet = industryActionOffered(co.roleOf(player.getUniqueId()));
         for (Industries.Industry ind : Industries.ALL) {
             boolean current = ind.jobId().equals(co.industry());
-            inv.setItem(slot++, item(icons.get(ind.jobId()),
-                    (current ? "&a★ " : "&f") + ind.display(),
-                    List.of("Skill: " + ind.skillName(),
+            // 1.3.18: a null skill (banking — a chartered company
+            // capability, not a Core job) must not render "Skill: null".
+            List<String> lore = ind.skillName() != null
+                    ? List.of("Skill: " + ind.skillName(),
                             "Bonus XP for this work on company land",
                             current ? "Current industry"
-                                    : canSet ? "Click to set (CEO)" : "Only the CEO sets the industry"),
+                                    : canSet ? "Click to set (CEO)" : "Only the CEO sets the industry")
+                    : List.of("Company loans and accounts",
+                            "No skill bonus — a company capability",
+                            current ? "Current industry"
+                                    : canSet ? "Click to set (CEO)" : "Only the CEO sets the industry");
+            inv.setItem(slot++, item(industryIcon(ind.jobId()),
+                    (current ? "&a★ " : "&f") + ind.display(),
+                    lore,
                     canSet && !current ? "industry:" + ind.jobId() : null));
         }
         backBar(inv, "open:hub");
