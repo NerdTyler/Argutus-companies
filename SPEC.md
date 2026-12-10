@@ -3376,6 +3376,46 @@ refreshes the board from the shards before acts resume. With
 cross-server disabled entirely, the board is the local
 `contracts.yml` exactly as before 1.3.19.
 
+## 23. Shareholder governance seam (Companies 1.3.21, 2026-12-10 — NPCs institutions wave 3)
+
+Design section 19 (company-influence brief): shares already existed
+(section 19 market); this section is the registry-side half of
+activating governance. Vote arithmetic, takeover strategy, disclosure
+annals and dividend pressure live in ArgutusNPCs SPEC section 92; the
+acts that must move the ONE registry live here, on the same trade and
+write paths as everything else. Pure math: `GovernanceMath` (tested).
+
+- **System buys**: `companyBuy` / `factionBuy` run a COMPANY / FACTION
+  holder through `coreBuy` unchanged — close price, spread burned,
+  daily cap, shared-book journal. No Player actor (the citizenBuy
+  19.15 posture); players can never reach these paths. This is how a
+  named NPC acquirer accumulates a controlling stake and how a Fascist
+  state takes its golden share.
+- **Collective private-stake cap**: under a Collective home government
+  (HQ territory, else home faction) `coreBuy` refuses any private
+  holder (PLAYER/COMPANY/CITIZEN) whose post-buy stake would cross
+  `stock-market.governance.collective-private-cap-percent` (25) of
+  outstanding. The state holder is exempt; the cap binds the one
+  trade path, so no buyer class slips it.
+- **Fascist golden share**: in a strategic industry
+  (`golden-share-strategic-industries`, default miner,banking,hunter)
+  under a Fascist home government, any FACTION holding vetoes a
+  private `exerciseControl` and a non-state-approved
+  `governanceInstallCeo`. The state exercising its own control is
+  never vetoed.
+- **Vote execution**: `governanceInstallCeo` installs a shareholder
+  vote's CEO with the exerciseControl write shape (refresh, old CEO to
+  employees, pushout stamp, announce, save). `setPayoutRatioSystem`
+  carries dividend-vs-reinvestment pressure into the section 19.7
+  dividend policy. `setParentCompanySystem` carries a merger vote:
+  the acquirer becomes parent, the subsidiary keeps claims and crew.
+- **Poison pill**: `poisonPillDilute` issues authorized-pool shares
+  pro-rata to every holder except the raider and the self-holding,
+  capped at `poison-pill-max-dilution-percent` (50) of outstanding
+  per trigger — dilution, not confiscation; no coin moves.
+
+No locked numbers changed; three new config defaults above.
+
 ## Provenance
 Designed in chat 2026-11-26/27 from the Armada #general-chat riffing
 (all4mario's "Ecological Logging and Forestry Guild / E.L.F.", Mr.Finch's

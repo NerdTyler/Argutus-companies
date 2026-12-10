@@ -3,6 +3,7 @@ package com.argutus.companies;
 import com.argutus.companies.hook.CompanyEvents;
 import com.argutus.companies.hook.FactionsHook;
 import com.argutus.companies.hook.NpcsHook;
+import com.argutus.companies.logic.GovernanceMath;
 import com.argutus.companies.logic.MarketMath;
 import com.argutus.companies.model.Company;
 import com.argutus.companies.model.Loan;
@@ -1186,6 +1187,20 @@ public final class MarketManager {
     }
 
     private TradeResult coreBuy(MarketMath.Holder buyer, Company target, int shares, boolean machine) {
+        // Section 23 (1.3.21): the Collective private-stake cap binds
+        // every private buyer on the one trade path, player or machine.
+        {
+            MarketListing lf = freshListing(target.id());
+            if (lf != null && lf.listed() && GovernanceMath.collectiveCapRefuses(
+                    homeGovernment(target), buyer.key(), lf.sharesOf(buyer.key()), shares,
+                    lf.outstanding(),
+                    plugin.getConfig().getDouble("stock-market.governance.collective-private-cap-percent", 25))) {
+                return TradeResult.fail("Collective law caps private stakes in " + target.name()
+                        + " at " + plugin.getConfig().getDouble(
+                                "stock-market.governance.collective-private-cap-percent", 25)
+                        + "% of outstanding - the collective holds the rest.");
+            }
+        }
         if (manager.crossServerDegraded()) {
             return TradeResult.fail(com.argutus.companies.logic.CrossServerMath.DEGRADED_REFUSAL);
         }
@@ -1534,6 +1549,13 @@ public final class MarketManager {
             return holderName(holder) + " holds " + shares + " of " + l.outstanding()
                     + " shares - control needs strictly more than " + cfg.controlPercent() + "%.";
         }
+        // Section 23 (1.3.21): the Fascist golden share vetoes a
+        // private control exercise in a strategic firm.
+        if (GovernanceMath.goldenShareVetoes(homeGovernment(target), target.industry(),
+                strategicIndustries(), stateShares(l), holder.key(), false)) {
+            return "The state golden share in " + target.name()
+                    + " vetoes this control exercise - strategic firms answer to the state.";
+        }
         Long since = l.controlSince().get(holder.key());
         long holdMs = cfg.controlHoldingDays() * 86_400_000L;
         if (since == null || System.currentTimeMillis() - since < holdMs) {
@@ -1559,6 +1581,152 @@ public final class MarketManager {
         manager.announce(target, "CONTROL EXERCISED: " + holderName(holder) + " ("
                 + shares + " shares) installs " + appointee.getName() + " as CEO.");
         CompanyEvents.pushout(plugin, target, appointee.getName());
+        save();
+        manager.save();
+        return null;
+    }
+
+    // ---------- shareholder governance seam (SPEC section 23, 1.3.21) ----------
+
+    /** Home government for governance law: HQ territory first, home faction second. */
+    private String homeGovernment(Company co) {
+        String gov = manager.hqGovernment(co);
+        return gov != null ? gov : manager.homeGovernmentOf(co);
+    }
+
+    private java.util.Set<String> strategicIndustries() {
+        java.util.Set<String> out = new HashSet<>();
+        for (String x : plugin.getConfig().getString(
+                "stock-market.governance.golden-share-strategic-industries", "miner,banking,hunter").split(","))
+            if (!x.isBlank()) out.add(x.trim().toLowerCase());
+        return out;
+    }
+
+    /** Shares held by any FACTION (state) holder — the golden share's weight. */
+    private int stateShares(MarketListing l) {
+        int n = 0;
+        for (var e : l.holdings().entrySet())
+            if (e.getKey().startsWith("FACTION:")) n += Math.max(0, e.getValue());
+        return n;
+    }
+
+    /**
+     * Section 23 system buy: a COMPANY holder accumulates through the
+     * SAME core trade path as every holder (close price, spread burned,
+     * daily cap, Collective cap). No Player actor exists — ArgutusNPCs
+     * is the actor (the citizenBuy 19.15 posture); players can never
+     * reach this path. Returns an error string, or null on success.
+     */
+    public String companyBuy(UUID buyerCompanyId, UUID targetId, int shares) {
+        Company target = manager.byId(targetId);
+        if (target == null) return "No such company.";
+        if (manager.byId(buyerCompanyId) == null) return "No such acquiring company.";
+        if (buyerCompanyId.equals(targetId)) return "A company cannot raid itself.";
+        return coreBuy(new MarketMath.Holder(MarketMath.HolderType.COMPANY, buyerCompanyId),
+                target, shares, false).error();
+    }
+
+    /** Section 23: the state takes its golden share through the same core path. */
+    public String factionBuy(UUID factionId, UUID targetId, int shares) {
+        Company target = manager.byId(targetId);
+        if (target == null) return "No such company.";
+        return coreBuy(new MarketMath.Holder(MarketMath.HolderType.FACTION, factionId),
+                target, shares, false).error();
+    }
+
+    /**
+     * Section 23: a shareholder vote installs a CEO. The vote (NPCs
+     * section 92) is the authority; this seam executes it through the
+     * registry's own bookkeeping — refresh first, old CEO to the
+     * employee roster, pushout cooldown stamped, announced, saved —
+     * exactly the exerciseControl write shape. The golden share vetoes
+     * unless the state approved. Returns error or null.
+     */
+    public String governanceInstallCeo(UUID targetId, UUID appointee, boolean stateApproved,
+                                       String reason) {
+        Company target = manager.byId(targetId);
+        if (target == null) return "No such company.";
+        if (appointee == null) return "No appointee named.";
+        String refusal = manager.sharedRefusalOrNull();
+        if (refusal != null) return refusal;
+        manager.refreshCompany(target);
+        MarketListing l = listings.get(target.id());
+        if (l != null) refreshListing(l);
+        if (l != null && GovernanceMath.goldenShareVetoes(homeGovernment(target), target.industry(),
+                strategicIndustries(), stateShares(l),
+                new MarketMath.Holder(MarketMath.HolderType.PLAYER, appointee).key(), stateApproved)) {
+            return "The state golden share in " + target.name() + " vetoes this CEO installation.";
+        }
+        Company other = manager.companyOf(appointee);
+        if (other != null && other != target) {
+            return "The appointee already belongs to another company.";
+        }
+        UUID oldCeo = target.ceo();
+        target.employees().remove(appointee);
+        target.board().remove(appointee);
+        target.setCeo(appointee);
+        if (!oldCeo.equals(appointee)) target.employees().put(oldCeo, System.currentTimeMillis());
+        target.setLastPushoutAt(System.currentTimeMillis());
+        manager.announce(target, "SHAREHOLDER VOTE: " + manager.playerName(appointee)
+                + " is installed as CEO of " + target.name()
+                + (reason == null || reason.isBlank() ? "." : " (" + reason + ")."));
+        CompanyEvents.pushout(plugin, target, manager.playerName(appointee));
+        save();
+        manager.save();
+        return null;
+    }
+
+    /**
+     * Section 23 poison pill: issue pool shares pro-rata to every
+     * holder except the raider (GovernanceMath.poisonPillSplit),
+     * diluting the raider's stake. Returns shares issued (0 = the
+     * pill could not fire: unlisted, empty pool, no eligible holders).
+     */
+    public int poisonPillDilute(UUID targetId, String raiderKey, double dilutionFraction) {
+        Company target = manager.byId(targetId);
+        if (target == null || raiderKey == null) return 0;
+        if (manager.crossServerDegraded()) return 0;
+        MarketListing l = listings.get(target.id());
+        if (l != null) refreshListing(l);
+        if (l == null || !l.listed()) return 0;
+        String selfKey = new MarketMath.Holder(MarketMath.HolderType.COMPANY, target.id()).key();
+        var split = GovernanceMath.poisonPillSplit(l.holdings(), raiderKey, selfKey,
+                l.poolShares(), dilutionFraction,
+                plugin.getConfig().getDouble("stock-market.governance.poison-pill-max-dilution-percent", 50));
+        int issued = 0;
+        for (var e : split.entrySet()) { l.addShares(e.getKey(), e.getValue()); issued += e.getValue(); }
+        if (issued > 0) {
+            manager.announce(target, "POISON PILL: " + target.name() + " issues " + issued
+                    + " shares to existing holders - the raider is diluted.");
+            save();
+            syncSharedListing(l);
+            manager.save();
+        }
+        return issued;
+    }
+
+    /** Section 23: shareholder dividend pressure sets the payout ratio through the registry. */
+    public String setPayoutRatioSystem(UUID targetId, double ratio) {
+        Company target = manager.byId(targetId);
+        if (target == null) return "No such company.";
+        MarketListing l = listings.get(target.id());
+        if (l != null) refreshListing(l);
+        if (l == null || !l.listed()) return target.name() + " is not listed.";
+        l.setPayoutRatio(ratio);
+        save();
+        syncSharedListing(l);
+        return null;
+    }
+
+    /** Section 23 merger: the acquirer becomes the parent; the subsidiary keeps its claims and crew. */
+    public String setParentCompanySystem(UUID targetId, UUID parentId) {
+        Company target = manager.byId(targetId);
+        if (target == null) return "No such company.";
+        if (parentId != null && manager.byId(parentId) == null) return "No such acquiring company.";
+        String refusal = manager.sharedRefusalOrNull();
+        if (refusal != null) return refusal;
+        manager.refreshCompany(target);
+        target.setParentCompany(parentId);
         save();
         manager.save();
         return null;

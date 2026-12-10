@@ -250,5 +250,9 @@ stock-market:
     max-stake-percent: 25
   citizen:
     max-price-multiple: 1.0       # audit C-4: citizens never buy above this x settled BOOK value
+  governance:                     # section 23 (1.3.21): shareholder power guards
+    collective-private-cap-percent: 25  # Collective law: max private stake, % of outstanding
+    golden-share-strategic-industries: "miner,banking,hunter"  # Fascist golden-share industries
+    poison-pill-max-dilution-percent: 50  # max pool issuance per poison-pill trigger, % of outstanding
   redemption:
     max-price-multiple: 1.5       # audit C-7: no price used for redemption/machine purposes exceeds this x live fundamental value per share
