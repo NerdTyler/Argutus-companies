@@ -1530,7 +1530,33 @@ public final class CompanyManager {
 
     public String playerName(UUID uuid) {
         OfflinePlayer op = Bukkit.getOfflinePlayer(uuid);
-        return op.getName() == null ? uuid.toString().substring(0, 8) : op.getName();
+        if (op.getName() != null) return op.getName();
+        // Naming rivals (1.3.20, Tyler's order 2026-12-10): an NPC company's
+        // CEO is an NPC record, not a player — resolve the record's name via
+        // ArgutusNpcs so /company list/info and the hub name the rival CEO
+        // instead of an 8-char UUID stub. Reflection only; absent plugin or
+        // unknown id keeps the stub.
+        String npc = npcRecordName(uuid);
+        return npc != null ? npc : uuid.toString().substring(0, 8);
+    }
+
+    private String npcRecordName(UUID uuid) {
+        try {
+            org.bukkit.plugin.Plugin npcs = Bukkit.getPluginManager().getPlugin("ArgutusNpcs");
+            if (npcs == null || !npcs.isEnabled()) return null;
+            Object manager = npcs.getClass().getMethod("manager").invoke(npcs);
+            if (manager == null) return null;
+            Object records = manager.getClass().getMethod("records").invoke(manager);
+            if (!(records instanceof Iterable<?> it)) return null;
+            for (Object r : it) {
+                Object id = r.getClass().getMethod("id").invoke(r);
+                if (uuid.equals(id)) {
+                    Object name = r.getClass().getMethod("name").invoke(r);
+                    return name == null || String.valueOf(name).isBlank() ? null : String.valueOf(name);
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {}
+        return null;
     }
 
     // ---------- chunks / locations ----------
