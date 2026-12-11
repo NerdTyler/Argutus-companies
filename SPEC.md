@@ -3534,3 +3534,37 @@ and "factions can also nationalize routes if they have the control
 over the route through security or through the company, there is a
 negative to this though" — design only, not yet built; it replaces
 the Phase 3 one-line nationalize described in §7/§14.
+
+## 26. Route all sinks (Companies 1.3.24, 2026-12-11)
+
+Tyler's ruling 14:29 EST: route ALL remaining sinks to their meant
+recipients (superseding the "still burned" list in section 25).
+Doctrine unchanged: debit == credit exactly, every charge announces
+its recipient, a failed credit refunds the payer or queues in the
+endowment fund, never destroyed. No amounts retuned.
+
+- **Endowment fund (additive record):** each company carries an
+  `endowment-fund` (public-works endowment), separate from the
+  spendable treasury so routed costs stay real. Absent on old
+  saves/records = 0; rides the shared record + local YAML; swept to
+  the CEO on dissolution.
+- **Share spread (19.6):** buy and sell spread goes to the target
+  company's HQ faction treasury (HQ claim owner, else home-faction
+  anchor); with no jurisdiction it credits the target's endowment
+  fund (inside the pair mutation on the shared book). The trade
+  result names the recipient in command and GUI.
+- **Wilderness claim upkeep/cost:** no landlord, so the slice goes
+  to the company's HQ jurisdiction treasury if it has one, else its
+  endowment fund. Upkeep allocation is exact pro-rata across all
+  creditor slices (landlords + wilderness), debit == credits.
+- **Espionage intel 100 / siphon 250:** paid to the target's HQ
+  jurisdiction treasury (the intel broker / target jurisdiction),
+  else the target's endowment fund. Named in the mission result.
+- **Debt creditors tracked (additive):** upkeep shortfall records
+  who each unpaid slice is owed to (`debt-creditors`: landlord
+  factions, HQ jurisdiction, or endowment); a loan default records
+  the lender (company/faction/player). `debt pay` and debt buyout
+  pay those creditors pro-rata and announce them; a failed credit
+  refunds the debtor (pay) or queues in the endowment fund
+  (buyout). Legacy untracked debt pays HQ jurisdiction, else
+  endowment.

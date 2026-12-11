@@ -1623,6 +1623,167 @@ public final class CompanyManager {
         return center == null ? null : factions.claimOwnerAt(center, null);
     }
 
+    // ---------- SPEC 26: route all sinks (no burned money) ----------
+
+    /**
+     * The jurisdiction that receives a company's routed charges: the HQ
+     * faction, else the home-faction anchor (cross-server: the HQ claim
+     * may sit on the peer, the anchor travels with the record). Null =
+     * truly no jurisdiction (wilderness company).
+     */
+    public FactionsHook.FactionInfo jurisdictionOf(Company co) {
+        if (co == null || factions == null) {
+            return null;
+        }
+        FactionsHook.FactionInfo hq = hqFaction(co);
+        if (hq != null) {
+            return hq;
+        }
+        return co.homeFaction() == null ? null : factions.byId(co.homeFaction(), null);
+    }
+
+    /**
+     * Credit a routed charge to the company's HQ jurisdiction treasury;
+     * with no jurisdiction (or a failed deposit) it lands in the
+     * company's endowment/public-works fund instead. Never destroyed.
+     * Returns the recipient label for announcements.
+     */
+    public String creditJurisdictionOrEndowment(Company co, double amount, String what) {
+        if (amount <= 0) {
+            return "no recipient (zero charge)";
+        }
+        FactionsHook.FactionInfo jurisdiction = jurisdictionOf(co);
+        if (jurisdiction != null && factions.treasuryDeposit(jurisdiction.id(), amount)) {
+            return jurisdiction.name() + " treasury";
+        }
+        if (jurisdiction != null) {
+            plugin.getLogger().warning("SPEC 26: " + what + " deposit of " + money(amount) + " to "
+                    + jurisdiction.name() + " failed - credited to " + co.name()
+                    + "'s endowment fund instead (never burned).");
+        }
+        co.creditEndowment(amount);
+        return co.name() + "'s endowment fund";
+    }
+
+    /** Credit one tracked debt creditor; false = credit failed (caller refunds/queues). */
+    private boolean creditCreditor(Company debtor, String key, double amount) {
+        if (amount <= 0) {
+            return true;
+        }
+        if (com.argutus.companies.logic.RouteAllSinksMath.ENDOWMENT_KEY.equals(key)) {
+            debtor.creditEndowment(amount);
+            return true;
+        }
+        int colon = key.indexOf(':');
+        if (colon < 0) {
+            return false;
+        }
+        String kind = key.substring(0, colon);
+        UUID id;
+        try {
+            id = UUID.fromString(key.substring(colon + 1));
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        return switch (kind) {
+            case "faction" -> factions != null && factions.treasuryDeposit(id, amount);
+            case "company" -> {
+                Company creditor = byId(id);
+                yield creditor != null && creditor.treasuryDeposit(amount);
+            }
+            case "player" -> deposit(id, amount);
+            default -> false;
+        };
+    }
+
+    /** Player-facing label for a debt-creditor key. */
+    private String creditorLabel(Company debtor, String key) {
+        if (com.argutus.companies.logic.RouteAllSinksMath.ENDOWMENT_KEY.equals(key)) {
+            return debtor.name() + "'s endowment fund";
+        }
+        int colon = key.indexOf(':');
+        if (colon < 0) {
+            return "the creditor";
+        }
+        try {
+            UUID id = UUID.fromString(key.substring(colon + 1));
+            return switch (key.substring(0, colon)) {
+                case "faction" -> {
+                    FactionsHook.FactionInfo f = factions == null ? null : factions.byId(id, null);
+                    yield (f == null ? "the landlord faction" : f.name()) + " treasury";
+                }
+                case "company" -> {
+                    Company c = byId(id);
+                    yield (c == null ? "the lender company" : c.name()) + " treasury";
+                }
+                case "player" -> playerName(id);
+                default -> "the creditor";
+            };
+        } catch (IllegalArgumentException e) {
+            return "the creditor";
+        }
+    }
+
+    /**
+     * Pay {@code total} of a company's debt to its tracked creditors
+     * pro-rata (SPEC 26). Legacy debt with no tracked creditors pays
+     * the HQ jurisdiction, else the endowment fund. A failed credit
+     * refunds the debtor treasury and keeps that creditor balance
+     * (queued) when {@code refundOnFailure}; otherwise the failed
+     * slice queues in the debtor's endowment fund (buyout: the payer
+     * is a third party and the debt dies either way). Returns the
+     * amount actually credited to creditors/endowment and announces
+     * every recipient.
+     */
+    private double payDebtCreditors(Company co, double total, boolean refundOnFailure) {
+        Map<String, Double> owed = new java.util.HashMap<>(co.debtCreditors());
+        owed.values().removeIf(v -> v == null || v <= 0);
+        if (owed.isEmpty()) {
+            // Legacy untracked debt: HQ jurisdiction, else endowment.
+            FactionsHook.FactionInfo jurisdiction = jurisdictionOf(co);
+            String key = jurisdiction == null
+                    ? com.argutus.companies.logic.RouteAllSinksMath.ENDOWMENT_KEY
+                    : com.argutus.companies.logic.RouteAllSinksMath.factionKey(jurisdiction.id());
+            owed.put(key, total);
+        }
+        Map<String, Double> slices = com.argutus.companies.logic.RouteAllSinksMath
+                .allocateProRata(owed, total);
+        double credited = 0;
+        java.util.List<String> parts = new java.util.ArrayList<>();
+        for (Map.Entry<String, Double> e : slices.entrySet()) {
+            double slice = e.getValue();
+            if (creditCreditor(co, e.getKey(), slice)) {
+                credited += slice;
+                parts.add(money(slice) + " to " + creditorLabel(co, e.getKey()));
+                double left = co.debtCreditors().getOrDefault(e.getKey(), 0.0) - slice;
+                if (left <= 1e-9) {
+                    co.debtCreditors().remove(e.getKey());
+                } else {
+                    co.debtCreditors().put(e.getKey(), left);
+                }
+            } else if (refundOnFailure) {
+                co.treasuryDeposit(slice);
+                plugin.getLogger().warning("SPEC 26: debt credit of " + money(slice) + " to "
+                        + creditorLabel(co, e.getKey()) + " failed - refunded to " + co.name()
+                        + ", creditor balance kept (queued).");
+                parts.add(money(slice) + " REFUNDED (credit to " + creditorLabel(co, e.getKey()) + " failed)");
+            } else {
+                co.creditEndowment(slice);
+                credited += slice;
+                plugin.getLogger().warning("SPEC 26: debt credit of " + money(slice) + " to "
+                        + creditorLabel(co, e.getKey()) + " failed - queued in " + co.name()
+                        + "'s endowment fund (never burned).");
+                parts.add(money(slice) + " queued in " + co.name() + "'s endowment fund (credit to "
+                        + creditorLabel(co, e.getKey()) + " failed)");
+                co.debtCreditors().remove(e.getKey());
+            }
+        }
+        if (!parts.isEmpty()) {
+            announce(co, "Debt paid to creditors: " + String.join(", ", parts) + ".");
+        }
+        return credited;
+    }
+
     // ---------- HQ placement law (SPEC section 21) ----------
 
     public com.argutus.companies.logic.HqLawTable hqLaw() { return hqLaw; }
@@ -1781,6 +1942,14 @@ public final class CompanyManager {
                 ct.setState(Contract.State.CANCELLED); // its escrow dies with the company treasury
                 claimContract(ct, Contract.State.CANCELLED);
             }
+        }
+        // SPEC 26: the endowment fund sweeps to the CEO on dissolution
+        // (the Factions disband-to-leader pattern) - never stranded.
+        if (co.endowmentFund() > 0) {
+            deposit(co.ceo(), co.endowmentFund());
+            plugin.getLogger().info("SPEC 26: " + co.name() + " endowment fund " + money(co.endowmentFund())
+                    + " swept to CEO on dissolution (" + how + ").");
+            co.setEndowmentFund(0);
         }
         store.moles().values().removeIf(v -> v.equals(co.id()));
         store.moles().keySet().removeIf(k -> co.isMember(k));
@@ -2147,7 +2316,15 @@ public final class CompanyManager {
                 co.treasuryDeposit(cost);
                 plugin.getLogger().warning("Claim-cost deposit of " + money(cost) + " to landlord "
                         + landlord.name() + " failed - refunded to " + co.name() + " (SPEC 25).");
+            } else {
+                announce(co, "Claim cost " + money(cost) + " paid to " + landlord.name() + " treasury.");
             }
+        } else if (cost > 0) {
+            // SPEC 26: a wilderness claim has no landlord - the price
+            // goes to the HQ jurisdiction if the company has one, else
+            // endows the company's public-works fund. Never burned.
+            String recipient = creditJurisdictionOrEndowment(co, cost, "wilderness claim cost");
+            announce(co, "Wilderness claim cost " + money(cost) + " paid to " + recipient + ".");
         }
         co.claims().add(key);
         if (landlordId != null) {
@@ -2465,9 +2642,11 @@ public final class CompanyManager {
             }
             double due = 0;
             // SPEC 25 (no burned money): upkeep + tribute owed on a
-            // landlord's land is paid TO that landlord; only the
-            // wilderness slice has no recipient (class-B sink, flagged).
+            // landlord's land is paid TO that landlord. SPEC 26: the
+            // wilderness slice routes to the HQ jurisdiction, else the
+            // company's endowment fund - no slice is burned.
             Map<UUID, Double> owedToLandlord = new HashMap<>();
+            double wildernessDue = 0;
             Map<UUID, Integer> claimsPerLandlord = new HashMap<>();
             // 1.3.13 (quality pass): a landlord's government is resolved
             // ONCE per company per upkeep run, not once per claim plus
@@ -2494,6 +2673,8 @@ public final class CompanyManager {
                 due += claimDue;
                 if (landlordId != null) {
                     owedToLandlord.merge(landlordId, claimDue, Double::sum);
+                } else {
+                    wildernessDue += claimDue;
                 }
             }
             for (Map.Entry<UUID, Integer> e : claimsPerLandlord.entrySet()) {
@@ -2507,6 +2688,19 @@ public final class CompanyManager {
                 continue;
             }
             double paid = Math.min(due, co.treasury());
+            // SPEC 26: every slice names its creditor key up front -
+            // landlords by faction, the wilderness slice by HQ
+            // jurisdiction (or the endowment fund with no jurisdiction).
+            Map<String, Double> owedByCreditor = new HashMap<>();
+            owedToLandlord.forEach((id, amt) -> owedByCreditor.merge(
+                    com.argutus.companies.logic.RouteAllSinksMath.factionKey(id), amt, Double::sum));
+            if (wildernessDue > 0) {
+                FactionsHook.FactionInfo jurisdiction = jurisdictionOf(co);
+                String key = jurisdiction == null
+                        ? com.argutus.companies.logic.RouteAllSinksMath.ENDOWMENT_KEY
+                        : com.argutus.companies.logic.RouteAllSinksMath.factionKey(jurisdiction.id());
+                owedByCreditor.merge(key, wildernessDue, Double::sum);
+            }
             if (co.treasuryCanAfford(due)) {
                 co.treasuryWithdraw(due);
             } else {
@@ -2517,29 +2711,30 @@ public final class CompanyManager {
                 if (newly) {
                     co.setDebtSince(System.currentTimeMillis());
                 }
+                // SPEC 26: the unpaid slice is owed TO the same
+                // creditors, tracked additively for repayment/buyout.
+                com.argutus.companies.logic.RouteAllSinksMath.allocateProRata(owedByCreditor, shortfall)
+                        .forEach((k, v) -> co.debtCreditors().merge(k, v, Double::sum));
                 announce(co, "Upkeep of " + money(due) + " could not be fully paid - the company is now "
-                        + money(co.debt()) + " in debt. Claims are frozen; a rival may buy the debt.");
+                        + money(co.debt()) + " in debt (owed to its landlords/jurisdiction). "
+                        + "Claims are frozen; a rival may buy the debt.");
             }
-            // Landlord slices of what was actually paid (pro-rata on
-            // shortfall); a failed treasury deposit refunds the
-            // company, never destroyed (SPEC 25, LOW-6 pattern).
+            // Creditor slices of what was actually paid (exact pro-rata
+            // on shortfall, debit == credits); a failed deposit refunds
+            // the company, never destroyed (SPEC 25/26, LOW-6 pattern).
             if (paid > 0 && due > 0) {
                 java.util.List<String> parts = new java.util.ArrayList<>();
-                for (Map.Entry<UUID, Double> e : owedToLandlord.entrySet()) {
-                    double slice = Math.round(e.getValue() * paid / due * 100.0) / 100.0;
-                    if (slice <= 0) {
-                        continue;
-                    }
-                    boolean landed = factions != null && factions.treasuryDeposit(e.getKey(), slice);
-                    if (!landed) {
+                for (Map.Entry<String, Double> e : com.argutus.companies.logic.RouteAllSinksMath
+                        .allocateProRata(owedByCreditor, paid).entrySet()) {
+                    double slice = e.getValue();
+                    if (!creditCreditor(co, e.getKey(), slice)) {
                         co.treasuryDeposit(slice);
-                        plugin.getLogger().warning("Upkeep/tribute deposit of " + money(slice)
-                                + " to landlord faction " + e.getKey() + " failed - refunded to "
-                                + co.name() + " (SPEC 25).");
+                        plugin.getLogger().warning("Upkeep/tribute credit of " + money(slice)
+                                + " to " + creditorLabel(co, e.getKey()) + " failed - refunded to "
+                                + co.name() + " (SPEC 26).");
                         continue;
                     }
-                    FactionsHook.FactionInfo lf = factions.byId(e.getKey(), null);
-                    parts.add(money(slice) + " to " + (lf == null ? "the landlord faction" : lf.name()));
+                    parts.add(money(slice) + " to " + creditorLabel(co, e.getKey()));
                 }
                 if (!parts.isEmpty()) {
                     announce(co, "Upkeep/tribute paid: " + String.join(", ", parts) + ".");
@@ -2848,12 +3043,19 @@ public final class CompanyManager {
         if (!co.treasuryWithdraw(pay)) {
             return "The treasury cannot cover " + money(pay) + " - deposit funds first.";
         }
-        co.setDebt(co.debt() - pay);
+        // SPEC 26: repayment goes TO the tracked creditors (landlords /
+        // lender / jurisdiction / endowment), never burned. A failed
+        // credit refunds the treasury and that debt slice stands.
+        double credited = payDebtCreditors(co, pay, true);
+        co.setDebt(Math.max(0, co.debt() - credited));
+        if (!co.inDebt()) {
+            co.debtCreditors().clear();
+        }
         if (!co.inDebt()) {
             co.setDebtSince(0);
             announce(co, "The company debt is paid off - claims and bonuses are restored.");
         } else {
-            announce(co, "Paid " + money(pay) + " of company debt (" + money(co.debt()) + " remains).");
+            announce(co, "Paid " + money(credited) + " of company debt (" + money(co.debt()) + " remains).");
         }
         save();
         return null;
@@ -2912,6 +3114,12 @@ public final class CompanyManager {
             return "You cannot cover the debt (" + money(price) + ").";
         }
         String buyerLabel = viaCompany ? buyerCo.name() : viaFaction ? buyerFaction.name() : buyer.getName();
+        // SPEC 26: the buyout price settles the debt WITH its tracked
+        // creditors (landlords/lender/jurisdiction/endowment) - the
+        // buyer pays them, the debt dies. A failed credit queues in
+        // the target's endowment fund, never burned.
+        payDebtCreditors(target, price, false);
+        target.debtCreditors().clear();
         target.setDebt(0);
         target.setDebtSince(0);
         if ("dissolve".equalsIgnoreCase(mode)) {
@@ -4520,6 +4728,10 @@ public final class CompanyManager {
         if (!mine.treasuryWithdraw(cost)) {
             return "The treasury cannot cover the intel mission (" + money(cost) + ").";
         }
+        // SPEC 26: the intel fee is paid to the broker in the target's
+        // jurisdiction - the target HQ faction treasury, else the
+        // target's endowment fund. Never burned.
+        String intelRecipient = creditJurisdictionOrEndowment(target, cost, "espionage intel fee");
         boolean mole = hasMoleIn(mine, target);
         int chance = EspionageMath.successChance(
                 plugin.getConfig().getInt("espionage.base-chance", 60),
@@ -4528,7 +4740,8 @@ public final class CompanyManager {
         save();
         if (!success) {
             maybeAttribute(actor, mine, target, false);
-            return "The intel mission failed - your agents found nothing.";
+            return "The intel mission failed - your agents found nothing. (Fee " + money(cost)
+                    + " paid to " + intelRecipient + ".)";
         }
         StringBuilder sb = new StringBuilder();
         sb.append("INTEL on ").append(target.name()).append(": treasury ").append(money(target.treasury()))
@@ -4536,7 +4749,8 @@ public final class CompanyManager {
                 .append(", members ").append(target.memberCount())
                 .append(", industry ").append(target.industry() == null ? "none" : target.industry())
                 .append(", CEO ").append(playerName(target.ceo()))
-                .append(", debt ").append(money(target.debt())).append(".");
+                .append(", debt ").append(money(target.debt()))
+                .append(". (Fee ").append(money(cost)).append(" paid to ").append(intelRecipient).append(".)");
         if (target.hqKey() != null) {
             sb.append(" HQ at ").append(target.hqKey()).append(".");
         }
@@ -4561,6 +4775,10 @@ public final class CompanyManager {
         if (!mine.treasuryWithdraw(cost)) {
             return "The treasury cannot cover the siphon operation (" + money(cost) + ").";
         }
+        // SPEC 26: the operation cost is paid into the target's
+        // jurisdiction - target HQ faction treasury, else the target's
+        // endowment fund. Never burned.
+        String siphonRecipient = creditJurisdictionOrEndowment(target, cost, "espionage siphon cost");
         boolean mole = hasMoleIn(mine, target);
         int chance = EspionageMath.successChance(
                 plugin.getConfig().getInt("espionage.base-chance", 60),
@@ -4569,20 +4787,21 @@ public final class CompanyManager {
         if (!success) {
             maybeAttribute(actor, mine, target, false);
             save();
-            return "The siphon operation failed.";
+            return "The siphon operation failed. (Cost " + money(cost) + " paid to " + siphonRecipient + ".)";
         }
         double amount = EspionageMath.siphonAmount(target.treasury(),
                 plugin.getConfig().getDouble("espionage.siphon-percent", 10));
         if (amount <= 0) {
             save();
-            return "The siphon found an empty treasury.";
+            return "The siphon found an empty treasury. (Cost " + money(cost) + " paid to " + siphonRecipient + ".)";
         }
         target.treasuryWithdraw(amount);
         mine.treasuryDeposit(amount);
         announce(target, "Funds are missing from the treasury - a rival siphon took " + money(amount) + ".");
         maybeAttribute(actor, mine, target, true);
         save();
-        return "Siphon successful: " + money(amount) + " moved from " + target.name() + " to your treasury.";
+        return "Siphon successful: " + money(amount) + " moved from " + target.name()
+                + " to your treasury. (Cost " + money(cost) + " paid to " + siphonRecipient + ".)";
     }
 
     private boolean hasMoleIn(Company home, Company target) {

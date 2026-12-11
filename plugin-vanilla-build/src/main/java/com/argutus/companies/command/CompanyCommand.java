@@ -990,11 +990,11 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             if (buy) {
                 var quote = MarketMath.buyQuote(price, shares, market().cfg());
                 tell(sender, "You pay " + CompanyManager.money(quote.totalCost()));
-                tell(sender, CompanyManager.money(quote.spreadBurned()) + " spread is burned (a sink, paid to no one)");
+                tell(sender, CompanyManager.money(quote.spread()) + " spread goes to the HQ faction treasury (or the company endowment fund)");
             } else {
                 var quote = MarketMath.sellQuote(price, shares, market().cfg());
                 tell(sender, "You receive " + CompanyManager.money(quote.sellerReceives()));
-                tell(sender, CompanyManager.money(quote.spreadBurned()) + " spread is burned (a sink, paid to no one)");
+                tell(sender, CompanyManager.money(quote.spread()) + " spread goes to the HQ faction treasury (or the company endowment fund)");
                 tell(sender, "Partial fills happen if the treasury cannot redeem in full.");
             }
             tell(sender, "Acting as: " + market().holderName(h));
@@ -1013,12 +1013,12 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         }
         if (buy) {
             tell(sender, "Bought " + r.filled() + " shares of " + co.name() + " for "
-                    + CompanyManager.money(r.moved()) + " (" + CompanyManager.money(r.spreadBurned())
-                    + " spread burned) as " + market().holderName(h) + ".");
+                    + CompanyManager.money(r.moved()) + " (" + CompanyManager.money(r.spread())
+                    + " spread to " + r.spreadRecipient() + ") as " + market().holderName(h) + ".");
         } else {
             tell(sender, "Sold " + r.filled() + " shares of " + co.name() + " for "
-                    + CompanyManager.money(r.moved()) + " (" + CompanyManager.money(r.spreadBurned())
-                    + " spread burned) as " + market().holderName(h) + "."
+                    + CompanyManager.money(r.moved()) + " (" + CompanyManager.money(r.spread())
+                    + " spread to " + r.spreadRecipient() + ") as " + market().holderName(h) + "."
                     + (r.filled() < shares ? " Partial fill: the treasury could not redeem the rest." : ""));
         }
     }
@@ -1868,7 +1868,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         tell(sender, "spy intel|siphon <company> · spy mole <company>|end");
         tell(sender, "bank open|vault|book|applications|pending|apply|approve|counter|decline|confirmapp|loans|loan|prepay|cure|forgive|deposit|withdraw|sellloan|credit|execute|waivecapital|setrate|guarantee|microloans (SPEC 18)");
         tell(sender, "bank pending lists applications awaiting YOUR confirmation (yours, your company's, your faction's); bank apply borrows as you — add --company, --faction or --citizen to borrow as them instead");
-        tell(sender, "market list|info|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim [self|company|faction] (SPEC 19 - valuation-priced shares, spread burned; buy/sell print the quote first - append confirm to execute)");
+        tell(sender, "market list|info|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim [self|company|faction] (SPEC 19 - valuation-priced shares, spread to HQ faction/endowment (SPEC 26); buy/sell print the quote first - append confirm to execute)");
     }
 
     @Override

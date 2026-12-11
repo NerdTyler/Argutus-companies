@@ -58,6 +58,18 @@ public final class Company {
     private boolean unpaidWages;
     private double debt;
     private long debtSince;
+    /** SPEC 26 (route all sinks): additive endowment/public-works fund.
+     *  Charges with no jurisdiction recipient (wilderness land, spread or
+     *  espionage against a company with no HQ faction) land here instead
+     *  of vanishing. Separate from the spendable treasury, so the cost
+     *  stays real; swept to the CEO on dissolution. Absent on old saves = 0. */
+    private double endowmentFund;
+    /** SPEC 26: who the section 8 debt is owed TO, key -> amount.
+     *  Keys: "faction:<uuid>" (landlord/HQ faction), "company:<uuid>"
+     *  (lender bank), "player:<uuid>", "endowment" (wilderness slice).
+     *  Debt repayment/buyout pays these creditors; absent on old saves
+     *  = empty (legacy debt pays HQ jurisdiction/endowment). */
+    private final Map<String, Double> debtCreditors = new HashMap<>();
 
     // Pushout vote.
     private UUID pushoutCandidate;
@@ -252,6 +264,10 @@ public final class Company {
     public long debtSince() { return debtSince; }
     public void setDebtSince(long v) { this.debtSince = v; }
     public boolean inDebt() { return debt > 0; }
+    public double endowmentFund() { return endowmentFund; }
+    public void setEndowmentFund(double v) { this.endowmentFund = Math.max(0, v); }
+    public void creditEndowment(double amount) { if (amount > 0) endowmentFund += amount; }
+    public Map<String, Double> debtCreditors() { return debtCreditors; }
 
     public UUID pushoutCandidate() { return pushoutCandidate; }
     public void setPushoutCandidate(UUID c) { this.pushoutCandidate = c; }
@@ -331,6 +347,9 @@ public final class Company {
         this.unpaidWages = src.unpaidWages;
         this.debt = src.debt;
         this.debtSince = src.debtSince;
+        this.endowmentFund = src.endowmentFund;
+        this.debtCreditors.clear();
+        this.debtCreditors.putAll(src.debtCreditors);
         this.pushoutCandidate = src.pushoutCandidate;
         this.pushoutVotes.clear();
         this.pushoutVotes.addAll(src.pushoutVotes);

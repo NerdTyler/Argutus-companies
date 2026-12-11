@@ -31,8 +31,9 @@ import java.util.UUID;
  * section 18 pledge escrows, and the NPC/Director machine step.
  *
  * Money discipline (19.1/19.6): this class creates nothing. Buys
- * move buyer cash into the company treasury (spread destroyed),
- * sells move treasury cash to the seller (spread destroyed),
+ * move buyer cash into the company treasury, sells move treasury
+ * cash to the seller; the spread on both routes to the target's HQ
+ * faction treasury, else its endowment fund (SPEC 26, never burned),
  * dividends move treasury cash to holders pro-rata. Every treasury
  * movement that is not an operating result is noted as a capital
  * flow the moment it happens, so the earnings ring (19.5) stays
@@ -817,7 +818,7 @@ public final class MarketManager {
 
     /**
      * A citizen buys through the SAME core trade path as every holder
-     * (19.15): same close price, same spread burned, same daily cap.
+     * (19.15): same close price, same spread routed (SPEC 26), same daily cap.
      * The citizen's purse is drawn on the NPCs rail. Returns an error
      * string, or null on success (house style). No Player actor exists
      * for this call - ArgutusNPCs is the actor, and authorization for
@@ -927,14 +928,50 @@ public final class MarketManager {
 
     // ---------- trading (19.6) ----------
 
-    public record TradeResult(String error, int filled, double value, double spreadBurned, double moved) {
+    /** spreadRecipient names where the SPEC 26 spread landed (announced to the trader). */
+    public record TradeResult(String error, int filled, double value, double spread, double moved,
+                              String spreadRecipient) {
         static TradeResult fail(String error) {
-            return new TradeResult(error, 0, 0, 0, 0);
+            return new TradeResult(error, 0, 0, 0, 0, null);
         }
 
-        static TradeResult ok(int filled, double value, double spreadBurned, double moved) {
-            return new TradeResult(null, filled, value, spreadBurned, moved);
+        static TradeResult ok(int filled, double value, double spread, double moved, String spreadRecipient) {
+            return new TradeResult(null, filled, value, spread, moved, spreadRecipient);
         }
+    }
+
+    /**
+     * SPEC 26 shared-book spread routing: with an HQ jurisdiction the
+     * spread deposits to that faction treasury after the pair commit
+     * (a failed deposit queues into the shared endowment-fund field);
+     * with no jurisdiction the caller credits endowment-fund inside
+     * the pair mutation itself and this only labels it.
+     */
+    private String routeSpreadShared(Company target, FactionsHook.FactionInfo jurisdiction, double spread) {
+        if (spread <= 0) {
+            return "no recipient (zero spread)";
+        }
+        if (jurisdiction == null) {
+            return target.name() + "'s endowment fund";
+        }
+        if (manager.factions() != null && manager.factions().treasuryDeposit(jurisdiction.id(), spread)) {
+            return jurisdiction.name() + " treasury";
+        }
+        var shared = manager.shared();
+        boolean queued = shared != null && shared.mutate(
+                com.argutus.companies.store.SharedRecordStore.Kind.COMPANY, target.id(), fields -> {
+                    double e = Double.parseDouble(fields.getOrDefault("endowment-fund", "0"));
+                    fields.put("endowment-fund", Double.toString(e + spread));
+                    return fields;
+                }) == com.argutus.companies.store.SharedRecordStore.MutateResult.OK;
+        plugin.getLogger().warning("SPEC 26: share-spread deposit of " + CompanyManager.money(spread)
+                + " to " + jurisdiction.name() + " failed - " + (queued
+                ? "queued in " + target.name() + "'s shared endowment fund."
+                : "shared queue also refused; credited to the local endowment fund for write-through merge."));
+        if (!queued) {
+            target.creditEndowment(spread);
+        }
+        return target.name() + "'s endowment fund";
     }
 
     /** Player-facing buy: authorization is checked here; the core is shared with the machine step. */
@@ -1235,12 +1272,14 @@ public final class MarketManager {
         if (!draw(buyer, q.totalCost())) {
             return TradeResult.fail("The payment could not be drawn.");
         }
-        // Value enters the treasury; the spread is destroyed (paid to no one).
+        // Value enters the treasury; the spread routes to the HQ
+        // jurisdiction treasury, else the endowment fund (SPEC 26).
         target.treasuryDeposit(q.value());
+        String spreadRecipient = manager.creditJurisdictionOrEndowment(target, q.spread(), "share spread");
         noteCapitalFlow(target.id(), q.value());
         if (buyer.type() == MarketMath.HolderType.COMPANY) {
             // Investing is not an operating expense. For a buyback (buyer ==
-            // target) both legs land on the same listing and net to the burn.
+            // target) both legs land on the same listing; the spread still routes out (SPEC 26).
             noteCapitalFlow(buyer.id(), -q.totalCost());
         }
         l.addShares(buyer.key(), shares);
@@ -1248,7 +1287,7 @@ public final class MarketManager {
         save();
         manager.save(); // audit LOW-8: the draw/value legs moved Vault money and company treasuries (companies.yml ledgers)
         syncSharedPair(target, l); // section 20.6.2: the pair lands in the one book
-        return TradeResult.ok(shares, q.value(), q.spreadBurned(), q.totalCost());
+        return TradeResult.ok(shares, q.value(), q.spread(), q.totalCost(), spreadRecipient);
     }
 
     private TradeResult coreSell(MarketMath.Holder seller, Company target, int shares) {
@@ -1291,7 +1330,9 @@ public final class MarketManager {
             return TradeResult.fail(target.name() + "'s treasury could not cover the redemption.");
         }
         // The treasury pays out the full value; the seller receives value
-        // minus the spread, and the spread is destroyed (19.6).
+        // minus the spread, and the spread routes to the HQ jurisdiction
+        // treasury, else the endowment fund (SPEC 26, superseding 19.6 burn).
+        String spreadRecipient = manager.creditJurisdictionOrEndowment(target, q.spread(), "share spread");
         pay(seller, q.sellerReceives());
         // Share-sale proceeds are garnishable investment income
         // (18.6, realism directive 2026-11-27): the court's share is
@@ -1308,7 +1349,7 @@ public final class MarketManager {
         save();
         manager.save(); // audit LOW-8: the proceeds leg moved Vault money / a company treasury (companies.yml ledger)
         syncSharedPair(target, l); // section 20.6.2: the pair lands in the one book
-        return TradeResult.ok(fill, q.value(), q.spreadBurned(), q.sellerReceives());
+        return TradeResult.ok(fill, q.value(), q.spread(), q.sellerReceives(), spreadRecipient);
     }
 
     /**
@@ -1359,10 +1400,18 @@ public final class MarketManager {
         if (!draw(buyer, q.totalCost())) {
             return TradeResult.fail("The payment could not be drawn.");
         }
+        // SPEC 26: spread recipient judged on the FRESH record (HQ
+        // jurisdiction anchor travels with it); no jurisdiction =
+        // endowment-fund credited inside the same pair mutation.
+        FactionsHook.FactionInfo spreadJurisdiction = manager.jurisdictionOf(coF);
         var result = shared.transactPair(target.id(),
                 fields -> {
                     double t = Double.parseDouble(fields.getOrDefault("treasury", "0"));
                     fields.put("treasury", Double.toString(t + q.value()));
+                    if (spreadJurisdiction == null && q.spread() > 0) {
+                        double e = Double.parseDouble(fields.getOrDefault("endowment-fund", "0"));
+                        fields.put("endowment-fund", Double.toString(e + q.spread()));
+                    }
                     return fields;
                 },
                 fields -> {
@@ -1383,15 +1432,16 @@ public final class MarketManager {
             pay(buyer, q.totalCost()); // the external leg is always the refundable leg (20.6.2)
             return TradeResult.fail(com.argutus.companies.logic.CrossServerMath.CONFLICT_REFUSAL);
         }
+        String spreadRecipient = routeSpreadShared(target, spreadJurisdiction, q.spread());
         absorbPair(target.id());
         if (buyer.type() == MarketMath.HolderType.COMPANY) {
             // Investing is not an operating expense (19.5); for a
-            // buyback both legs land on the same listing and net to the burn.
+            // buyback both legs land on the same listing; the spread still routes out (SPEC 26).
             noteCapitalFlow(buyer.id(), -q.totalCost());
         }
         save();
         manager.save();
-        return TradeResult.ok(shares, q.value(), q.spreadBurned(), q.totalCost());
+        return TradeResult.ok(shares, q.value(), q.spread(), q.totalCost(), spreadRecipient);
     }
 
     /**
@@ -1436,6 +1486,9 @@ public final class MarketManager {
                     + "(redemption floor " + CompanyManager.money(cfg.redemptionFloor()) + ").");
         }
         MarketMath.SellQuote q = MarketMath.sellQuote(price, fill, cfg);
+        // SPEC 26: spread recipient judged on the FRESH record; no
+        // jurisdiction = endowment-fund credited in the pair mutation.
+        FactionsHook.FactionInfo spreadJurisdiction = manager.jurisdictionOf(coF);
         var result = shared.transactPair(target.id(),
                 fields -> {
                     double t = Double.parseDouble(fields.getOrDefault("treasury", "0"));
@@ -1443,6 +1496,10 @@ public final class MarketManager {
                         return null; // the locked treasury cannot redeem: refuse, write nothing
                     }
                     fields.put("treasury", Double.toString(t - q.value()));
+                    if (spreadJurisdiction == null && q.spread() > 0) {
+                        double e = Double.parseDouble(fields.getOrDefault("endowment-fund", "0"));
+                        fields.put("endowment-fund", Double.toString(e + q.spread()));
+                    }
                     return fields;
                 },
                 fields -> {
@@ -1464,7 +1521,9 @@ public final class MarketManager {
         }
         // The treasury paid out the full value inside the pair write;
         // the seller receives value minus the spread, and the spread
-        // is destroyed (19.6). Proceeds are garnishable (18.6).
+        // routes to the HQ jurisdiction/endowment (SPEC 26).
+        // Proceeds are garnishable (18.6).
+        String spreadRecipient = routeSpreadShared(target, spreadJurisdiction, q.spread());
         pay(seller, q.sellerReceives());
         garnishPlayerLanding(seller, q.sellerReceives());
         absorbPair(target.id());
@@ -1474,7 +1533,7 @@ public final class MarketManager {
         }
         save();
         manager.save();
-        return TradeResult.ok(fill, q.value(), q.spreadBurned(), q.sellerReceives());
+        return TradeResult.ok(fill, q.value(), q.spread(), q.sellerReceives(), spreadRecipient);
     }
 
     // ---------- control & board (19.8) ----------
@@ -1612,7 +1671,7 @@ public final class MarketManager {
 
     /**
      * Section 23 system buy: a COMPANY holder accumulates through the
-     * SAME core trade path as every holder (close price, spread burned,
+     * SAME core trade path as every holder (close price, spread routed per SPEC 26,
      * daily cap, Collective cap). No Player actor exists — ArgutusNPCs
      * is the actor (the citizenBuy 19.15 posture); players can never
      * reach this path. Returns an error string, or null on success.

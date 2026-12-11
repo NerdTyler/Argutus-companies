@@ -1038,7 +1038,7 @@ public final class Menus implements Listener {
             inv.setItem(slots.get("openmarket"), item(Material.SUNFLOWER, "&eStock market",
                     List.of("Valuation-priced shares in every listed company (SPEC 19)",
                             "Buys issue into the treasury; sells redeem from it",
-                            "The spread is burned - dividends pay at the daily close"), "openmarket"));
+                            "The spread goes to the HQ faction treasury (or endowment fund) - dividends pay at the daily close"), "openmarket"));
             inv.setItem(slots.get("open:espionage"), item(Material.SPYGLASS, "&eEspionage", null, "open:espionage"));
             inv.setItem(slots.get("storage"), item(Material.CHEST, "&eCompany storage", null, "storage"));
             inv.setItem(slots.get("sell"), item(Material.EMERALD, "&eSell industry goods", List.of("The company exchange (market rate)"), "sell"));
@@ -1993,9 +1993,11 @@ public final class Menus implements Listener {
                         "Claims: " + target.claims().size()), null));
         if (mine != null && mine.roleOf(player.getUniqueId()) == Role.CEO) {
             inv.setItem(11, item(Material.SPYGLASS, "&eIntel mission",
-                    List.of("Cost: " + CompanyManager.money(plugin.getConfig().getDouble("espionage.intel-cost", 100))), "intel:" + target.id()));
+                    List.of("Cost: " + CompanyManager.money(plugin.getConfig().getDouble("espionage.intel-cost", 100)),
+                            "Fee paid to the target HQ faction (or its endowment fund)"), "intel:" + target.id()));
             inv.setItem(13, item(Material.GOLD_INGOT, "&eTreasury siphon",
                     List.of("Cost: " + CompanyManager.money(plugin.getConfig().getDouble("espionage.siphon-cost", 250)),
+                            "Cost paid to the target HQ faction (or its endowment fund)",
                             "Steals " + plugin.getConfig().getDouble("espionage.siphon-percent", 10) + "% if it lands"), "siphon:" + target.id()));
         }
         if (target.inDebt()) {
@@ -2257,11 +2259,11 @@ public final class Menus implements Listener {
                     if (buy) {
                         var quote = MarketMath.buyQuote(price, shares, market().cfg());
                         lines.add("You pay " + CompanyManager.money(quote.totalCost()));
-                        lines.add(CompanyManager.money(quote.spreadBurned()) + " spread is burned (a sink, paid to no one)");
+                        lines.add(CompanyManager.money(quote.spread()) + " spread goes to the HQ faction treasury (or the company endowment fund)");
                     } else {
                         var quote = MarketMath.sellQuote(price, shares, market().cfg());
                         lines.add("You receive " + CompanyManager.money(quote.sellerReceives()));
-                        lines.add(CompanyManager.money(quote.spreadBurned()) + " spread is burned (a sink, paid to no one)");
+                        lines.add(CompanyManager.money(quote.spread()) + " spread goes to the HQ faction treasury (or the company endowment fund)");
                     }
                     lines.add("Acting as: " + market().holderName(mh));
                     if (!buy) {
@@ -2274,8 +2276,8 @@ public final class Menus implements Listener {
                             result(player, r.error(), backTo);
                         } else {
                             manager().msg(player, "&aFilled " + r.filled() + " shares for "
-                                    + CompanyManager.money(r.moved()) + " (" + CompanyManager.money(r.spreadBurned())
-                                    + " spread burned).");
+                                    + CompanyManager.money(r.moved()) + " (" + CompanyManager.money(r.spread())
+                                    + " spread to " + r.spreadRecipient() + ").");
                             open(player, backTo);
                         }
                     }, backTo);

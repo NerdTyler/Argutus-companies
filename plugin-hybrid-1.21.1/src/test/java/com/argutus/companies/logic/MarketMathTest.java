@@ -151,7 +151,7 @@ class MarketMathTest {
         MarketMath.BuyQuote buy = MarketMath.buyQuote(4.0, 250, cfg);
         MarketMath.SellQuote sell = MarketMath.sellQuote(4.0, 250, cfg);
         assertEquals(1000, buy.value(), 0.001);
-        assertEquals(50, buy.spreadBurned(), 0.001);
+        assertEquals(50, buy.spread(), 0.001);
         assertEquals(1050, buy.totalCost(), 0.001);
         assertEquals(950, sell.sellerReceives(), 0.001);
         assertEquals(100, buy.totalCost() - sell.sellerReceives(), 0.001); // in at 1050, out at 950

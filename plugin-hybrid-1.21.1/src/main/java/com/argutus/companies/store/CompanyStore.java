@@ -142,6 +142,13 @@ public final class CompanyStore {
                 co.setUnpaidWages(c.getBoolean("unpaid-wages", false));
                 co.setDebt(c.getDouble("debt", 0));
                 co.setDebtSince(c.getLong("debt-since", 0));
+                co.setEndowmentFund(c.getDouble("endowment-fund", 0)); // SPEC 26, absent = 0
+                ConfigurationSection dcs = c.getConfigurationSection("debt-creditors");
+                if (dcs != null) {
+                    for (String k : dcs.getKeys(false)) {
+                        co.debtCreditors().put(k.replace('|', ':'), dcs.getDouble(k, 0));
+                    }
+                }
                 if (c.getString("pushout.candidate") != null) {
                     co.setPushoutCandidate(UUID.fromString(c.getString("pushout.candidate")));
                     for (String s : c.getStringList("pushout.votes")) {
@@ -244,6 +251,11 @@ public final class CompanyStore {
             yml.set(p + "unpaid-wages", co.unpaidWages());
             yml.set(p + "debt", co.debt());
             yml.set(p + "debt-since", co.debtSince());
+            yml.set(p + "endowment-fund", co.endowmentFund()); // SPEC 26
+            for (Map.Entry<String, Double> e : co.debtCreditors().entrySet()) {
+                // ':' is not YAML-path safe inside a key segment here; store '|'.
+                yml.set(p + "debt-creditors." + e.getKey().replace(':', '|'), e.getValue());
+            }
             if (co.pushoutCandidate() != null) {
                 yml.set(p + "pushout.candidate", co.pushoutCandidate().toString());
                 yml.set(p + "pushout.votes", co.pushoutVotes().stream().map(UUID::toString).toList());

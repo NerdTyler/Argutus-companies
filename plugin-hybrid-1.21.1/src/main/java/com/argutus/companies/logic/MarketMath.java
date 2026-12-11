@@ -14,7 +14,8 @@ import java.util.UUID;
  *
  * Invariants (section 19.1/19.6): the market creates nothing. Buys
  * issue shares against cash that enters the treasury; sells redeem
- * against cash that leaves it; the spread is DESTROYED on both
+ * against cash that leaves it; the spread is ROUTED on both (SPEC 26:
+ * HQ faction treasury, else the company endowment fund)
  * sides. The price is a formula over measured fundamentals,
  * recomputed only at the daily close - no function here can move
  * a price intraday, which is what makes wash trading a guaranteed
@@ -225,26 +226,26 @@ public final class MarketMath {
 
     // ---------- trades (19.6) ----------
 
-    /** Buy quote: buyer pays value + spread; value enters the treasury, spread is destroyed. */
-    public record BuyQuote(int shares, double value, double spreadBurned, double totalCost) {
+    /** Buy quote: buyer pays value + spread; value enters the treasury, spread routes to the HQ jurisdiction/endowment (SPEC 26). */
+    public record BuyQuote(int shares, double value, double spread, double totalCost) {
     }
 
     public static BuyQuote buyQuote(double price, int shares, Config cfg) {
         int n = Math.max(0, shares);
         double value = round2(price * n);
-        double burn = round2(value * Math.max(0, cfg.spreadPercent()) / 100.0);
-        return new BuyQuote(n, value, burn, round2(value + burn));
+        double spread = round2(value * Math.max(0, cfg.spreadPercent()) / 100.0);
+        return new BuyQuote(n, value, spread, round2(value + spread));
     }
 
-    /** Sell quote: treasury pays out the full value; seller receives value - spread, spread destroyed. */
-    public record SellQuote(int shares, double value, double spreadBurned, double sellerReceives) {
+    /** Sell quote: treasury pays out the full value; seller receives value - spread, spread routes to the HQ jurisdiction/endowment (SPEC 26). */
+    public record SellQuote(int shares, double value, double spread, double sellerReceives) {
     }
 
     public static SellQuote sellQuote(double price, int shares, Config cfg) {
         int n = Math.max(0, shares);
         double value = round2(price * n);
-        double burn = round2(value * Math.max(0, cfg.spreadPercent()) / 100.0);
-        return new SellQuote(n, value, burn, round2(value - burn));
+        double spread = round2(value * Math.max(0, cfg.spreadPercent()) / 100.0);
+        return new SellQuote(n, value, spread, round2(value - spread));
     }
 
     /**

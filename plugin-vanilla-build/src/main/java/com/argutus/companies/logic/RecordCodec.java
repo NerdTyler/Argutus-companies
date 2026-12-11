@@ -146,6 +146,12 @@ public final class RecordCodec {
         m.put("unpaid-wages", Boolean.toString(co.unpaidWages()));
         m.put("debt", d(co.debt()));
         m.put("debt-since", Long.toString(co.debtSince()));
+        // SPEC 26 additive: absent on old records = 0 / no creditors.
+        m.put("endowment-fund", d(co.endowmentFund()));
+        List<String> dc = new ArrayList<>();
+        co.debtCreditors().forEach((k, v) -> dc.add(enc(k) + "=" + d(v)));
+        dc.sort(String::compareTo);
+        m.put("debt-creditors", String.join(";", dc));
         if (co.pushoutCandidate() != null) {
             m.put("pushout.candidate", co.pushoutCandidate().toString());
             m.put("pushout.votes", joinUuid(co.pushoutVotes()));
@@ -213,6 +219,20 @@ public final class RecordCodec {
         co.setUnpaidWages(pb(m, "unpaid-wages"));
         co.setDebt(pd(m, "debt"));
         co.setDebtSince(pl(m, "debt-since"));
+        co.setEndowmentFund(pd(m, "endowment-fund"));
+        String dc = m.get("debt-creditors");
+        if (dc != null && !dc.isEmpty()) {
+            for (String e : dc.split(";")) {
+                String[] kv = e.split("=", 2);
+                if (kv.length == 2) {
+                    try {
+                        co.debtCreditors().put(dec(kv[0]), Double.parseDouble(kv[1]));
+                    } catch (NumberFormatException ignored) {
+                        // one malformed creditor never sinks the record
+                    }
+                }
+            }
+        }
         if (pu(m, "pushout.candidate") != null) {
             co.setPushoutCandidate(pu(m, "pushout.candidate"));
             co.pushoutVotes().addAll(parseUuids(m.get("pushout.votes")));

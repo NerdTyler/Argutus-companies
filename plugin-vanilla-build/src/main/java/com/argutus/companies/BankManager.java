@@ -1015,6 +1015,14 @@ public final class BankManager {
             if (co != null && !co.inDebt()) {
                 co.setDebt(outstanding); // one shared section 8 debt state, never two
                 co.setDebtSince(System.currentTimeMillis());
+                // SPEC 26: track the lender as the debt creditor so
+                // repayment/buyout pays them, never burned.
+                String creditorKey = switch (loan.creditorType()) {
+                    case COMPANY -> "company:" + loan.creditorId();
+                    case FACTION -> "faction:" + loan.creditorId();
+                    case PLAYER, CITIZEN -> "player:" + loan.creditorId();
+                };
+                co.debtCreditors().merge(creditorKey, outstanding, Double::sum);
             }
         }
         if (loan.borrowerType() == Loan.PartyType.FACTION) {
@@ -1084,6 +1092,7 @@ public final class BankManager {
             if (co != null) {
                 co.setDebt(0);
                 co.setDebtSince(0);
+                co.debtCreditors().clear(); // SPEC 26: the tracked creditor is settled with the debt
             }
         }
     }
