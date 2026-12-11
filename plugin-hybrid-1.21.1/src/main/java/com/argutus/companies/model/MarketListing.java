@@ -61,6 +61,20 @@ public final class MarketListing {
     /** Machine-step flag (19.9): this company's treasury trades as an NPC investor. */
     private boolean npcTrader;
 
+    // SPEC 31 (1.3.29) market-sim wave A state. The maker reserve is
+    // real money held for this listing, seeded only from a routed
+    // share of the trade spread (never minted); makerShares is the
+    // maker's inventory - shares it bought in a sell backstop, held
+    // outside the holder ledger like the self-holding (no dividend,
+    // no board seat, no control) but counted in outstanding.
+    private double makerReserve;
+    private int makerShares;
+    /** Bounded news sentiment in [-cap, cap]; decays at every close. */
+    private double sentiment;
+    private String sentimentHeadline = "";
+    /** Closes since the last published earnings report (SPEC 31). */
+    private int closesSinceReport;
+
     // Cross-server spine (SPEC section 20.3.2): stamps carried by the
     // SHARED listing record only; inert when cross-server is disabled.
     private long revision;
@@ -201,9 +215,9 @@ public final class MarketListing {
         return total;
     }
 
-    /** Outstanding = every share that exists: free holdings + pledge escrows. */
+    /** Outstanding = every share that exists: free holdings + pledge escrows + maker inventory. */
     public int outstanding() {
-        int total = escrowedShares();
+        int total = escrowedShares() + Math.max(0, makerShares);
         for (int n : holdings.values()) {
             total += Math.max(0, n);
         }
@@ -338,6 +352,24 @@ public final class MarketListing {
     public boolean npcTrader() { return npcTrader; }
     public void setNpcTrader(boolean v) { this.npcTrader = v; }
 
+    // ---------- SPEC 31 market-sim wave A ----------
+    public double makerReserve() { return makerReserve; }
+    public void setMakerReserve(double v) {
+        this.makerReserve = Double.isNaN(v) || Double.isInfinite(v) ? 0 : Math.max(0, v);
+    }
+    public void addMakerReserve(double delta) { setMakerReserve(makerReserve + delta); }
+    public int makerShares() { return Math.max(0, makerShares); }
+    public void setMakerShares(int v) { this.makerShares = Math.max(0, v); }
+    public double sentiment() { return sentiment; }
+    public void setSentiment(double v) {
+        this.sentiment = Double.isNaN(v) || Double.isInfinite(v) ? 0
+                : Math.max(-1, Math.min(1, v));
+    }
+    public String sentimentHeadline() { return sentimentHeadline == null ? "" : sentimentHeadline; }
+    public void setSentimentHeadline(String v) { this.sentimentHeadline = v == null ? "" : v; }
+    public int closesSinceReport() { return Math.max(0, closesSinceReport); }
+    public void setClosesSinceReport(int v) { this.closesSinceReport = Math.max(0, v); }
+
     /**
      * Section 20 refresh (1.3.16 fix wave): copy every field of
      * {@code src} (a listing freshly decoded from the shared record)
@@ -380,6 +412,11 @@ public final class MarketListing {
         this.tradedToday.clear();
         this.tradedToday.putAll(src.tradedToday);
         this.npcTrader = src.npcTrader;
+        this.makerReserve = src.makerReserve;
+        this.makerShares = src.makerShares;
+        this.sentiment = src.sentiment;
+        this.sentimentHeadline = src.sentimentHeadline;
+        this.closesSinceReport = src.closesSinceReport;
         this.revision = src.revision;
         this.writer = src.writer;
         this.citizenHome.clear();

@@ -228,7 +228,7 @@ banking:
 stock-market:
   shares-authorized: 10000        # shares authorized per listed company
   founder-shares: 1000            # allocation to the CEO at listing
-  spread-percent: 5               # burned on every buy and every sell (a sink)
+  spread-percent: 5               # routed on every buy/sell: maker reserve share + HQ treasury/endowment (SPEC 26/31, never burned)
   earnings-window-days: 7         # closes in the averaging window
   earnings-multiple: 30           # market cap += max(0, avg daily earnings) * this
   min-price: 0.01                 # price floor per share
@@ -258,6 +258,16 @@ stock-market:
     poison-pill-max-dilution-percent: 50  # max pool issuance per poison-pill trigger, % of outstanding
   redemption:
     max-price-multiple: 1.5       # audit C-7: no price used for redemption/machine purposes exceeds this x live fundamental value per share
+  market-sim:                     # SPEC 31 (1.3.29): NPC stock market + market-sim wave A
+    # Tyler 2026-12-11: NPCs participate; market makers, earnings
+    # reports, news/sentiment now (waves B/C later, not built).
+    # ALL numbers below are DESIGN DEFAULTS - none is Tyler-locked.
+    maker-reserve-spread-share-percent: 50  # share of every trade spread routed to the maker reserve (rest: HQ treasury/endowment, SPEC 26); reserve is seeded ONLY from this - no mint
+    maker-half-spread-percent: 5            # base maker half-spread around the close; widens toward double as the reserve thins; empty reserve = no bid
+    maker-inventory-cap-percent: 10         # maker inventory cap, % of outstanding
+    sentiment-cap: 0.25                     # hard bound on news sentiment (+/-25% price nudge)
+    sentiment-decay-percent: 50             # sentiment decays this % at every close
+    earnings-report-period-days: 7          # earnings report cadence in closes (<=0 disables)
 
 company-towns:                    # SPEC 27 (1.3.25): company towns, town record lives in ArgutusNPCs
   enabled: true                   # DESIGN DEFAULT on - gates /company town + the GUI tile; facts/dissolution seams always answer

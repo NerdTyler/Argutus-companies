@@ -5,6 +5,7 @@ import com.argutus.companies.hook.FactionsHook;
 import com.argutus.companies.hook.NpcsHook;
 import com.argutus.companies.logic.GovernanceMath;
 import com.argutus.companies.logic.MarketMath;
+import com.argutus.companies.logic.MarketSimMath;
 import com.argutus.companies.model.Company;
 import com.argutus.companies.model.Loan;
 import com.argutus.companies.model.MarketListing;
@@ -218,6 +219,44 @@ public final class MarketManager {
                 c.getDouble("stock-market.director.max-stake-percent", d.directorMaxStakePercent()),
                 c.getDouble("stock-market.citizen.max-price-multiple", d.citizenMaxPriceMultiple()),
                 c.getDouble("stock-market.redemption.max-price-multiple", d.redemptionMaxPriceMultiple()));
+    }
+
+    // ---------- SPEC 31 market-sim wave A tuning (DESIGN DEFAULTS) ----------
+
+    private double simCfg(String key, double dflt) {
+        return plugin.getConfig().getDouble("stock-market.market-sim." + key, dflt);
+    }
+
+    /** Share of every trade spread routed to the maker reserve (rest: SPEC 26 HQ/endowment). */
+    private double makerReserveSharePercent() { return simCfg("maker-reserve-spread-share-percent", 50); }
+    private double makerHalfSpreadPercent() { return simCfg("maker-half-spread-percent", 5); }
+    private double makerInventoryCapPercent() { return simCfg("maker-inventory-cap-percent", 10); }
+    private double sentimentCap() { return Math.max(0, Math.min(1, simCfg("sentiment-cap", 0.25))); }
+    private double sentimentDecayPercent() { return simCfg("sentiment-decay-percent", 50); }
+    private int earningsReportPeriodDays() {
+        return plugin.getConfig().getInt("stock-market.market-sim.earnings-report-period-days", 7);
+    }
+
+    private int makerCapShares(MarketListing l) {
+        return MarketSimMath.inventoryCapShares(l.outstanding(), makerInventoryCapPercent());
+    }
+
+    private double makerBidOf(MarketListing l) {
+        return MarketSimMath.makerBid(l.lastPrice(), makerHalfSpreadPercent(),
+                l.makerReserve(), l.makerShares(), makerCapShares(l));
+    }
+
+    private double makerAskOf(MarketListing l) {
+        return MarketSimMath.makerAsk(l.lastPrice(), makerHalfSpreadPercent(),
+                l.makerReserve(), l.makerShares(), makerCapShares(l));
+    }
+
+    /** Spread recipient label naming the reserve leg when it took a share (SPEC 31). */
+    private static String spreadLabel(String routedRecipient, double toReserve) {
+        if (toReserve <= 0) {
+            return routedRecipient;
+        }
+        return routedRecipient + " + market-maker reserve (" + CompanyManager.money(toReserve) + ")";
     }
 
     public void load() {
@@ -749,6 +788,22 @@ public final class MarketManager {
         // Consolidate any self-holding (treasury stock, reclaimed
         // estates) to the CEO with the rest of the registry.
         l.applySqueezeOut(ceoKey);
+        // SPEC 31: maker inventory consolidates to the CEO like the
+        // self-holding; the reserve routes to the HQ jurisdiction /
+        // endowment - delisting strands no money (SPEC 26).
+        if (l.makerShares() > 0) {
+            l.addShares(ceoKey, l.makerShares());
+            l.setMakerShares(0);
+        }
+        if (l.makerReserve() > 0) {
+            String recipient = manager.creditJurisdictionOrEndowment(co, l.makerReserve(),
+                    "market-maker reserve on delist");
+            manager.announce(co, "Market-maker reserve " + CompanyManager.money(l.makerReserve())
+                    + " routed to " + recipient + " on delist.");
+            l.setMakerReserve(0);
+        }
+        l.setSentiment(0);
+        l.setSentimentHeadline("");
         l.setListed(false);
         manager.announce(co, co.name() + " has delisted from the stock market. Pledge escrows are unaffected.");
         CompanyEvents.emit(plugin, "market_delisted", co, actor.getName(), co.name() + " delisted");
@@ -923,7 +978,10 @@ public final class MarketManager {
         double formula = MarketMath.price(cap, n, cfg);
         double fundamental = MarketMath.fundamentalPrice(co.treasury() - debtOf(co),
                 co.hqKey() != null, co.claims().size(), manager.tierOf(co), avgE, n, cfg);
-        return MarketMath.cappedPrice(formula, fundamental, cfg);
+        // SPEC 31: sentiment nudges the indicative price inside its
+        // hard cap; the C-7 redemption sanity cap still bounds it.
+        double nudged = MarketSimMath.sentimentPrice(formula, l.sentiment(), sentimentCap());
+        return MarketMath.cappedPrice(nudged, fundamental, cfg);
     }
 
     // ---------- trading (19.6) ----------
@@ -1258,8 +1316,12 @@ public final class MarketManager {
             return TradeResult.fail("Daily trade cap reached for this holder ("
                     + cap + " shares/day in " + target.name() + ").");
         }
-        if (shares > l.poolShares()) {
-            return TradeResult.fail("Only " + l.poolShares() + " unissued shares remain in the pool.");
+        // SPEC 31: maker inventory fills first (ask-side liquidity
+        // that does not consume the pool); the rest issues from the pool.
+        int makerFill = Math.min(shares, l.makerShares());
+        if (shares - makerFill > l.poolShares()) {
+            return TradeResult.fail("Only " + (l.poolShares() + l.makerShares())
+                    + " shares remain available (pool + market-maker inventory).");
         }
         double price = l.lastPrice();
         if (price <= 0) {
@@ -1272,11 +1334,20 @@ public final class MarketManager {
         if (!draw(buyer, q.totalCost())) {
             return TradeResult.fail("The payment could not be drawn.");
         }
-        // Value enters the treasury; the spread routes to the HQ
-        // jurisdiction treasury, else the endowment fund (SPEC 26).
-        target.treasuryDeposit(q.value());
-        String spreadRecipient = manager.creditJurisdictionOrEndowment(target, q.spread(), "share spread");
-        noteCapitalFlow(target.id(), q.value());
+        // Pool value enters the treasury; maker-inventory value
+        // returns to the maker reserve (principal + bid margin);
+        // the spread splits exact: reserve share to the reserve,
+        // remainder to the HQ jurisdiction / endowment (SPEC 26/31).
+        double makerValue = Math.round(price * makerFill * 100.0) / 100.0;
+        double treasuryValue = Math.round((q.value() - makerValue) * 100.0) / 100.0;
+        MarketSimMath.SpreadSplit split = MarketSimMath.spreadSplit(q.spread(), makerReserveSharePercent());
+        target.treasuryDeposit(treasuryValue);
+        l.setMakerShares(l.makerShares() - makerFill);
+        l.addMakerReserve(makerValue + split.toReserve());
+        String spreadRecipient = spreadLabel(
+                manager.creditJurisdictionOrEndowment(target, split.routed(), "share spread"),
+                split.toReserve());
+        noteCapitalFlow(target.id(), treasuryValue);
         if (buyer.type() == MarketMath.HolderType.COMPANY) {
             // Investing is not an operating expense. For a buyback (buyer ==
             // target) both legs land on the same listing; the spread still routes out (SPEC 26).
@@ -1320,36 +1391,57 @@ public final class MarketManager {
         if (price <= 0) {
             return TradeResult.fail(target.name() + " has no close price yet.");
         }
-        int fill = MarketMath.redemptionFill(price, shares, target.treasury(), cfg);
+        // SPEC 31 liquidity backstop: the treasury redeems what it
+        // can above the redemption floor; the reserve-backed maker
+        // buys the remainder at its bid, bounded by reserve and the
+        // inventory cap. Neither leg can drain the other.
+        int treasuryFill = MarketMath.redemptionFill(price, shares, target.treasury(), cfg);
+        double bid = makerBidOf(l);
+        int makerFill = MarketSimMath.makerSellFill(shares - treasuryFill, l.makerShares(),
+                makerCapShares(l), l.makerReserve(), bid);
+        int fill = treasuryFill + makerFill;
         if (fill <= 0) {
             return TradeResult.fail(target.name() + "'s treasury cannot redeem shares right now "
-                    + "(redemption floor " + CompanyManager.money(cfg.redemptionFloor()) + ").");
+                    + "(redemption floor " + CompanyManager.money(cfg.redemptionFloor())
+                    + ") and the market maker cannot fund a bid (reserve "
+                    + CompanyManager.money(l.makerReserve()) + ").");
         }
-        MarketMath.SellQuote q = MarketMath.sellQuote(price, fill, cfg);
+        MarketMath.SellQuote q = MarketMath.sellQuote(price, treasuryFill, cfg);
+        double makerPayout = Math.round(bid * makerFill * 100.0) / 100.0;
         if (!target.treasuryWithdraw(q.value())) {
             return TradeResult.fail(target.name() + "'s treasury could not cover the redemption.");
         }
-        // The treasury pays out the full value; the seller receives value
-        // minus the spread, and the spread routes to the HQ jurisdiction
-        // treasury, else the endowment fund (SPEC 26, superseding 19.6 burn).
-        String spreadRecipient = manager.creditJurisdictionOrEndowment(target, q.spread(), "share spread");
-        pay(seller, q.sellerReceives());
+        // The treasury pays out the full value on its portion; the
+        // seller receives value minus the spread, and the spread
+        // splits exact: reserve share to the maker reserve, remainder
+        // to the HQ jurisdiction / endowment (SPEC 26/31). The maker
+        // portion pays the bid out of the reserve; the bid margin
+        // stays in the reserve as the maker's profit (routed, not burned).
+        MarketSimMath.SpreadSplit split = MarketSimMath.spreadSplit(q.spread(), makerReserveSharePercent());
+        String spreadRecipient = spreadLabel(
+                manager.creditJurisdictionOrEndowment(target, split.routed(), "share spread"),
+                split.toReserve());
+        l.addMakerReserve(split.toReserve() - makerPayout);
+        l.setMakerShares(l.makerShares() + makerFill);
+        double sellerReceives = Math.round((q.sellerReceives() + makerPayout) * 100.0) / 100.0;
+        pay(seller, sellerReceives);
         // Share-sale proceeds are garnishable investment income
         // (18.6, realism directive 2026-11-27): the court's share is
         // drawn the moment the proceeds land.
-        garnishPlayerLanding(seller, q.sellerReceives());
+        garnishPlayerLanding(seller, sellerReceives);
         noteCapitalFlow(target.id(), -q.value());
         if (seller.type() == MarketMath.HolderType.COMPANY) {
             // Divesting is not operating revenue. For a self-redemption both
             // legs land on the same listing and net to the burn.
-            noteCapitalFlow(seller.id(), q.sellerReceives());
+            noteCapitalFlow(seller.id(), sellerReceives);
         }
         l.addShares(seller.key(), -fill);
         l.tradedToday().merge(seller.key(), fill, Integer::sum);
         save();
         manager.save(); // audit LOW-8: the proceeds leg moved Vault money / a company treasury (companies.yml ledger)
         syncSharedPair(target, l); // section 20.6.2: the pair lands in the one book
-        return TradeResult.ok(fill, q.value(), q.spread(), q.sellerReceives(), spreadRecipient);
+        return TradeResult.ok(fill, Math.round(price * fill * 100.0) / 100.0, q.spread(),
+                sellerReceives, spreadRecipient);
     }
 
     /**
@@ -1386,8 +1478,11 @@ public final class MarketManager {
             return TradeResult.fail("Daily trade cap reached for this holder ("
                     + cap + " shares/day in " + target.name() + ").");
         }
-        if (shares > lF.poolShares()) {
-            return TradeResult.fail("Only " + lF.poolShares() + " unissued shares remain in the pool.");
+        // SPEC 31: maker inventory fills first, pool issues the rest.
+        int makerFill = Math.min(shares, lF.makerShares());
+        if (shares - makerFill > lF.poolShares()) {
+            return TradeResult.fail("Only " + (lF.poolShares() + lF.makerShares())
+                    + " shares remain available (pool + market-maker inventory).");
         }
         double price = lF.lastPrice();
         if (price <= 0) {
@@ -1400,17 +1495,22 @@ public final class MarketManager {
         if (!draw(buyer, q.totalCost())) {
             return TradeResult.fail("The payment could not be drawn.");
         }
-        // SPEC 26: spread recipient judged on the FRESH record (HQ
+        // SPEC 26/31: spread recipient judged on the FRESH record (HQ
         // jurisdiction anchor travels with it); no jurisdiction =
-        // endowment-fund credited inside the same pair mutation.
+        // endowment-fund credited inside the same pair mutation. The
+        // reserve share and maker-inventory value land in the listing
+        // leg of the SAME pair mutation - atomic with the trade.
+        double makerValue = Math.round(price * makerFill * 100.0) / 100.0;
+        double treasuryValue = Math.round((q.value() - makerValue) * 100.0) / 100.0;
+        MarketSimMath.SpreadSplit split = MarketSimMath.spreadSplit(q.spread(), makerReserveSharePercent());
         FactionsHook.FactionInfo spreadJurisdiction = manager.jurisdictionOf(coF);
         var result = shared.transactPair(target.id(),
                 fields -> {
                     double t = Double.parseDouble(fields.getOrDefault("treasury", "0"));
-                    fields.put("treasury", Double.toString(t + q.value()));
-                    if (spreadJurisdiction == null && q.spread() > 0) {
+                    fields.put("treasury", Double.toString(t + treasuryValue));
+                    if (spreadJurisdiction == null && split.routed() > 0) {
                         double e = Double.parseDouble(fields.getOrDefault("endowment-fund", "0"));
-                        fields.put("endowment-fund", Double.toString(e + q.spread()));
+                        fields.put("endowment-fund", Double.toString(e + split.routed()));
                     }
                     return fields;
                 },
@@ -1418,21 +1518,25 @@ public final class MarketManager {
                     MarketListing tmp = com.argutus.companies.logic.RecordCodec.decodeListing(fields);
                     if (!tmp.listed()
                             || tmp.tradedToday().getOrDefault(buyer.key(), 0) + shares > cap
-                            || shares > tmp.poolShares()) {
+                            || tmp.makerShares() < makerFill
+                            || shares - makerFill > tmp.poolShares()) {
                         return null; // the locked record no longer supports this trade: refuse, write nothing
                     }
                     tmp.addShares(buyer.key(), shares);
                     tmp.tradedToday().merge(buyer.key(), shares, Integer::sum);
+                    tmp.setMakerShares(tmp.makerShares() - makerFill);
+                    tmp.addMakerReserve(makerValue + split.toReserve());
                     // Value entering the treasury is capital, not earnings (19.5).
-                    tmp.addCapitalFlow(q.value());
+                    tmp.addCapitalFlow(treasuryValue);
                     return com.argutus.companies.logic.RecordCodec.encodeListing(tmp);
                 },
-                q.value());
+                treasuryValue);
         if (result != com.argutus.companies.store.SharedRecordStore.MutateResult.OK) {
             pay(buyer, q.totalCost()); // the external leg is always the refundable leg (20.6.2)
             return TradeResult.fail(com.argutus.companies.logic.CrossServerMath.CONFLICT_REFUSAL);
         }
-        String spreadRecipient = routeSpreadShared(target, spreadJurisdiction, q.spread());
+        String spreadRecipient = spreadLabel(
+                routeSpreadShared(target, spreadJurisdiction, split.routed()), split.toReserve());
         absorbPair(target.id());
         if (buyer.type() == MarketMath.HolderType.COMPANY) {
             // Investing is not an operating expense (19.5); for a
@@ -1480,13 +1584,24 @@ public final class MarketManager {
         if (price <= 0) {
             return TradeResult.fail(target.name() + " has no close price yet.");
         }
-        int fill = MarketMath.redemptionFill(price, shares, coF.treasury(), cfg);
+        // SPEC 31 liquidity backstop, judged on the FRESH records:
+        // treasury redemption above the floor, maker bid for the rest.
+        int treasuryFill = MarketMath.redemptionFill(price, shares, coF.treasury(), cfg);
+        double bid = makerBidOf(lF);
+        int makerCap = makerCapShares(lF);
+        int makerFill = MarketSimMath.makerSellFill(shares - treasuryFill, lF.makerShares(),
+                makerCap, lF.makerReserve(), bid);
+        int fill = treasuryFill + makerFill;
         if (fill <= 0) {
             return TradeResult.fail(target.name() + "'s treasury cannot redeem shares right now "
-                    + "(redemption floor " + CompanyManager.money(cfg.redemptionFloor()) + ").");
+                    + "(redemption floor " + CompanyManager.money(cfg.redemptionFloor())
+                    + ") and the market maker cannot fund a bid (reserve "
+                    + CompanyManager.money(lF.makerReserve()) + ").");
         }
-        MarketMath.SellQuote q = MarketMath.sellQuote(price, fill, cfg);
-        // SPEC 26: spread recipient judged on the FRESH record; no
+        MarketMath.SellQuote q = MarketMath.sellQuote(price, treasuryFill, cfg);
+        double makerPayout = Math.round(bid * makerFill * 100.0) / 100.0;
+        MarketSimMath.SpreadSplit split = MarketSimMath.spreadSplit(q.spread(), makerReserveSharePercent());
+        // SPEC 26/31: spread recipient judged on the FRESH record; no
         // jurisdiction = endowment-fund credited in the pair mutation.
         FactionsHook.FactionInfo spreadJurisdiction = manager.jurisdictionOf(coF);
         var result = shared.transactPair(target.id(),
@@ -1496,9 +1611,9 @@ public final class MarketManager {
                         return null; // the locked treasury cannot redeem: refuse, write nothing
                     }
                     fields.put("treasury", Double.toString(t - q.value()));
-                    if (spreadJurisdiction == null && q.spread() > 0) {
+                    if (spreadJurisdiction == null && split.routed() > 0) {
                         double e = Double.parseDouble(fields.getOrDefault("endowment-fund", "0"));
-                        fields.put("endowment-fund", Double.toString(e + q.spread()));
+                        fields.put("endowment-fund", Double.toString(e + split.routed()));
                     }
                     return fields;
                 },
@@ -1506,11 +1621,15 @@ public final class MarketManager {
                     MarketListing tmp = com.argutus.companies.logic.RecordCodec.decodeListing(fields);
                     if (!tmp.listed()
                             || tmp.sharesOf(seller.key()) < fill
-                            || tmp.tradedToday().getOrDefault(seller.key(), 0) + fill > cap) {
-                        return null;
+                            || tmp.tradedToday().getOrDefault(seller.key(), 0) + fill > cap
+                            || tmp.makerShares() + makerFill > makerCap
+                            || tmp.makerReserve() + split.toReserve() < makerPayout - 1e-9) {
+                        return null; // locked reserve/inventory no longer funds the maker leg
                     }
                     tmp.addShares(seller.key(), -fill);
                     tmp.tradedToday().merge(seller.key(), fill, Integer::sum);
+                    tmp.setMakerShares(tmp.makerShares() + makerFill);
+                    tmp.addMakerReserve(split.toReserve() - makerPayout);
                     // A redemption is a capital flow out, never an operating loss (19.5).
                     tmp.addCapitalFlow(-q.value());
                     return com.argutus.companies.logic.RecordCodec.encodeListing(tmp);
@@ -1520,20 +1639,23 @@ public final class MarketManager {
             return TradeResult.fail(com.argutus.companies.logic.CrossServerMath.CONFLICT_REFUSAL);
         }
         // The treasury paid out the full value inside the pair write;
-        // the seller receives value minus the spread, and the spread
-        // routes to the HQ jurisdiction/endowment (SPEC 26).
-        // Proceeds are garnishable (18.6).
-        String spreadRecipient = routeSpreadShared(target, spreadJurisdiction, q.spread());
-        pay(seller, q.sellerReceives());
-        garnishPlayerLanding(seller, q.sellerReceives());
+        // the seller receives value minus the spread plus the maker
+        // bid payout, and the spread splits reserve/HQ/endowment
+        // (SPEC 26/31). Proceeds are garnishable (18.6).
+        String spreadRecipient = spreadLabel(
+                routeSpreadShared(target, spreadJurisdiction, split.routed()), split.toReserve());
+        double sellerReceives = Math.round((q.sellerReceives() + makerPayout) * 100.0) / 100.0;
+        pay(seller, sellerReceives);
+        garnishPlayerLanding(seller, sellerReceives);
         absorbPair(target.id());
         if (seller.type() == MarketMath.HolderType.COMPANY) {
             // Divesting is not operating revenue (19.5).
-            noteCapitalFlow(seller.id(), q.sellerReceives());
+            noteCapitalFlow(seller.id(), sellerReceives);
         }
         save();
         manager.save();
-        return TradeResult.ok(fill, q.value(), q.spread(), q.sellerReceives(), spreadRecipient);
+        return TradeResult.ok(fill, Math.round(price * fill * 100.0) / 100.0, q.spread(),
+                sellerReceives, spreadRecipient);
     }
 
     // ---------- control & board (19.8) ----------
@@ -1683,6 +1805,174 @@ public final class MarketManager {
         if (buyerCompanyId.equals(targetId)) return "A company cannot raid itself.";
         return coreBuy(new MarketMath.Holder(MarketMath.HolderType.COMPANY, buyerCompanyId),
                 target, shares, false).error();
+    }
+
+    // ---------- SPEC 31 public API (NPCs reflective-optional) ----------
+
+    /** Shares a company holder holds in a target listing (fresh book read). */
+    public int companyShares(UUID holderCompanyId, UUID targetId) {
+        MarketListing l = freshListing(targetId);
+        if (l == null || holderCompanyId == null) {
+            return 0;
+        }
+        return l.sharesOf(new MarketMath.Holder(MarketMath.HolderType.COMPANY, holderCompanyId).key());
+    }
+
+    /**
+     * SPEC 31: a COMPANY holder sells through the SAME core trade
+     * path as every holder (close price, spread split reserve/HQ/
+     * endowment, daily cap, treasury redemption floor + maker
+     * backstop). Own-share guard consistent with companyBuy: a
+     * company cannot sell its own shares through this seam (the
+     * self-holding is treasury stock, not a market position).
+     * Returns an error string, or null on success.
+     */
+    public String companySell(UUID sellerCompanyId, UUID targetId, int shares) {
+        Company target = manager.byId(targetId);
+        if (target == null) return "No such company.";
+        if (manager.byId(sellerCompanyId) == null) return "No such selling company.";
+        if (sellerCompanyId.equals(targetId)) return "A company cannot sell its own shares.";
+        return coreSell(new MarketMath.Holder(MarketMath.HolderType.COMPANY, sellerCompanyId),
+                target, shares).error();
+    }
+
+    /**
+     * Settled BOOK value per share (the citizen/machine reference,
+     * audit C-4/C-8): settled net closes when a settled history
+     * exists, else live book. 0 when unlisted/unknown. Sentiment
+     * never enters this number - machines price settled value.
+     */
+    public double referenceValue(UUID targetId) {
+        Company co = manager.shared() != null ? manager.freshCompany(targetId) : manager.byId(targetId);
+        MarketListing l = freshListing(targetId);
+        if (co == null || l == null || !l.listed()) {
+            return 0;
+        }
+        return settledBookReference(co, l, cfg());
+    }
+
+    /** Current bounded news sentiment in [-cap, cap]; 0 when unlisted/unknown. */
+    public double sentiment(UUID targetId) {
+        MarketListing l = freshListing(targetId);
+        return l == null || !l.listed() ? 0
+                : MarketSimMath.clampSentiment(l.sentiment(), sentimentCap());
+    }
+
+    /**
+     * Apply a news/sentiment delta (SPEC 31): bounded clamp, the
+     * headline is recorded and announced, sentiment decays at every
+     * close. Persisted on the listing (local + shared sync through
+     * the existing field pattern). Returns error or null.
+     */
+    public String applyMarketSentiment(UUID targetId, double delta, String headline) {
+        Company co = manager.byId(targetId);
+        if (co == null) return "No such company.";
+        if (Double.isNaN(delta) || Double.isInfinite(delta)) return "Sentiment delta must be a number.";
+        if (manager.crossServerDegraded()) {
+            return com.argutus.companies.logic.CrossServerMath.DEGRADED_REFUSAL;
+        }
+        MarketListing l = listings.get(targetId);
+        if (l != null) {
+            refreshListing(l);
+        }
+        if (l == null || !l.listed()) return co.name() + " is not listed.";
+        String clean = headline == null ? "" : headline.replaceAll("[\\u0000-\\u001f§]", " ").trim();
+        if (clean.length() > 120) {
+            clean = clean.substring(0, 120).trim();
+        }
+        l.setSentiment(MarketSimMath.applySentiment(l.sentiment(), delta, sentimentCap()));
+        if (!clean.isEmpty()) {
+            l.setSentimentHeadline(clean);
+        }
+        manager.announce(co, "Market news: " + (clean.isEmpty() ? co.name() : "\"" + clean + "\"")
+                + " - sentiment now " + String.format(java.util.Locale.ROOT, "%+.1f%%", l.sentiment() * 100.0)
+                + " (bounded, decays at the close).");
+        save();
+        syncSharedListing(l);
+        return null;
+    }
+
+    /** One-line earnings report from measured ring/treasury/policy/price/sentiment. */
+    public String earningsReportLine(UUID targetId) {
+        Company co = manager.shared() != null ? manager.freshCompany(targetId) : manager.byId(targetId);
+        if (co == null) return "No such company.";
+        MarketListing l = freshListing(targetId);
+        if (l == null || !l.listed()) return co.name() + " is not listed on the stock market.";
+        return earningsLineFor(co, l);
+    }
+
+    /** Earnings line from a known listing (the close reads its just-closed local state). */
+    private String earningsLineFor(Company co, MarketListing l) {
+        StringBuilder sb = new StringBuilder(MarketSimMath.earningsLine(co.name(),
+                MarketMath.average(l.earningsRing()), l.earningsRing().size(), co.treasury(),
+                l.payoutRatio(), l.lastPrice(),
+                MarketSimMath.clampSentiment(l.sentiment(), sentimentCap()), l.sentimentHeadline()));
+        String citizens = citizenStakeLine(l);
+        if (citizens != null) {
+            sb.append(" ").append(citizens).append(".");
+        }
+        String companies = companyHoldersLine(l);
+        if (companies != null) {
+            sb.append(" ").append(companies).append(".");
+        }
+        return sb.toString();
+    }
+
+    /** Maker bid per share; 0 = no honest bid (empty reserve / inventory cap). */
+    public double makerBid(UUID targetId) {
+        MarketListing l = freshListing(targetId);
+        return l == null || !l.listed() ? 0 : makerBidOf(l);
+    }
+
+    /** Maker ask per share; 0 = no inventory to sell. */
+    public double makerAsk(UUID targetId) {
+        MarketListing l = freshListing(targetId);
+        return l == null || !l.listed() ? 0 : makerAskOf(l);
+    }
+
+    /** One-line market-maker readout (quotes, reserve, inventory). */
+    public String marketMakerLine(UUID targetId) {
+        Company co = manager.byId(targetId);
+        if (co == null) return "No such company.";
+        MarketListing l = freshListing(targetId);
+        if (l == null || !l.listed()) return co.name() + " is not listed on the stock market.";
+        return makerLineFor(co, l);
+    }
+
+    private String makerLineFor(Company co, MarketListing l) {
+        return MarketSimMath.makerLine(co.name(), makerBidOf(l), makerAskOf(l),
+                l.makerReserve(), l.makerShares(), makerCapShares(l));
+    }
+
+    /**
+     * Top company holders line for the info surfaces (SPEC 31):
+     * names NPC companies as such; the self-holding is excluded.
+     * Null when no other company holds shares.
+     */
+    public String companyHoldersLine(MarketListing l) {
+        String self = new MarketMath.Holder(MarketMath.HolderType.COMPANY, l.companyId()).key();
+        List<Map.Entry<String, Integer>> holders = new ArrayList<>();
+        for (Map.Entry<String, Integer> e : l.holdings().entrySet()) {
+            MarketMath.Holder h = MarketMath.Holder.parse(e.getKey());
+            if (h != null && h.type() == MarketMath.HolderType.COMPANY
+                    && e.getValue() > 0 && !e.getKey().equals(self)) {
+                holders.add(e);
+            }
+        }
+        if (holders.isEmpty()) {
+            return null;
+        }
+        holders.sort((a, b) -> Integer.compare(b.getValue(), a.getValue()));
+        List<String> parts = new ArrayList<>();
+        for (Map.Entry<String, Integer> e : holders.subList(0, Math.min(3, holders.size()))) {
+            MarketMath.Holder h = MarketMath.Holder.parse(e.getKey());
+            Company holderCo = manager.byId(h.id());
+            MarketListing holderListing = listings.get(h.id());
+            boolean npc = holderCo != null && (holderCo.npcBank()
+                    || (holderListing != null && holderListing.npcTrader()));
+            parts.add(holderName(h) + (npc ? " (NPC company)" : "") + " " + e.getValue());
+        }
+        return "Company holders: " + String.join(", ", parts) + " shares";
     }
 
     /** Section 23: the state takes its golden share through the same core path. */
@@ -1897,6 +2187,17 @@ public final class MarketManager {
 
     /** A disbanded company's registry entry dies with it (the company, its treasury and its shares are gone). */
     public void handleDisband(Company co) {
+        MarketListing gone = listings.get(co.id());
+        if (gone != null && gone.makerReserve() > 0) {
+            // SPEC 31/26: the reserve routes out before the registry
+            // entry dies - disbanding burns no maker money.
+            String recipient = manager.creditJurisdictionOrEndowment(co, gone.makerReserve(),
+                    "market-maker reserve on disband");
+            plugin.getLogger().info("ArgutusCompanies: market-maker reserve "
+                    + CompanyManager.money(gone.makerReserve()) + " of disbanded " + co.name()
+                    + " routed to " + recipient + ".");
+            gone.setMakerReserve(0);
+        }
         if (listings.remove(co.id()) != null) {
             if (listingSync() != null) {
                 listingSync().forgetListing(co.id());
@@ -2109,7 +2410,11 @@ public final class MarketManager {
             double fundamental = MarketMath.fundamentalPrice(co.treasury() - debtOf(co),
                     co.hqKey() != null, co.claims().size(), manager.tierOf(co), avgE, n, cfg);
             l.setPrevPrice(l.lastPrice());
-            l.setLastPrice(MarketMath.cappedPrice(formula, fundamental, cfg));
+            // SPEC 31: bounded sentiment nudges the close inside its
+            // hard cap; fundamentals + the C-7 cap still anchor it,
+            // and machines keep pricing settled book (19.9/19.11).
+            double nudged = MarketSimMath.sentimentPrice(formula, l.sentiment(), sentimentCap());
+            l.setLastPrice(MarketMath.cappedPrice(nudged, fundamental, cfg));
             l.priceHistory().add(l.lastPrice());
             while (l.priceHistory().size() > window) {
                 l.priceHistory().remove(0);
@@ -2128,6 +2433,27 @@ public final class MarketManager {
                 }
             }
             l.tradedToday().clear();
+        }
+        // (3b) SPEC 31 earnings reports + sentiment decay. Reports
+        // publish through the announce seam at the close on the
+        // configured cadence (period <= 0 disables); sentiment then
+        // decays toward zero so news is a nudge, never a new anchor.
+        int reportPeriod = earningsReportPeriodDays();
+        for (Company co : listed) {
+            MarketListing l = listings.get(co.id());
+            l.setClosesSinceReport(l.closesSinceReport() + 1);
+            if (reportPeriod > 0 && l.closesSinceReport() >= reportPeriod) {
+                l.setClosesSinceReport(0);
+                manager.announce(co, earningsLineFor(co, l));
+                manager.announce(co, makerLineFor(co, l));
+            }
+            double decayed = MarketSimMath.decaySentiment(l.sentiment(),
+                    sentimentDecayPercent(), sentimentCap());
+            l.setSentiment(decayed);
+            if (Math.abs(decayed) < 0.001) {
+                l.setSentiment(0);
+                l.setSentimentHeadline("");
+            }
         }
         // (4) The machine step (19.9).
         if (cfg.npcEnabled()) {
@@ -2154,12 +2480,26 @@ public final class MarketManager {
         // The company's own holding earns nothing from itself.
         splitBase.remove(new MarketMath.Holder(MarketMath.HolderType.COMPANY, co.id()).key());
         Map<String, Double> split = MarketMath.dividendSplit(pool, splitBase, l.outstanding());
+        // SPEC 31 uniform dividend withholding: the climate taxRate
+        // of the listing's HQ government (fascist .10, most .05,
+        // oligarchy .01, anarchist/warband/wilderness 0), the SAME
+        // rate for every holder - player, company, faction, citizen.
+        // The treasury withdraws the GROSS; the holder lands the NET;
+        // withheld sums route to the HQ faction treasury, else the
+        // endowment fund (failed deposit queues there, SPEC 26).
+        // Order: withholding first, garnishment (18.6) reads the net
+        // that actually landed. A refused/unwritten leg withdraws
+        // nothing and withholds nothing - exact, never burned.
+        double taxRate = manager.climateOf(manager.hqGovernment(co)).taxRate();
         double paid = 0;
+        double paidNet = 0;
+        double withheldTotal = 0;
         for (Map.Entry<String, Double> e : split.entrySet()) {
             MarketMath.Holder h = MarketMath.Holder.parse(e.getKey());
             if (h == null || e.getValue() <= 0) {
                 continue;
             }
+            MarketSimMath.DividendTax tax = MarketSimMath.dividendTax(e.getValue(), taxRate);
             if (h.type() == MarketMath.HolderType.CITIZEN) {
                 // Section 20.6.4: a citizen homed on the OTHER server is
                 // paid through a payout intent in their home server's
@@ -2172,16 +2512,18 @@ public final class MarketManager {
                     intent.put("kind", "citizen-dividend");
                     intent.put("target", h.id().toString());
                     intent.put("company", co.id().toString());
-                    intent.put("amount", Double.toString(e.getValue()));
+                    intent.put("amount", Double.toString(tax.net()));
                     intent.put("reason", "dividend");
                     intent.put("close-date", LocalDate.now(manager.zone()).toString());
-                    // Withdraw FIRST, then write the intent (S2's
+                    // Withdraw FIRST (the gross), then write the intent (S2's
                     // related half): an intent the treasury never
                     // funded would pay out of thin air at the drain.
                     // A failed write refunds the treasury in full.
                     if (co.treasuryWithdraw(e.getValue())) {
                         if (shared.writePayoutIntent(citizenHome, intent) != null) {
                             paid += e.getValue();
+                            paidNet += tax.net();
+                            withheldTotal += tax.withheld();
                         } else {
                             co.treasuryDeposit(e.getValue());
                         }
@@ -2193,9 +2535,11 @@ public final class MarketManager {
                 // treasury, never burn (19.15). The withdraw that follows
                 // cannot fail - the pool was clamped against this treasury
                 // and the split sums to at most the pool.
-                if (citizenRailAvailable() && npcs.citizenPurseDeposit(h.id(), e.getValue())
+                if (citizenRailAvailable() && npcs.citizenPurseDeposit(h.id(), tax.net())
                         && co.treasuryWithdraw(e.getValue())) {
                     paid += e.getValue();
+                    paidNet += tax.net();
+                    withheldTotal += tax.withheld();
                 }
                 continue;
             }
@@ -2211,7 +2555,7 @@ public final class MarketManager {
                 intent.put("kind", "faction");
                 intent.put("target", h.id().toString());
                 intent.put("company", co.id().toString());
-                intent.put("amount", Double.toString(e.getValue()));
+                intent.put("amount", Double.toString(tax.net()));
                 intent.put("reason", "dividend");
                 intent.put("close-date", LocalDate.now(manager.zone()).toString());
                 // Withdraw first, then write - same S2 ordering as
@@ -2219,6 +2563,8 @@ public final class MarketManager {
                 if (co.treasuryWithdraw(e.getValue())) {
                     if (sharedF.writePayoutIntent(other, intent) != null) {
                         paid += e.getValue();
+                        paidNet += tax.net();
+                        withheldTotal += tax.withheld();
                     } else {
                         co.treasuryDeposit(e.getValue());
                     }
@@ -2226,22 +2572,34 @@ public final class MarketManager {
                 continue;
             }
             if (co.treasuryWithdraw(e.getValue())) {
-                pay(h, e.getValue());
+                pay(h, tax.net());
                 // Dividends are garnishable investment income (18.6,
                 // realism directive 2026-11-27): the court's share is
-                // drawn the moment the dividend lands.
-                garnishPlayerLanding(h, e.getValue());
+                // drawn the moment the dividend lands - on the NET,
+                // after SPEC 31 withholding.
+                garnishPlayerLanding(h, tax.net());
                 // No capital note for the receiver: dividend income IS
                 // operating for a holding company (19.7), so it flows into
                 // the receiver's next operating result un-noted.
                 paid += e.getValue();
+                paidNet += tax.net();
+                withheldTotal += tax.withheld();
             }
         }
         if (paid > 0) {
             // A distribution is a capital flow for the payer, never an operating loss (19.5/19.7).
             l.addCapitalFlow(-paid);
-            manager.announce(co, "Dividend paid: " + CompanyManager.money(paid) + " across "
-                    + split.size() + " holder(s) from measured profits.");
+            double withheld = Math.round(withheldTotal * 100.0) / 100.0;
+            String taxNote = "";
+            if (withheld > 0) {
+                String recipient = manager.creditJurisdictionOrEndowment(co, withheld,
+                        "dividend withholding tax");
+                taxNote = " (" + CompanyManager.money(withheld) + " withheld at "
+                        + String.format(java.util.Locale.ROOT, "%.0f%%", taxRate * 100.0)
+                        + " for " + recipient + ")";
+            }
+            manager.announce(co, "Dividend paid: " + CompanyManager.money(paidNet) + " net across "
+                    + split.size() + " holder(s) from measured profits" + taxNote + ".");
         }
     }
 
@@ -2338,7 +2696,7 @@ public final class MarketManager {
             int room = MarketMath.stakeRoom(l.outstanding(), held, maxStakePercent);
             int capLeft = MarketMath.dailyTradeCapShares(l.outstanding(), cfg)
                     - l.tradedToday().getOrDefault(holder.key(), 0);
-            int want = Math.min(room, Math.min(capLeft, l.poolShares()));
+            int want = Math.min(room, Math.min(capLeft, l.poolShares() + l.makerShares())); // SPEC 31: maker inventory is buyable too
             if (want <= 0) {
                 continue;
             }

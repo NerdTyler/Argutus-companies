@@ -75,6 +75,24 @@ public final class RecordCodec {
         return v == null ? 0 : Double.parseDouble(v);
     }
 
+    /** pd() that degrades a malformed value to 0 instead of rejecting the record (SPEC 31 fields). */
+    private static double pdSafe(Map<String, String> m, String k) {
+        try {
+            double v = pd(m, k);
+            return Double.isNaN(v) || Double.isInfinite(v) ? 0 : v;
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    private static int piSafe(Map<String, String> m, String k) {
+        try {
+            return pi(m, k);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
     private static long pl(Map<String, String> m, String k) {
         String v = m.get(k);
         return v == null ? 0 : Long.parseLong(v);
@@ -358,6 +376,13 @@ public final class RecordCodec {
         m.put("capital-flow-today", d(l.capitalFlowTodayValue()));
         m.put("related-party-today", d(l.relatedPartyTodayValue()));
         m.put("last-close-date", l.lastCloseDate());
+        // SPEC 31 (1.3.29) market-sim wave A fields ride the shared
+        // record like every other listing field (20.3.2).
+        m.put("maker-reserve", d(l.makerReserve()));
+        m.put("maker-shares", Integer.toString(l.makerShares()));
+        m.put("sentiment", d(l.sentiment()));
+        m.put("sentiment-headline", enc(l.sentimentHeadline()));
+        m.put("closes-since-report", Integer.toString(l.closesSinceReport()));
         List<String> h = new ArrayList<>();
         l.holdings().forEach((k, v) -> {
             if (v > 0) {
@@ -428,6 +453,17 @@ public final class RecordCodec {
         l.setCapitalFlowToday(pd(m, "capital-flow-today"));
         l.setRelatedPartyToday(pd(m, "related-party-today"));
         l.setLastCloseDate(m.getOrDefault("last-close-date", ""));
+        // SPEC 31 fields: absent on pre-1.3.29 records (defaults 0/""),
+        // malformed values degrade to the default, never sink the record.
+        l.setMakerReserve(pdSafe(m, "maker-reserve"));
+        l.setMakerShares(piSafe(m, "maker-shares"));
+        l.setSentiment(pdSafe(m, "sentiment"));
+        try {
+            l.setSentimentHeadline(decOrEmpty(m.get("sentiment-headline")));
+        } catch (IllegalArgumentException e) {
+            l.setSentimentHeadline("");
+        }
+        l.setClosesSinceReport(piSafe(m, "closes-since-report"));
         String h = m.get("holdings");
         if (h != null && !h.isEmpty()) {
             for (String e : h.split(";")) {

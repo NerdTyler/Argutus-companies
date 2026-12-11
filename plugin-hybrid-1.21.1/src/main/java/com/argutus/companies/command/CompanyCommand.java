@@ -944,7 +944,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
 
     private void market(CommandSender sender, Player player, String[] args) {
         if (args.length < 2) {
-            tell(sender, "Usage: /company market list|info|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim|admin");
+            tell(sender, "Usage: /company market list|info|earnings|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim|admin");
             return;
         }
         switch (args[1].toLowerCase()) {
@@ -965,6 +965,15 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 Company co = args.length >= 3 ? named(sender, joinFrom(args, 2)) : null;
                 if (co != null) {
                     marketInfo(sender, co);
+                }
+            }
+            case "earnings" -> {
+                Company co = args.length >= 3 ? named(sender, joinFrom(args, 2)) : null;
+                if (co != null) {
+                    // SPEC 31: earnings report + maker readout, same
+                    // lines the close publishes and the GUI tile shows.
+                    tell(sender, market().earningsReportLine(co.id()));
+                    tell(sender, market().marketMakerLine(co.id()));
                 }
             }
             case "portfolio" -> {
@@ -1052,7 +1061,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             }
             case "control", "boardclaim" -> marketControl(sender, player, args, args[1].equalsIgnoreCase("control"));
             case "admin" -> marketAdmin(sender, Arrays.copyOfRange(args, 2, args.length));
-            default -> tell(sender, "Usage: /company market list|info|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim|admin");
+            default -> tell(sender, "Usage: /company market list|info|earnings|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim|admin");
         }
     }
 
@@ -1083,6 +1092,14 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         if (citizens != null) {
             tell(sender, citizens + " (via ArgutusNPCs)");
         }
+        // SPEC 31 readouts: NPC company holders, sentiment/headline,
+        // maker quotes - the same facts as the GUI market page.
+        String companies = market().companyHoldersLine(l);
+        if (companies != null) {
+            tell(sender, companies);
+        }
+        tell(sender, market().earningsReportLine(co.id()));
+        tell(sender, market().marketMakerLine(co.id()));
     }
 
     /** Parsed text market-trade grammar: market buy|sell <company...> <shares> [mode] [confirm]. */

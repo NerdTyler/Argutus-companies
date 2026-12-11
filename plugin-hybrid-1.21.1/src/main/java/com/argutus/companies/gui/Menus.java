@@ -453,6 +453,12 @@ public final class Menus implements Listener {
             if (citizens != null) {
                 head.add(citizens + " (via ArgutusNPCs)");
             }
+            // SPEC 31: company/NPC-company holders named beside the
+            // citizen stake, exactly as text market info prints them.
+            String companies = market().companyHoldersLine(l);
+            if (companies != null) {
+                head.add(companies);
+            }
             int mine = l.sharesOf(mh.key());
             head.add("As " + market().holderName(mh) + " you hold " + mine + " shares"
                     + (MarketMath.isControl(mine, l.outstanding(), cfg) ? " (CONTROL)" : ""));
@@ -474,6 +480,12 @@ public final class Menus implements Listener {
                     List.of("Needs >50% held through a full close; installs your CEO",
                             "Runs through the board pushout machinery (SPEC 19.8)"), "mk-control"));
             inv.setItem(33, item(Material.CHEST, "&ePortfolio", null, "open:market-portfolio"));
+            // SPEC 31 tile: earnings report + market maker + sentiment,
+            // the GUI twin of /company market earnings.
+            inv.setItem(35, item(Material.BOOK, "&eEarnings & market maker",
+                    List.of(market().earningsReportLine(co.id()),
+                            market().marketMakerLine(co.id()),
+                            "Text: /company market earnings " + manager().displayNameOf(co)), null));
         }
         Company ownCo = own(player);
         if (ownCo != null && ownCo.id().equals(co.id()) && co.roleOf(player.getUniqueId()) == Role.CEO) {

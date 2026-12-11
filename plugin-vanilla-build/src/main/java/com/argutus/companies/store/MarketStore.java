@@ -74,6 +74,12 @@ public final class MarketStore {
                 l.setHasBaseline(c.getBoolean("has-baseline", false));
                 l.setTreasuryAtLastClose(c.getDouble("treasury-at-last-close", 0));
                 l.setNpcTrader(c.getBoolean("npc-trader", false));
+                // SPEC 31 (1.3.29) market-sim wave A; absent = defaults.
+                l.setMakerReserve(c.getDouble("maker-reserve", 0));
+                l.setMakerShares(c.getInt("maker-shares", 0));
+                l.setSentiment(c.getDouble("sentiment", 0));
+                l.setSentimentHeadline(c.getString("sentiment-headline", ""));
+                l.setClosesSinceReport(c.getInt("closes-since-report", 0));
                 ConfigurationSection h = c.getConfigurationSection("holdings");
                 if (h != null) {
                     for (String hk : h.getKeys(false)) {
@@ -166,6 +172,11 @@ public final class MarketStore {
             yml.set(p + "has-baseline", l.hasBaseline());
             yml.set(p + "treasury-at-last-close", l.treasuryAtLastClose());
             yml.set(p + "npc-trader", l.npcTrader());
+            yml.set(p + "maker-reserve", l.makerReserve());
+            yml.set(p + "maker-shares", l.makerShares());
+            yml.set(p + "sentiment", l.sentiment());
+            yml.set(p + "sentiment-headline", l.sentimentHeadline());
+            yml.set(p + "closes-since-report", l.closesSinceReport());
             for (Map.Entry<String, Integer> e : l.holdings().entrySet()) {
                 yml.set(p + "holdings." + e.getKey(), e.getValue());
             }

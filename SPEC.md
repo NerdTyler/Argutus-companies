@@ -3855,3 +3855,100 @@ only its token form is optional.
   (terms, pay coin/token, renewal stances), and state-target
   charter/farm buttons naming the rent and recipients. All money
   exact, failed credits refund or queue, nothing burned.
+
+## 31. NPC stock market + market-sim wave A (Companies 1.3.29, 2026-12-11)
+
+Tyler's orders: "allow npcs to participate in the stock market",
+then "add it" for the full market-simulation list, sequenced:
+wave A now (market makers/liquidity, earnings reports, news/
+sentiment), wave B later (short selling + margin, bond market,
+index funds), wave C later (options, commodity futures, proxy
+fights, bank runs/panics + bailout). Waves B/C are NOT built in
+1.3.29. All of it: money routed, uniform tax, NPC and player same
+rules, no mint, no leverage creation. NPC citizen/company trading
+policy lives in ArgutusNPCs (its SPEC 102); this section is the
+Companies side: the seams, the maker, sentiment, reports, tax.
+
+- **Public API on MarketManager** (NPCs reflective-optional,
+  exact signatures): `companyShares(UUID,UUID) -> int`,
+  `companySell(UUID,UUID,int) -> String` (null = success; same
+  core trade path/caps/spread/redemption floor as every holder;
+  own-share guard consistent with `companyBuy` - a company cannot
+  sell its own shares through the seam),
+  `referenceValue(UUID) -> double` (settled book value/share, the
+  citizen/machine reference; sentiment never enters it),
+  `sentiment(UUID) -> double`,
+  `applyMarketSentiment(UUID,double,String) -> String`,
+  `earningsReportLine(UUID) -> String`, `makerBid(UUID) -> double`,
+  `makerAsk(UUID) -> double`, `marketMakerLine(UUID) -> String`.
+  Citizen buy/sell (19.15) and `companyBuy` already existed; the
+  sell side for companies was the missing leg.
+- **Market maker / liquidity (design choice):** a per-listing,
+  reserve-backed broker integrated as a backstop in the CORE
+  trade path (local and shared pair mutation alike), not a
+  separate order book - the pool model and cross-server pair
+  discipline are untouched. The reserve is seeded ONLY from a
+  routed share of the trade spread
+  (`stock-market.market-sim.maker-reserve-spread-share-percent`,
+  DESIGN DEFAULT 50; the remainder routes HQ treasury/endowment
+  exactly as SPEC 26, split exact to the cent) - no mint, ever.
+  Quotes: bid/ask around the close at
+  `maker-half-spread-percent` (DESIGN DEFAULT 5), widening toward
+  double as reserve coverage thins; an empty reserve or a full
+  inventory cap quotes bid 0 (honest refusal), no inventory
+  quotes ask 0. Sell side: the treasury redeems what it can above
+  the redemption floor, the maker buys the remainder at its bid,
+  bounded by reserve and `maker-inventory-cap-percent` (DESIGN
+  DEFAULT 10% of outstanding) - neither leg can drain the other.
+  Buy side: maker inventory fills first (value returns to the
+  reserve: principal + bid margin, the maker's profit routed to
+  the reserve, never burned), the pool issues the rest. Maker
+  inventory sits outside the holder ledger like the self-holding
+  (no dividend, board seat or control) but counts in outstanding.
+  On delist, inventory consolidates to the CEO and the reserve
+  routes HQ/endowment; on disband the reserve routes out before
+  the registry entry dies. Reserve/inventory persist on the
+  listing (local YAML + shared codec; absent/malformed on old
+  records degrades to 0).
+- **Earnings reports:** every
+  `stock-market.market-sim.earnings-report-period-days` closes
+  (DESIGN DEFAULT 7; <= 0 disables) the close publishes the
+  earnings line + maker line through the announce seam: revenue
+  proxy (avg daily operating result over the earnings ring),
+  treasury, dividend payout ratio, price, sentiment + headline,
+  citizen stake and top company holders. `/company market
+  earnings <company>` and the market page's "Earnings & market
+  maker" tile print the same lines on demand (GUI/text parity).
+- **News/sentiment:** `applyMarketSentiment` adds a bounded delta
+  (hard clamp `sentiment-cap`, DESIGN DEFAULT +/-0.25), records
+  the headline (sanitized, 120 chars), announces it, persists on
+  the listing with shared sync, and refuses in degraded mode like
+  other book state. Sentiment nudges the indicative and close
+  price by (1 + sentiment) inside the cap, still bounded by the
+  audit C-7 redemption sanity cap, and decays
+  `sentiment-decay-percent` (DESIGN DEFAULT 50) at every close
+  (headline clears as it reaches zero). Fundamentals still
+  anchor: machines and citizens price settled book value
+  (19.9/19.11, `referenceValue`), so a sentiment pump has no
+  machine exit - manipulation resistance is preserved.
+- **Uniform dividend tax:** withholding at the climate `taxRate`
+  of the listing's HQ government (fascist .10, most .05,
+  oligarchy .01, anarchist/warband/wilderness 0), the SAME rate
+  for every holder - player, company, faction, citizen. The
+  treasury withdraws the gross, the holder lands the net
+  (net + withheld = gross exact to the cent), withheld sums route
+  to the HQ faction treasury else the endowment fund (failed
+  deposit queues there, SPEC 26), and the announcement names net,
+  withheld, rate and recipient. Order: withholding first,
+  garnishment (18.6) reads the net that landed. A refused or
+  unwritten leg (citizen purse, payout intent) withdraws and
+  withholds nothing.
+- **Readouts name NPC holders:** the citizen stake line (19.15)
+  is joined by a top-company-holders line (NPC companies marked)
+  in text market info, the GUI market page head, and the earnings
+  line.
+- **Limits (named):** the maker is a backstop, not an order book
+  - no limit orders, no intraday repricing, quotes are around the
+  published close only; a young listing with no spread history has
+  an empty reserve and no bid until trades seed it; sentiment is
+  applied by callers (NPCs news), Companies only bounds/decays it.
