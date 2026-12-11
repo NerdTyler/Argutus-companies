@@ -7,6 +7,7 @@ import com.argutus.companies.logic.GovernanceMath;
 import com.argutus.companies.logic.MarketMath;
 import com.argutus.companies.logic.MarketSimMath;
 import com.argutus.companies.logic.MarketWaveBMath;
+import com.argutus.companies.logic.MarketWaveCMath;
 import com.argutus.companies.model.Company;
 import com.argutus.companies.model.Loan;
 import com.argutus.companies.model.MarketListing;
@@ -764,6 +765,15 @@ public final class MarketManager {
         if (l.lentShares() > 0) {
             return co.name() + " cannot delist with " + l.lentShares()
                     + " shares lent out against open short positions - they must cover first.";
+        }
+        long openOptions = l.options().stream()
+                .filter(o -> MarketListing.OptionContract.OPEN.equals(o.status())).count();
+        if (openOptions > 0) {
+            return co.name() + " cannot delist with " + openOptions
+                    + " open option contract(s) - they must expire or settle first.";
+        }
+        if (l.proxyFight() != null) {
+            return co.name() + " cannot delist during a live proxy fight.";
         }
         String ceoKey = new MarketMath.Holder(MarketMath.HolderType.PLAYER, co.ceo()).key();
         MarketMath.SqueezeQuote q = squeezeQuote(co);
@@ -1906,6 +1916,12 @@ public final class MarketManager {
             clean = clean.substring(0, 120).trim();
         }
         l.setSentiment(MarketSimMath.applySentiment(l.sentiment(), delta, sentimentCap()));
+        // SPEC 33 press interlock: bad news hits a bank's
+        // confidence immediately, before the close re-measures it.
+        if (co.isBank() && delta < 0) {
+            l.setBankConfidence(MarketWaveCMath.confidenceAfterNews(
+                    bankConfidenceOf(co), delta));
+        }
         if (!clean.isEmpty()) {
             l.setSentimentHeadline(clean);
         }
@@ -2230,6 +2246,20 @@ public final class MarketManager {
             // with a treasury sweep, and paper the company held as an
             // investor (bonds, index units, shorts elsewhere) passes
             // to its CEO rather than stranding under a dead key.
+            // SPEC 33: a disbanding bank's depositors share the
+            // remaining assets pro-rata (collapse distribution)
+            // before any other settlement leg touches the treasury.
+            if (co.isBank() && plugin.bank() != null
+                    && plugin.bank().totalDeposits(co.id()) > 0) {
+                collapseBank(co, "the bank disbands with deposits outstanding");
+            }
+            // SPEC 33: options on the dying listing cash-settle at
+            // the last close (buyer intrinsic, writer remainder);
+            // a live proxy fight dies with the registry entry.
+            for (MarketListing.OptionContract o : new ArrayList<>(gone.options())) {
+                settleOption(co, gone, o, "disband settlement");
+            }
+            gone.setProxyFight(null);
             if (gone.listed()) {
                 for (String key : new ArrayList<>(gone.shorts().keySet())) {
                     MarketMath.Holder holder = MarketMath.Holder.parse(key);
@@ -2279,6 +2309,27 @@ public final class MarketManager {
                 Double units = book.fundUnits().remove(companyKey);
                 if (units != null && units > 0) {
                     book.fundUnits().merge(ceoKey, units, Double::sum);
+                }
+                // SPEC 33: the company's option/futures positions
+                // elsewhere pass to its CEO like its paper does.
+                for (MarketListing.OptionContract o : book.options()) {
+                    if (companyKey.equals(o.buyerKey())) {
+                        o.setBuyerKey(ceoKey);
+                    }
+                    if (companyKey.equals(o.writerKey())) {
+                        o.setWriterKey(ceoKey);
+                    }
+                }
+                for (MarketListing.FutureContract f : book.futures()) {
+                    if (companyKey.equals(f.holderKey())) {
+                        f.setHolderKey(ceoKey);
+                    }
+                }
+                if (book.proxyFight() != null) {
+                    Boolean vote = book.proxyFight().votes().remove(companyKey);
+                    if (vote != null) {
+                        book.proxyFight().votes().put(ceoKey, vote);
+                    }
                 }
             }
         }
@@ -2479,6 +2530,7 @@ public final class MarketManager {
         // unit holders - no money burns either way).
         if (citizenRailAvailable()) {
             settleWaveBEstate();
+            settleWaveCEstate();
         }
         // (1) Sample closes + operating results. Audit C-1: alongside
         // the gross close, sample the NET close (treasury - debt at
@@ -2582,6 +2634,9 @@ public final class MarketManager {
             waveBShortClose(co, listings.get(co.id()));
         }
         waveBBondClose();
+        // (3d) SPEC 33 wave C close: spot indices, option/futures
+        // expiry, proxy windows, bank confidence/crisis.
+        waveCClose(listed);
         MarketListing indexBook = indexBook(false);
         if (indexBook != null && indexBook.fundUnitsOutstanding() > 0) {
             investIndexCash(indexBook);
@@ -4398,6 +4453,1682 @@ public final class MarketManager {
         }
         return MarketWaveBMath.waveBLine(indexUnitPrice(), indexConstituentCaps().size(),
                 shortShares, r2(bondsFace), defaulted);
+    }
+
+    // ---------- SPEC 33 market-sim wave C (1.3.31) ----------
+    //
+    // Options, commodity futures, proxy fights, bank runs/panics.
+    // Tyler's order 2026-12-11 "add it" (final wave). Money
+    // discipline is the wave A/B discipline carried through: no
+    // mint, no burned money, uniform tax at the HQ climate rate,
+    // NPC and player on identical rails. An option writer posts
+    // real escrow before the contract can sell (a holder-written
+    // offer, else the underlying company auto-writes like bond
+    // auto-issue); expiry pays intrinsic only out of that escrow.
+    // Futures margin pools per commodity cohort and settles
+    // zero-sum exact. A proxy fight is share-weighted voting that
+    // installs through the governance seam. Bank confidence drives
+    // the existing liquidity-freeze queue; a crisis resolves by a
+    // routed faction bailout or a pro-rata collapse distribution
+    // of the assets actually swept. State rides the listing record
+    // (options/proxy/confidence on the company, futures/spot on
+    // the futures book) so local YAML + the shared codec carry it.
+    // NPC policy lives in ArgutusNPCs against the public API at
+    // the end of this section; players reach the same core through
+    // /company market option|future|proxy|bank and the GUI.
+
+    /** The futures book record id (a listing-shaped record, never listed). */
+    public static final UUID FUTURES_BOOK_ID =
+            UUID.nameUUIDFromBytes("argutus-futures-book".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+    private double waveCCfg(String key, double dflt) {
+        return plugin.getConfig().getDouble("stock-market.wave-c." + key, dflt);
+    }
+
+    private int waveCCfgInt(String key, int dflt) {
+        return plugin.getConfig().getInt("stock-market.wave-c." + key, dflt);
+    }
+
+    // DESIGN DEFAULTS (stock-market.wave-c.*) - none is Tyler-locked.
+    private int optionSharesPerContract() { return Math.max(1, waveCCfgInt("option-shares-per-contract", 10)); }
+    private int optionTermDays() { return Math.max(1, waveCCfgInt("option-term-days", 14)); }
+    private double optionCollateralPercent() { return waveCCfg("option-collateral-percent", 50); }
+    private double optionBasePremiumPercent() { return waveCCfg("option-base-premium-percent", 2); }
+    private double optionVolFactorPercent() { return waveCCfg("option-volatility-factor-percent", 40); }
+    private double optionSentimentFactorPercent() { return waveCCfg("option-sentiment-factor-percent", 4); }
+    private double optionVolFloor() { return waveCCfg("option-volatility-floor", 0.02); }
+    private double optionVolCap() { return waveCCfg("option-volatility-cap", 0.50); }
+    private double optionWriterTreasuryCapPercent() { return waveCCfg("option-writer-treasury-cap-percent", 25); }
+    private int optionMaxContracts() { return Math.max(1, waveCCfgInt("option-max-contracts-per-trade", 100)); }
+    private int futureUnitsPerContract() { return Math.max(1, waveCCfgInt("future-units-per-contract", 10)); }
+    private int futureTermDays() { return Math.max(1, waveCCfgInt("future-term-days", 14)); }
+    private double futureMarginPercent() { return waveCCfg("future-margin-percent", 25); }
+    private int futureMaxContracts() { return Math.max(1, waveCCfgInt("future-max-contracts-per-trade", 100)); }
+    private double futureMaxSpotMovePercent() { return waveCCfg("future-max-spot-move-percent-per-close", 8); }
+    private int futureHarvestPeriodCloses() { return Math.max(0, waveCCfgInt("future-harvest-period-closes", 28)); }
+    private double proxyThresholdPercent() { return waveCCfg("proxy-threshold-percent", 15); }
+    private int proxyWindowCloses() { return Math.max(1, waveCCfgInt("proxy-window-closes", 7)); }
+    private double proxyQuorumPercent() { return waveCCfg("proxy-quorum-percent", 25); }
+    private int proxyCooldownCloses() { return Math.max(0, waveCCfgInt("proxy-cooldown-closes", 14)); }
+    private double bankPanicThreshold() { return waveCCfg("bank-panic-confidence-threshold", 0.35); }
+    private int bankCrisisGraceCloses() { return Math.max(0, waveCCfgInt("bank-crisis-grace-closes", 3)); }
+    private double bankConfidenceFallStep() { return waveCCfg("bank-confidence-fall-step", 0.25); }
+    private double bankConfidenceRiseStep() { return waveCCfg("bank-confidence-rise-step", 0.05); }
+    private double bankDefaultConfidence() { return waveCCfg("bank-default-confidence", 0.80); }
+
+    private double commodityBase(String commodity) {
+        return switch (commodity) {
+            case "iron" -> waveCCfg("future-base-spot-iron", 50);
+            case "gold" -> waveCCfg("future-base-spot-gold", 200);
+            default -> waveCCfg("future-base-spot-wheat", 10);
+        };
+    }
+
+    // ----- options -----
+
+    private double optionVolatility(MarketListing l) {
+        return MarketWaveCMath.volatility(l.priceHistory(), optionVolFloor(), optionVolCap());
+    }
+
+    private double optionPremiumFor(MarketListing l, double strike, int contracts) {
+        return MarketWaveCMath.optionPremium(strike, optionSharesPerContract(), contracts,
+                optionVolatility(l), l.sentiment(), optionTermDays(),
+                optionBasePremiumPercent(), optionVolFactorPercent(),
+                optionSentimentFactorPercent());
+    }
+
+    private double optionEscrowFor(double strike, int contracts) {
+        return MarketWaveCMath.optionEscrow(strike, optionSharesPerContract(), contracts,
+                optionCollateralPercent());
+    }
+
+    /** Quote line for the text/GUI confirm surfaces. */
+    public String optionQuoteLine(Company target, boolean call, int contracts) {
+        MarketListing l = freshListing(target.id());
+        if (l == null || !l.listed()) {
+            return target.name() + " is not listed.";
+        }
+        double strike = l.lastPrice();
+        return (call ? "Call" : "Put") + " option on " + target.name() + ": " + contracts
+                + " contract(s) x " + optionSharesPerContract() + " shares, strike "
+                + money2(strike) + ", premium " + money2(optionPremiumFor(l, strike, contracts))
+                + " (volatility " + String.format(java.util.Locale.ROOT, "%.1f%%",
+                        optionVolatility(l) * 100.0)
+                + ", sentiment " + String.format(java.util.Locale.ROOT, "%+.1f%%",
+                        l.sentiment() * 100.0)
+                + "), writer escrow " + money2(optionEscrowFor(strike, contracts))
+                + ", expires in " + optionTermDays() + " close(s), cash-settled intrinsic.";
+    }
+
+    /**
+     * Write an option offer: the writer posts escrow collateral up
+     * front (drawn exact, ledger-held on the listing) and the
+     * contract waits for a buyer; unsold at expiry the escrow
+     * returns whole. The premium is priced at sale off the then
+     * volatility/sentiment, so a stale offer never sells cheap.
+     */
+    public String writeOption(MarketMath.Holder writer, Company target, boolean call,
+                              int contracts) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        if (writer.type() == MarketMath.HolderType.FUND) {
+            return "The index fund does not write options.";
+        }
+        MarketListing l = listings.get(target.id());
+        if (l != null) {
+            refreshListing(l);
+        }
+        if (l == null || !l.listed()) {
+            return target.name() + " is not listed.";
+        }
+        if (contracts <= 0 || contracts > optionMaxContracts()) {
+            return "Contract count must be 1.." + optionMaxContracts() + ".";
+        }
+        double strike = l.lastPrice();
+        if (strike <= 0) {
+            return target.name() + " has no close price yet.";
+        }
+        double escrow = optionEscrowFor(strike, contracts);
+        if (balanceOf(writer) < escrow - 1e-9 || !draw(writer, escrow)) {
+            return holderName(writer) + " cannot post the " + money2(escrow)
+                    + " writer escrow (" + optionCollateralPercent() + "% of strike notional).";
+        }
+        MarketListing.OptionContract o = new MarketListing.OptionContract();
+        o.setWriterKey(writer.key());
+        o.setCall(call);
+        o.setContracts(contracts);
+        o.setStrike(strike);
+        o.setEscrow(escrow);
+        o.setTermDays(optionTermDays());
+        o.setStatus(MarketListing.OptionContract.OFFER);
+        l.options().add(o);
+        if (writer.type() == MarketMath.HolderType.COMPANY) {
+            noteCapitalFlow(writer.id(), -escrow);
+        }
+        manager.announce(target, "OPTION WRITTEN: " + holderName(writer) + " wrote " + contracts
+                + " " + (call ? "call" : "put") + " contract(s) on " + target.name()
+                + " at strike " + money2(strike) + " - escrow " + money2(escrow)
+                + " posted, premium priced at sale, expires in " + optionTermDays() + " close(s).");
+        save();
+        manager.save();
+        syncSharedListing(l, true);
+        return null;
+    }
+
+    /** Cancel the holder's unsold option offers on a target; escrow returns exact. */
+    public String cancelOptionOffers(MarketMath.Holder writer, Company target) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        MarketListing l = listings.get(target.id());
+        if (l != null) {
+            refreshListing(l);
+        }
+        if (l == null) {
+            return target.name() + " has no option book.";
+        }
+        double returned = 0;
+        int cancelled = 0;
+        for (MarketListing.OptionContract o : new ArrayList<>(l.options())) {
+            if (MarketListing.OptionContract.OFFER.equals(o.status())
+                    && o.writerKey().equals(writer.key())) {
+                if (o.escrow() > 0 && !payChecked(writer, o.escrow())) {
+                    String routed = manager.creditJurisdictionOrEndowment(target, o.escrow(),
+                            "unpayable option escrow refund");
+                    manager.announce(target, "Option escrow refund of " + money2(o.escrow())
+                            + " could not land on " + holderName(writer)
+                            + " - routed to " + routed + ".");
+                }
+                returned = r2(returned + o.escrow());
+                cancelled++;
+                l.options().remove(o);
+            }
+        }
+        if (cancelled == 0) {
+            return holderName(writer) + " has no open option offers on " + target.name() + ".";
+        }
+        if (writer.type() == MarketMath.HolderType.COMPANY) {
+            noteCapitalFlow(writer.id(), returned);
+        }
+        manager.announce(target, "OPTION OFFERS CANCELLED: " + holderName(writer)
+                + " withdrew " + cancelled + " offer(s) on " + target.name()
+                + " - escrow " + money2(returned) + " returned.");
+        save();
+        manager.save();
+        syncSharedListing(l, true);
+        return null;
+    }
+
+    /**
+     * Buy options: matched against the oldest holder-written offers
+     * first (splitting an offer when it is larger than the buy),
+     * and the underlying company auto-writes the remainder from its
+     * treasury escrow like bond auto-issue, capped at a share of
+     * its treasury. The buyer pays the volatility-priced premium;
+     * uniform withholding at the HQ climate rate routes HQ
+     * treasury/endowment and the writer lands the net exact. A
+     * premium leg that cannot land refunds the buyer whole.
+     */
+    public String buyOption(MarketMath.Holder buyer, Company target, boolean call,
+                            int contracts) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        if (buyer.type() == MarketMath.HolderType.FUND) {
+            return "The index fund does not buy options.";
+        }
+        MarketListing l = listings.get(target.id());
+        if (l != null) {
+            refreshListing(l);
+        }
+        if (l == null || !l.listed()) {
+            return target.name() + " is not listed.";
+        }
+        if (contracts <= 0 || contracts > optionMaxContracts()) {
+            return "Contract count must be 1.." + optionMaxContracts() + ".";
+        }
+        double strike = l.lastPrice();
+        if (strike <= 0) {
+            return target.name() + " has no close price yet.";
+        }
+        // Plan the fill: offers first, company auto-write for the rest.
+        int offerContracts = 0;
+        for (MarketListing.OptionContract o : l.options()) {
+            if (MarketListing.OptionContract.OFFER.equals(o.status()) && o.call() == call
+                    && !o.writerKey().equals(buyer.key())) {
+                offerContracts += o.contracts();
+            }
+        }
+        int fromOffers = Math.min(contracts, offerContracts);
+        int autoWrite = contracts - fromOffers;
+        double autoEscrow = autoWrite > 0 ? optionEscrowFor(strike, autoWrite) : 0;
+        if (autoWrite > 0) {
+            double treasury = companyTreasuryBalance(target);
+            double alreadyWritten = 0;
+            String selfKey = selfKey(target);
+            for (MarketListing.OptionContract o : l.options()) {
+                if (o.live() && o.writerKey().equals(selfKey)) {
+                    alreadyWritten += o.escrow();
+                }
+            }
+            double cap = treasury * Math.max(0, optionWriterTreasuryCapPercent()) / 100.0;
+            if (alreadyWritten + autoEscrow > cap + 1e-9 || autoEscrow > treasury - cfg().redemptionFloor() + 1e-9) {
+                return target.name() + "'s treasury cannot auto-write " + autoWrite
+                        + " contract(s) (escrow " + money2(autoEscrow) + " against the "
+                        + optionWriterTreasuryCapPercent() + "% writer cap / redemption floor) - "
+                        + offerContracts + " contract(s) are on offer from holders.";
+            }
+        }
+        double premium = optionPremiumFor(l, strike, contracts);
+        if (balanceOf(buyer) < premium - 1e-9 || !draw(buyer, premium)) {
+            return holderName(buyer) + " cannot afford the " + money2(premium) + " premium.";
+        }
+        // Draw the auto-write escrow from the company treasury; a
+        // failure refunds the premium whole, nothing half-moves.
+        if (autoWrite > 0 && !withdrawCompanyTreasury(target, autoEscrow)) {
+            payChecked(buyer, premium);
+            return target.name() + "'s treasury could not post the writer escrow - premium refunded.";
+        }
+        double taxRate = taxRateFor(target);
+        int remaining = contracts;
+        double premiumLeft = premium;
+        List<String> writerNotes = new ArrayList<>();
+        // Fill from offers, oldest first, premium split pro-rata by contracts.
+        for (MarketListing.OptionContract offer : new ArrayList<>(l.options())) {
+            if (remaining <= 0) {
+                break;
+            }
+            if (!MarketListing.OptionContract.OFFER.equals(offer.status())
+                    || offer.call() != call || offer.writerKey().equals(buyer.key())) {
+                continue;
+            }
+            int take = Math.min(remaining, offer.contracts());
+            double legPremium = take == remaining ? premiumLeft
+                    : r2(premium * take / contracts);
+            premiumLeft = r2(premiumLeft - legPremium);
+            double legEscrow = take == offer.contracts() ? offer.escrow()
+                    : r2(offer.escrow() * take / offer.contracts());
+            MarketListing.OptionContract bought = new MarketListing.OptionContract();
+            bought.setWriterKey(offer.writerKey());
+            bought.setBuyerKey(buyer.key());
+            bought.setCall(call);
+            bought.setContracts(take);
+            bought.setStrike(offer.strike());
+            bought.setPremium(legPremium);
+            bought.setEscrow(legEscrow);
+            bought.setTermDays(offer.termDays());
+            bought.setClosesElapsed(offer.closesElapsed());
+            bought.setStatus(MarketListing.OptionContract.OPEN);
+            if (take == offer.contracts()) {
+                l.options().remove(offer);
+            } else {
+                offer.setContracts(offer.contracts() - take);
+                offer.setEscrow(r2(offer.escrow() - legEscrow));
+            }
+            l.options().add(bought);
+            MarketWaveCMath.PremiumSplit split = MarketWaveCMath.premiumSplit(legPremium, taxRate);
+            MarketMath.Holder writer = MarketMath.Holder.parse(offer.writerKey());
+            String taxRecipient = split.tax() > 0
+                    ? manager.creditJurisdictionOrEndowment(target, split.tax(),
+                            "option premium withholding tax")
+                    : "no tax";
+            if (writer == null || !payChecked(writer, split.writerNet())) {
+                String routed = manager.creditJurisdictionOrEndowment(target, split.writerNet(),
+                        "unpayable option premium");
+                writerNotes.add(holderName(buyer) + " bought " + take + " from "
+                        + (writer == null ? offer.writerKey() : holderName(writer))
+                        + " (premium net " + money2(split.writerNet()) + " routed to " + routed
+                        + ", tax " + money2(split.tax()) + " to " + taxRecipient + ")");
+            } else {
+                garnishPlayerLanding(writer, split.writerNet());
+                writerNotes.add(holderName(buyer) + " bought " + take + " from "
+                        + holderName(writer) + " (premium net " + money2(split.writerNet())
+                        + " to the writer, tax " + money2(split.tax()) + " to " + taxRecipient + ")");
+            }
+            remaining -= take;
+        }
+        if (remaining > 0) {
+            // Company auto-write: escrow already drawn above.
+            MarketListing.OptionContract bought = new MarketListing.OptionContract();
+            bought.setWriterKey(selfKey(target));
+            bought.setBuyerKey(buyer.key());
+            bought.setCall(call);
+            bought.setContracts(remaining);
+            bought.setStrike(strike);
+            bought.setPremium(premiumLeft);
+            bought.setEscrow(autoEscrow);
+            bought.setTermDays(optionTermDays());
+            bought.setStatus(MarketListing.OptionContract.OPEN);
+            l.options().add(bought);
+            MarketWaveCMath.PremiumSplit split = MarketWaveCMath.premiumSplit(premiumLeft, taxRate);
+            String taxRecipient = split.tax() > 0
+                    ? manager.creditJurisdictionOrEndowment(target, split.tax(),
+                            "option premium withholding tax")
+                    : "no tax";
+            if (!depositCompanyTreasury(target, split.writerNet())) {
+                String routed = manager.creditJurisdictionOrEndowment(target, split.writerNet(),
+                        "option premium (treasury unavailable)");
+                writerNotes.add(target.name() + " auto-wrote " + remaining
+                        + " (premium net " + money2(split.writerNet()) + " routed to " + routed
+                        + ", tax " + money2(split.tax()) + " to " + taxRecipient + ")");
+            } else {
+                writerNotes.add(target.name() + " auto-wrote " + remaining
+                        + " (premium net " + money2(split.writerNet())
+                        + " to its treasury, tax " + money2(split.tax()) + " to " + taxRecipient + ")");
+            }
+            noteCapitalFlow(target.id(), -autoEscrow);
+            remaining = 0;
+        }
+        if (buyer.type() == MarketMath.HolderType.COMPANY) {
+            noteCapitalFlow(buyer.id(), -premium);
+        }
+        manager.announce(target, "OPTION BOUGHT: " + holderName(buyer) + " bought " + contracts
+                + " " + (call ? "call" : "put") + " contract(s) on " + target.name()
+                + " at strike " + money2(strike) + " for premium " + money2(premium)
+                + " - " + String.join("; ", writerNotes) + ".");
+        save();
+        manager.save();
+        syncSharedListing(l, true);
+        return null;
+    }
+
+    /** Mark-to-market value of a holder's bought options on one listing (or all when target null). */
+    public double optionValueOf(MarketMath.Holder holder, Company target) {
+        double total = 0;
+        List<Company> scope = target != null ? List.of(target) : listedCompanies();
+        for (Company co : scope) {
+            MarketListing l = listings.get(co.id());
+            if (l == null) {
+                continue;
+            }
+            for (MarketListing.OptionContract o : l.options()) {
+                if (MarketListing.OptionContract.OPEN.equals(o.status())
+                        && o.buyerKey().equals(holder.key())) {
+                    double intrinsic = MarketWaveCMath.intrinsic(o.call(), o.strike(),
+                            l.lastPrice(), optionSharesPerContract(), o.contracts());
+                    total += MarketWaveCMath.optionValue(o.escrow(), intrinsic, o.premium(),
+                            o.closesLeft(), o.termDays());
+                }
+            }
+        }
+        return r2(total);
+    }
+
+    /** One-line option book readout for a listing + a holder's position. */
+    public String optionLine(MarketMath.Holder holder, Company target) {
+        MarketListing l = freshListing(target.id());
+        if (l == null || !l.listed()) {
+            return target.name() + " is not listed.";
+        }
+        int offers = 0;
+        int open = 0;
+        double escrow = 0;
+        for (MarketListing.OptionContract o : l.options()) {
+            if (MarketListing.OptionContract.OFFER.equals(o.status())) {
+                offers += o.contracts();
+            } else if (MarketListing.OptionContract.OPEN.equals(o.status())) {
+                open += o.contracts();
+                escrow += o.escrow();
+            }
+        }
+        return "Options on " + target.name() + ": " + open + " open contract(s) backed by "
+                + money2(r2(escrow)) + " escrow, " + offers + " on offer; "
+                + optionQuoteLine(target, true, 1) + " " + holderName(holder)
+                + "'s bought options are worth " + money2(optionValueOf(holder, target)) + ".";
+    }
+
+    /**
+     * Settle one option at the current close price (expiry, estate,
+     * disband): intrinsic from escrow to the buyer, remainder to
+     * the writer; unpayable legs route HQ/endowment, never burn.
+     * An unsold offer simply returns its escrow.
+     */
+    private void settleOption(Company target, MarketListing l,
+                              MarketListing.OptionContract o, String why) {
+        l.options().remove(o);
+        MarketMath.Holder writer = MarketMath.Holder.parse(o.writerKey());
+        if (MarketListing.OptionContract.OFFER.equals(o.status())
+                || o.buyerKey().isEmpty()) {
+            String note = "";
+            if (o.escrow() > 0 && (writer == null || !payChecked(writer, o.escrow()))) {
+                String routed = manager.creditJurisdictionOrEndowment(target, o.escrow(),
+                        "unpayable option escrow return");
+                note = " Escrow could not land on the writer - routed to " + routed + ".";
+            }
+            if (writer != null && writer.type() == MarketMath.HolderType.COMPANY) {
+                noteCapitalFlow(writer.id(), o.escrow());
+            }
+            manager.announce(target, "OPTION OFFER EXPIRED (" + why + "): "
+                    + (writer == null ? o.writerKey() : holderName(writer)) + "'s "
+                    + o.contracts() + " " + (o.call() ? "call" : "put") + " contract(s) on "
+                    + target.name() + " went unsold - escrow " + money2(o.escrow())
+                    + " returned." + note);
+            return;
+        }
+        double intrinsic = MarketWaveCMath.intrinsic(o.call(), o.strike(), l.lastPrice(),
+                optionSharesPerContract(), o.contracts());
+        MarketWaveCMath.OptionSettlement s = MarketWaveCMath.optionSettlement(o.escrow(), intrinsic);
+        MarketMath.Holder buyer = MarketMath.Holder.parse(o.buyerKey());
+        String payoutNote = "";
+        if (s.payout() > 0 && (buyer == null || !payChecked(buyer, s.payout()))) {
+            String routed = manager.creditJurisdictionOrEndowment(target, s.payout(),
+                    "unpayable option settlement");
+            payoutNote = " Payout could not land on the buyer - routed to " + routed + ".";
+        } else if (buyer != null) {
+            garnishPlayerLanding(buyer, s.payout());
+        }
+        String remainderNote = "";
+        if (s.remainder() > 0 && (writer == null || !payChecked(writer, s.remainder()))) {
+            String routed = manager.creditJurisdictionOrEndowment(target, s.remainder(),
+                    "unpayable option escrow remainder");
+            remainderNote = " Remainder could not land on the writer - routed to " + routed + ".";
+        }
+        if (writer != null && writer.type() == MarketMath.HolderType.COMPANY) {
+            noteCapitalFlow(writer.id(), s.remainder());
+        }
+        manager.announce(target, "OPTION SETTLED (" + why + "): " + o.contracts() + " "
+                + (o.call() ? "call" : "put") + " contract(s) on " + target.name()
+                + " at strike " + money2(o.strike()) + ", close " + money2(l.lastPrice())
+                + " - intrinsic " + money2(intrinsic) + ", buyer "
+                + (buyer == null ? o.buyerKey() : holderName(buyer)) + " paid "
+                + money2(s.payout()) + " from escrow"
+                + (s.cappedAtEscrow() ? " (capped at the escrow - writer loss stops there)" : "")
+                + ", remainder " + money2(s.remainder()) + " returned to writer "
+                + (writer == null ? o.writerKey() : holderName(writer)) + "."
+                + payoutNote + remainderNote);
+    }
+
+    // ----- commodity futures -----
+
+    private MarketListing futuresBook(boolean create) {
+        MarketListing book = listings.get(FUTURES_BOOK_ID);
+        if (book == null && create) {
+            book = new MarketListing(FUTURES_BOOK_ID);
+            listings.put(FUTURES_BOOK_ID, book);
+        }
+        return book;
+    }
+
+    /** Current spot index for a commodity (base price until the first close moves it). */
+    public double commoditySpot(String commodity) {
+        String c = MarketWaveCMath.commodity(commodity);
+        if (c == null) {
+            return 0;
+        }
+        MarketListing book = futuresBook(false);
+        Double spot = book == null ? null : book.spotPrices().get(c);
+        return spot != null && spot > 0 ? spot : commodityBase(c);
+    }
+
+    /** Futures readout: spot indices + open interest. */
+    public String futuresLine() {
+        MarketListing book = futuresBook(false);
+        StringBuilder sb = new StringBuilder("Commodity futures spot:");
+        for (String c : List.of("wheat", "iron", "gold")) {
+            int open = 0;
+            if (book != null) {
+                for (MarketListing.FutureContract f : book.futures()) {
+                    if (f.live() && f.commodity().equals(c)) {
+                        open += f.contracts();
+                    }
+                }
+            }
+            sb.append(" ").append(c).append(" ").append(money2(commoditySpot(c)))
+                    .append(" (").append(open).append(" open)");
+        }
+        sb.append("; margin ").append(futureMarginPercent())
+                .append("% of notional, term ").append(futureTermDays())
+                .append(" close(s), cash-settled zero-sum from the margin pool.");
+        return sb.toString();
+    }
+
+    /**
+     * Open a futures contract: margin drawn exact into the cohort
+     * pool, entry at the current spot index. Hedging and
+     * speculation are the same contract on the same rules for
+     * every holder kind.
+     */
+    public String openFuture(MarketMath.Holder holder, String commodity, boolean longSide,
+                             int contracts) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        if (holder.type() == MarketMath.HolderType.FUND) {
+            return "The index fund does not trade futures.";
+        }
+        String c = MarketWaveCMath.commodity(commodity);
+        if (c == null) {
+            return "Unknown commodity - traded: wheat, iron, gold.";
+        }
+        if (contracts <= 0 || contracts > futureMaxContracts()) {
+            return "Contract count must be 1.." + futureMaxContracts() + ".";
+        }
+        MarketListing book = futuresBook(true);
+        refreshListing(book);
+        double spot = commoditySpot(c);
+        double margin = MarketWaveCMath.futureMargin(spot, futureUnitsPerContract(), contracts,
+                futureMarginPercent());
+        if (balanceOf(holder) < margin - 1e-9 || !draw(holder, margin)) {
+            return holderName(holder) + " cannot post the " + money2(margin)
+                    + " margin (" + futureMarginPercent() + "% of notional at spot "
+                    + money2(spot) + ").";
+        }
+        MarketListing.FutureContract f = new MarketListing.FutureContract();
+        f.setHolderKey(holder.key());
+        f.setCommodity(c);
+        f.setLongSide(longSide);
+        f.setContracts(contracts);
+        f.setEntrySpot(spot);
+        f.setMargin(margin);
+        f.setTermDays(futureTermDays());
+        f.setStatus(MarketListing.FutureContract.OPEN);
+        book.futures().add(f);
+        book.spotPrices().putIfAbsent(c, spot);
+        if (holder.type() == MarketMath.HolderType.COMPANY) {
+            noteCapitalFlow(holder.id(), -margin);
+        }
+        plugin.getLogger().info("[Futures] " + holderName(holder) + " opened "
+                + (longSide ? "LONG" : "SHORT") + " " + contracts + " " + c
+                + " contract(s) at spot " + money2(spot) + ", margin " + money2(margin)
+                + " escrowed, expiry in " + futureTermDays() + " close(s).");
+        save();
+        manager.save();
+        syncSharedListing(book, true);
+        return null;
+    }
+
+    /** Mark-to-market value of a holder's open futures (margin + P&amp;L, floored). */
+    public double futureValueOf(MarketMath.Holder holder) {
+        MarketListing book = futuresBook(false);
+        if (book == null) {
+            return 0;
+        }
+        double total = 0;
+        for (MarketListing.FutureContract f : book.futures()) {
+            if (f.live() && f.holderKey().equals(holder.key())) {
+                double pnl = MarketWaveCMath.futurePnl(f.longSide(), f.entrySpot(),
+                        commoditySpot(f.commodity()), futureUnitsPerContract(), f.contracts());
+                total += MarketWaveCMath.futureValue(f.margin(), pnl);
+            }
+        }
+        return r2(total);
+    }
+
+    /** A holder's futures position readout. */
+    public String futurePositionLine(MarketMath.Holder holder) {
+        MarketListing book = futuresBook(false);
+        List<String> parts = new ArrayList<>();
+        if (book != null) {
+            for (MarketListing.FutureContract f : book.futures()) {
+                if (f.live() && f.holderKey().equals(holder.key())) {
+                    double pnl = MarketWaveCMath.futurePnl(f.longSide(), f.entrySpot(),
+                            commoditySpot(f.commodity()), futureUnitsPerContract(), f.contracts());
+                    parts.add((f.longSide() ? "long " : "short ") + f.contracts() + " "
+                            + f.commodity() + " @ " + money2(f.entrySpot()) + " (spot "
+                            + money2(commoditySpot(f.commodity())) + ", P&L " + money2(pnl)
+                            + ", margin " + money2(f.margin()) + ", "
+                            + f.closesLeft() + " close(s) left)");
+                }
+            }
+        }
+        return holderName(holder) + " futures: "
+                + (parts.isEmpty() ? "none open." : String.join("; ", parts) + ".");
+    }
+
+    /**
+     * Settle one expiring cohort (same commodity, same expiry
+     * close) zero-sum exact from the margin pool: losers forfeit
+     * up to their margin, winners claim pro-rata when the pool is
+     * short, uniform tax on gains routes like the index fee (the
+     * largest constituent's HQ/endowment), remaining margin
+     * returns. Unpayable legs route the same way, never burn.
+     */
+    private void settleFutureCohort(MarketListing book, String commodity,
+                                    List<MarketListing.FutureContract> cohort) {
+        if (cohort.isEmpty()) {
+            return;
+        }
+        double spot = commoditySpot(commodity);
+        Map<String, Double> margins = new java.util.LinkedHashMap<>();
+        Map<String, Double> pnls = new java.util.LinkedHashMap<>();
+        for (MarketListing.FutureContract f : cohort) {
+            margins.put(f.id().toString(), f.margin());
+            pnls.put(f.id().toString(), MarketWaveCMath.futurePnl(f.longSide(), f.entrySpot(),
+                    spot, futureUnitsPerContract(), f.contracts()));
+        }
+        // Uniform tax at the largest constituent's HQ climate rate
+        // (the futures book has no HQ of its own - the index-fee road).
+        double taxRate = 0;
+        Map<UUID, Double> caps = indexConstituentCaps();
+        UUID largest = null;
+        double best = -1;
+        for (Map.Entry<UUID, Double> e : caps.entrySet()) {
+            if (e.getValue() > best) {
+                best = e.getValue();
+                largest = e.getKey();
+            }
+        }
+        Company taxHome = largest == null ? null : manager.byId(largest);
+        if (taxHome != null) {
+            taxRate = taxRateFor(taxHome);
+        }
+        Map<String, MarketWaveCMath.FutureLeg> legs =
+                MarketWaveCMath.futureSettlement(margins, pnls, taxRate);
+        double taxTotal = 0;
+        List<String> notes = new ArrayList<>();
+        for (MarketListing.FutureContract f : cohort) {
+            book.futures().remove(f);
+            MarketWaveCMath.FutureLeg leg = legs.get(f.id().toString());
+            MarketMath.Holder holder = MarketMath.Holder.parse(f.holderKey());
+            taxTotal = r2(taxTotal + leg.tax());
+            String note = "";
+            if (leg.payout() > 0 && (holder == null || !payChecked(holder, leg.payout()))) {
+                String routed = taxHome != null
+                        ? manager.creditJurisdictionOrEndowment(taxHome, leg.payout(),
+                                "unpayable futures settlement")
+                        : routeIndexFee(leg.payout());
+                note = " (payout routed to " + routed + ")";
+            } else if (holder != null) {
+                garnishPlayerLanding(holder, leg.payout());
+            }
+            if (holder != null && holder.type() == MarketMath.HolderType.COMPANY) {
+                noteCapitalFlow(holder.id(), leg.payout());
+            }
+            notes.add((holder == null ? f.holderKey() : holderName(holder)) + " "
+                    + (f.longSide() ? "long" : "short") + " " + f.contracts()
+                    + " entry " + money2(f.entrySpot()) + " P&L "
+                    + money2(pnls.get(f.id().toString())) + " paid " + money2(leg.payout())
+                    + note);
+        }
+        String taxRecipient = taxTotal > 0 ? routeIndexFee(taxTotal) : "no tax";
+        plugin.getLogger().info("[Futures] " + commodity + " cohort settled at spot "
+                + money2(spot) + ": " + String.join("; ", notes)
+                + ". Gain tax " + money2(taxTotal) + " to " + taxRecipient + ".");
+        if (taxHome != null) {
+            manager.announce(taxHome, "Futures settled: " + commodity + " at spot "
+                    + money2(spot) + " - " + cohort.size() + " contract(s) cash-settled "
+                    + "zero-sum from the margin pool, gain tax " + money2(taxTotal)
+                    + " to " + taxRecipient + ".");
+        }
+    }
+
+    // ----- proxy fights -----
+
+    /** Resolve a raider's default appointee: the raider themself / its CEO / faction leader. */
+    private UUID defaultAppointee(MarketMath.Holder raider) {
+        return switch (raider.type()) {
+            case PLAYER -> raider.id();
+            case COMPANY -> {
+                Company co = manager.byId(raider.id());
+                yield co == null ? null : co.ceo();
+            }
+            case FACTION -> {
+                FactionsHook.FactionInfo f = manager.factions() == null ? null
+                        : manager.factions().byId(raider.id(), null);
+                yield f == null ? null : f.leader();
+            }
+            case CITIZEN, FUND -> null;
+        };
+    }
+
+    /**
+     * Open a proxy fight: an accumulator at/over the threshold
+     * names an appointee (null = the raider-side default) and
+     * shareholders vote share-weighted over the window. One fight
+     * per listing, cooldown between fights.
+     */
+    public String startProxyFight(MarketMath.Holder raider, Company target, UUID appointee) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        if (raider.type() == MarketMath.HolderType.CITIZEN
+                || raider.type() == MarketMath.HolderType.FUND) {
+            return "Citizens and the index fund vote in proxy fights; they do not lead them.";
+        }
+        if (raider.type() == MarketMath.HolderType.COMPANY && raider.id().equals(target.id())) {
+            return "A company cannot proxy-fight itself.";
+        }
+        MarketListing l = listings.get(target.id());
+        if (l != null) {
+            refreshListing(l);
+        }
+        if (l == null || !l.listed()) {
+            return target.name() + " is not listed.";
+        }
+        if (l.proxyFight() != null) {
+            return "A proxy fight is already live on " + target.name() + ".";
+        }
+        if (l.proxyCooldownCloses() > 0) {
+            return "Proxy fights on " + target.name() + " are on cooldown for "
+                    + l.proxyCooldownCloses() + " more close(s).";
+        }
+        int shares = l.sharesOf(raider.key());
+        if (!MarketWaveCMath.proxyThresholdMet(shares, l.outstanding(), proxyThresholdPercent())) {
+            return holderName(raider) + " holds " + shares + " of " + l.outstanding()
+                    + " shares - opening a proxy fight needs " + proxyThresholdPercent()
+                    + "% of outstanding.";
+        }
+        UUID named = appointee != null ? appointee : defaultAppointee(raider);
+        MarketListing.ProxyFight fight = new MarketListing.ProxyFight();
+        fight.setRaiderKey(raider.key());
+        fight.setAppointee(named);
+        fight.setClosesLeft(proxyWindowCloses());
+        fight.setStartedAt(System.currentTimeMillis());
+        fight.votes().put(raider.key(), true);
+        l.setProxyFight(fight);
+        manager.announce(target, "PROXY FIGHT: " + holderName(raider) + " (" + shares
+                + " shares) challenges the board of " + target.name() + " and names "
+                + (named == null ? "its own control" : manager.playerName(named))
+                + " - shareholders vote share-weighted for " + proxyWindowCloses()
+                + " close(s); support must beat opposition and reach "
+                + proxyQuorumPercent() + "% of outstanding. Vote: /company market proxy vote "
+                + target.name() + " support|oppose.");
+        CompanyEvents.emit(plugin, "proxy_fight", target, holderName(raider),
+                "Proxy fight opened on " + target.name() + " by " + holderName(raider));
+        save();
+        manager.save();
+        syncSharedListing(l, true);
+        return null;
+    }
+
+    /** Cast (or change) a share-weighted proxy vote. Citizens vote through ArgutusNPCs. */
+    public String proxyVote(MarketMath.Holder holder, Company target, boolean support) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        if (holder.type() == MarketMath.HolderType.FUND) {
+            return "The index fund abstains in proxy fights.";
+        }
+        MarketListing l = listings.get(target.id());
+        if (l != null) {
+            refreshListing(l);
+        }
+        if (l == null || !l.listed()) {
+            return target.name() + " is not listed.";
+        }
+        if (l.proxyFight() == null) {
+            return "No proxy fight is live on " + target.name() + ".";
+        }
+        if (holder.key().equals(selfKey(target))) {
+            return "The company's own holding does not vote in its proxy fight.";
+        }
+        int shares = l.sharesOf(holder.key());
+        if (shares <= 0) {
+            return holderName(holder) + " holds no shares in " + target.name()
+                    + " - only shareholders vote.";
+        }
+        l.proxyFight().votes().put(holder.key(), support);
+        MarketWaveCMath.ProxyTally tally = MarketWaveCMath.proxyTally(
+                l.proxyFight().votes(), l.holdings(), l.outstanding(), proxyQuorumPercent());
+        manager.announce(target, "Proxy vote: " + holderName(holder) + " votes "
+                + (support ? "SUPPORT" : "OPPOSE") + " with " + shares + " shares in "
+                + target.name() + " (support " + tally.supportShares() + " vs oppose "
+                + tally.opposeShares() + ", " + l.proxyFight().closesLeft()
+                + " close(s) left).");
+        save();
+        syncSharedListing(l, true);
+        return null;
+    }
+
+    /**
+     * Incumbent defense - buyback: the company buys its own shares
+     * through the core trade path into the self-holding (treasury
+     * cash out, spread routed like every trade), shrinking the
+     * float the raider's percentage is measured against. CEO/board
+     * authorization is the caller's door check.
+     */
+    public String proxyDefenseBuyback(Company target, int shares) {
+        MarketListing l = listings.get(target.id());
+        if (l == null || l.proxyFight() == null) {
+            return "No proxy fight is live on " + target.name() + " to defend against.";
+        }
+        TradeResult r = coreBuy(new MarketMath.Holder(MarketMath.HolderType.COMPANY, target.id()),
+                target, shares, false);
+        if (r.error() != null) {
+            return r.error();
+        }
+        manager.announce(target, "PROXY DEFENSE (buyback): " + target.name() + " bought back "
+                + r.filled() + " shares for " + money2(r.moved())
+                + " into its own holding against the proxy fight.");
+        save();
+        manager.save();
+        return null;
+    }
+
+    /** Incumbent defense - poison pill through the section 23 seam. */
+    public String proxyDefensePill(Company target) {
+        MarketListing l = listings.get(target.id());
+        if (l == null || l.proxyFight() == null) {
+            return "No proxy fight is live on " + target.name() + " to defend against.";
+        }
+        int issued = poisonPillDilute(target.id(), l.proxyFight().raiderKey(), 0.25);
+        if (issued <= 0) {
+            return "The poison pill could not fire (empty pool or no eligible holders).";
+        }
+        manager.announce(target, "PROXY DEFENSE (poison pill): " + target.name() + " issued "
+                + issued + " shares to holders other than the raider.");
+        return null;
+    }
+
+    /**
+     * White knight: a friendly holder declares for the incumbent,
+     * is recorded on the fight, and casts its shares OPPOSE. The
+     * knight accumulates further through the ordinary buy path -
+     * no treasury is conscripted without its own door.
+     */
+    public String proxyWhiteKnight(MarketMath.Holder knight, Company target) {
+        MarketListing l = listings.get(target.id());
+        if (l != null) {
+            refreshListing(l);
+        }
+        if (l == null || l.proxyFight() == null) {
+            return "No proxy fight is live on " + target.name() + ".";
+        }
+        if (knight.key().equals(l.proxyFight().raiderKey())) {
+            return "The raider cannot be its own white knight.";
+        }
+        if (l.sharesOf(knight.key()) <= 0) {
+            return holderName(knight) + " holds no shares in " + target.name()
+                    + " - a white knight first buys a stake through the market.";
+        }
+        l.proxyFight().setWhiteKnightKey(knight.key());
+        String err = proxyVote(knight, target, false);
+        if (err != null) {
+            return err;
+        }
+        manager.announce(target, "WHITE KNIGHT: " + holderName(knight) + " rides for the "
+                + "incumbent board of " + target.name() + " with "
+                + l.sharesOf(knight.key()) + " shares against the proxy fight.");
+        save();
+        syncSharedListing(l, true);
+        return null;
+    }
+
+    /** Proxy fight readout for a company (or "none"). */
+    public String proxyLineFor(Company target) {
+        MarketListing l = freshListing(target.id());
+        if (l == null || !l.listed()) {
+            return target.name() + " is not listed.";
+        }
+        if (l.proxyFight() == null) {
+            return "Proxy: no fight live on " + target.name()
+                    + (l.proxyCooldownCloses() > 0
+                            ? " (cooldown " + l.proxyCooldownCloses() + " close(s))"
+                            : " (an accumulator at " + proxyThresholdPercent()
+                                    + "% may open one)") + ".";
+        }
+        MarketListing.ProxyFight fight = l.proxyFight();
+        MarketMath.Holder raider = MarketMath.Holder.parse(fight.raiderKey());
+        MarketWaveCMath.ProxyTally tally = MarketWaveCMath.proxyTally(
+                fight.votes(), l.holdings(), l.outstanding(), proxyQuorumPercent());
+        return "Proxy fight on " + target.name() + ": raider "
+                + (raider == null ? fight.raiderKey() : holderName(raider))
+                + " names " + (fight.appointee() == null ? "its own control"
+                        : manager.playerName(fight.appointee()))
+                + "; support " + tally.supportShares() + " vs oppose " + tally.opposeShares()
+                + " of " + l.outstanding() + " outstanding (quorum " + proxyQuorumPercent()
+                + "%), " + fight.closesLeft() + " close(s) left"
+                + (fight.whiteKnightKey().isEmpty() ? "" : "; white knight "
+                        + holderName(MarketMath.Holder.parse(fight.whiteKnightKey()))) + ".";
+    }
+
+    /** Tally a finished fight: success transfers control through the governance seam. */
+    private void resolveProxyFight(Company target, MarketListing l) {
+        MarketListing.ProxyFight fight = l.proxyFight();
+        if (fight == null) {
+            return;
+        }
+        MarketWaveCMath.ProxyTally tally = MarketWaveCMath.proxyTally(
+                fight.votes(), l.holdings(), l.outstanding(), proxyQuorumPercent());
+        MarketMath.Holder raider = MarketMath.Holder.parse(fight.raiderKey());
+        String raiderName = raider == null ? fight.raiderKey() : holderName(raider);
+        l.setProxyFight(null);
+        l.setProxyCooldownCloses(proxyCooldownCloses());
+        if (!tally.passed()) {
+            manager.announce(target, "PROXY FIGHT FAILED: shareholders of " + target.name()
+                    + " reject " + raiderName + " (support " + tally.supportShares()
+                    + " vs oppose " + tally.opposeShares() + " of " + l.outstanding()
+                    + ") - the incumbent board stands.");
+            CompanyEvents.emit(plugin, "proxy_fight_failed", target, raiderName,
+                    "Proxy fight on " + target.name() + " failed");
+            return;
+        }
+        // Success: a company raider takes control as parent (the
+        // merger seam); a named free appointee is installed CEO
+        // through the shareholder-vote seam (golden share still
+        // vetoes). Both may land; either is announced exact.
+        List<String> landed = new ArrayList<>();
+        if (raider != null && raider.type() == MarketMath.HolderType.COMPANY) {
+            String err = setParentCompanySystem(target.id(), raider.id());
+            landed.add(err == null
+                    ? target.name() + " becomes a subsidiary of " + raiderName
+                    : "parent transfer refused: " + err);
+        }
+        UUID appointee = fight.appointee();
+        if (appointee != null && !appointee.equals(target.ceo())) {
+            Company other = manager.companyOf(appointee);
+            if (other == null || other.id().equals(target.id())) {
+                String err = governanceInstallCeo(target.id(), appointee, false,
+                        "proxy fight won by " + raiderName + " " + tally.supportShares()
+                                + " to " + tally.opposeShares());
+                landed.add(err == null
+                        ? manager.playerName(appointee) + " installed as CEO"
+                        : "CEO install refused: " + err);
+            } else {
+                landed.add("appointee " + manager.playerName(appointee)
+                        + " belongs to " + other.name() + " and cannot take the chair");
+            }
+        }
+        if (landed.isEmpty()) {
+            landed.add("control passes to " + raiderName + " as majority voice");
+        }
+        manager.announce(target, "PROXY FIGHT WON: " + raiderName + " carries the shareholders "
+                + "of " + target.name() + " " + tally.supportShares() + " to "
+                + tally.opposeShares() + " - " + String.join("; ", landed) + ".");
+        CompanyEvents.takeover(plugin, target, raiderName);
+        if (l.listed() && bondDefaultSentimentHit() > 0) {
+            // Press interlock: a won fight is market news either way.
+            applyMarketSentiment(target.id(), -0.02,
+                    "Proxy fight reshapes " + target.name());
+        }
+    }
+
+    // ----- bank runs / panics -----
+
+    /** Stored confidence, or the configured default when never measured. */
+    public double bankConfidenceOf(Company co) {
+        MarketListing l = listings.get(co.id());
+        double stored = l == null ? -1 : l.bankConfidence();
+        return stored < 0 ? Math.max(0, Math.min(1, bankDefaultConfidence())) : stored;
+    }
+
+    private MarketListing bankRecord(Company co) {
+        MarketListing l = listings.get(co.id());
+        if (l == null) {
+            l = record(co);
+        }
+        return l;
+    }
+
+    /** Missed/defaulted bond count on a company's own book (bad-news input). */
+    private int badPaperCount(MarketListing l) {
+        int n = 0;
+        if (l != null) {
+            for (MarketListing.BondIssue b : l.bondIssues()) {
+                if (MarketListing.BondIssue.MISSED.equals(b.status())
+                        || MarketListing.BondIssue.DEFAULTED.equals(b.status())) {
+                    n++;
+                }
+            }
+        }
+        return n;
+    }
+
+    /**
+     * Bank-run readout. A banking company reads confidence,
+     * deposits, liquidity, queue and crisis state; any other
+     * company reads its confidence target (no deposits to run on);
+     * a faction id reads its treasury confidence (faction banks
+     * hold no deposit ledger here - named limit).
+     */
+    public String bankRunLineFor(UUID companyId) {
+        Company co = manager.byId(companyId);
+        if (co == null) {
+            if (manager.factions() != null) {
+                FactionsHook.FactionInfo f = manager.factions().byId(companyId, null);
+                if (f != null) {
+                    double treasury = manager.factions().treasuryBalance(companyId);
+                    MarketListing book = listings.get(companyId);
+                    double target = MarketWaveCMath.confidenceTarget(treasury, 0, 0,
+                            false, false, badPaperCount(book));
+                    return "Bank confidence: " + f.name() + " (faction treasury "
+                            + money2(treasury) + ") reads "
+                            + String.format(java.util.Locale.ROOT, "%.0f%%", target * 100.0)
+                            + " - factions hold no deposit ledger in Companies, "
+                            + "so there is no depositor queue to run.";
+                }
+            }
+            return "No such company.";
+        }
+        MarketListing l = listings.get(co.id());
+        double confidence = bankConfidenceOf(co);
+        if (!co.isBank()) {
+            double target = MarketWaveCMath.confidenceTarget(companyTreasuryBalance(co), 0,
+                    l == null ? 0 : l.sentiment(), co.inDebt(), false, badPaperCount(l));
+            return "Bank confidence: " + co.name() + " is not a banking company - confidence "
+                    + String.format(java.util.Locale.ROOT, "%.0f%%", target * 100.0)
+                    + " on treasury/sentiment/debt, no deposits to run on.";
+        }
+        double deposits = plugin.bank() == null ? 0 : plugin.bank().totalDeposits(co.id());
+        double queued = plugin.bank() == null ? 0 : plugin.bank().queuedWithdrawals(co.id());
+        String state = l != null && l.bankCollapsed() ? "COLLAPSED"
+                : l != null && l.crisisCloses() > 0 ? "LIQUIDITY CRISIS ("
+                        + l.crisisCloses() + " close(s), bailout or collapse after "
+                        + bankCrisisGraceCloses() + " grace close(s))"
+                : co.bankFrozen() ? "FROZEN (withdrawals queue)"
+                : MarketWaveCMath.panic(confidence, bankPanicThreshold()) ? "PANIC"
+                : "stable";
+        return "Bank run watch: " + co.name() + " confidence "
+                + String.format(java.util.Locale.ROOT, "%.0f%%", confidence * 100.0)
+                + " (panic under " + String.format(java.util.Locale.ROOT, "%.0f%%",
+                        bankPanicThreshold() * 100.0)
+                + "), deposits " + money2(deposits) + ", liquid treasury "
+                + money2(companyTreasuryBalance(co)) + ", queued withdrawals "
+                + money2(queued) + ", state " + state + ".";
+    }
+
+    /**
+     * Panic withdrawal for one deposit owner across every bank:
+     * paid at once where the bank is liquid and unfrozen, queued
+     * in request order against the freeze queue where it is not.
+     * Citizens are paid on the purse rail; a refused purse queues
+     * instead of burning. Returns error or null.
+     */
+    public String panicWithdraw(Loan.PartyType ownerType, UUID ownerId) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        if (plugin.bank() == null) {
+            return "Banking is unavailable.";
+        }
+        List<com.argutus.companies.model.DepositAccount> accounts = new ArrayList<>();
+        accounts.addAll(plugin.bank().depositsOfOwner(ownerType, ownerId));
+        if (ownerType == Loan.PartyType.CITIZEN) {
+            // A citizen deposit may sit under either party type.
+            accounts.addAll(plugin.bank().depositsOfOwner(Loan.PartyType.PLAYER, ownerId));
+        }
+        if (accounts.isEmpty()) {
+            return "No deposits found to withdraw.";
+        }
+        double paid = 0;
+        double queued = 0;
+        for (com.argutus.companies.model.DepositAccount acc : accounts) {
+            Company bankCo = manager.byId(acc.bankCompanyId());
+            if (bankCo == null) {
+                continue;
+            }
+            double amount = r2(acc.balance());
+            boolean liquid = !bankCo.bankFrozen()
+                    && companyTreasuryBalance(bankCo) >= amount - 1e-9;
+            boolean landed = false;
+            if (liquid && withdrawCompanyTreasury(bankCo, amount)) {
+                MarketMath.Holder payee = switch (ownerType) {
+                    case CITIZEN -> new MarketMath.Holder(MarketMath.HolderType.CITIZEN, ownerId);
+                    case COMPANY -> new MarketMath.Holder(MarketMath.HolderType.COMPANY, ownerId);
+                    case FACTION -> new MarketMath.Holder(MarketMath.HolderType.FACTION, ownerId);
+                    case PLAYER -> new MarketMath.Holder(MarketMath.HolderType.PLAYER, ownerId);
+                };
+                landed = payChecked(payee, amount);
+                if (!landed) {
+                    depositCompanyTreasury(bankCo, amount); // refund the vault exact
+                }
+            }
+            if (landed) {
+                acc.setBalance(0);
+                paid = r2(paid + amount);
+                manager.announce(bankCo, "Panic withdrawal: " + money2(amount)
+                        + " withdrawn from " + bankCo.name() + " in full.");
+            } else {
+                if (!bankCo.bankFrozen()) {
+                    bankCo.setBankFrozen(true);
+                    CompanyEvents.emit(plugin, "bank_freeze", bankCo, null,
+                            bankCo.name() + " has entered a LIQUIDITY FREEZE - withdrawals queue in order");
+                }
+                double q = plugin.bank().queuePanicWithdrawal(acc, amount);
+                queued = r2(queued + q);
+                manager.announce(bankCo, "PANIC WITHDRAWAL QUEUED: " + money2(q)
+                        + " queued against " + bankCo.name()
+                        + " - paid pro-rata as liquidity returns (confidence "
+                        + String.format(java.util.Locale.ROOT, "%.0f%%",
+                                bankConfidenceOf(bankCo) * 100.0) + ").");
+            }
+        }
+        plugin.bank().save();
+        manager.save();
+        save();
+        if (paid <= 0 && queued <= 0) {
+            return "No deposits could be withdrawn or queued.";
+        }
+        return null;
+    }
+
+    /**
+     * Faction bailout: the faction treasury covers the bank's
+     * liquidity shortfall (deposits over liquid treasury), routed
+     * exact and announced; confidence is restored toward stable
+     * and the freeze lifts once the queue is covered. A partial
+     * bailout below the shortfall is refused - half a rescue is
+     * just a slower collapse with the faction's money in it.
+     */
+    public String bailoutBank(UUID factionId, Company bankCo) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        if (!bankCo.isBank()) {
+            return bankCo.name() + " is not a banking company.";
+        }
+        if (manager.factions() == null || manager.factions().byId(factionId, null) == null) {
+            return "No such faction to bail out " + bankCo.name() + ".";
+        }
+        double deposits = plugin.bank() == null ? 0 : plugin.bank().totalDeposits(bankCo.id());
+        double need = MarketWaveCMath.bailoutNeed(companyTreasuryBalance(bankCo), deposits);
+        FactionsHook.FactionInfo faction = manager.factions().byId(factionId, null);
+        if (need <= 0) {
+            return bankCo.name() + " has no liquidity shortfall to bail out (deposits "
+                    + money2(deposits) + ", treasury " + money2(companyTreasuryBalance(bankCo)) + ").";
+        }
+        if (manager.factions().treasuryBalance(factionId) < need - 1e-9
+                || !manager.factions().treasuryWithdraw(factionId, need)) {
+            return faction.name() + "'s treasury cannot cover the " + money2(need)
+                    + " bailout " + bankCo.name() + " needs.";
+        }
+        if (!depositCompanyTreasury(bankCo, need)) {
+            manager.factions().treasuryDeposit(factionId, need);
+            return "The bailout could not land in " + bankCo.name() + "'s treasury - refunded.";
+        }
+        MarketListing l = bankRecord(bankCo);
+        l.setBankConfidence(Math.max(bankConfidenceOf(bankCo), 0.65));
+        l.setCrisisCloses(0);
+        double queued = plugin.bank() == null ? 0 : plugin.bank().queuedWithdrawals(bankCo.id());
+        if (queued <= companyTreasuryBalance(bankCo) + 1e-9) {
+            bankCo.setBankFrozen(false);
+        }
+        noteCapitalFlow(bankCo.id(), need);
+        manager.announce(bankCo, "BAILOUT: " + faction.name() + " treasury covers "
+                + bankCo.name() + "'s " + money2(need) + " liquidity shortfall - depositors "
+                + "made whole on paper, confidence restored to "
+                + String.format(java.util.Locale.ROOT, "%.0f%%", l.bankConfidence() * 100.0)
+                + (bankCo.bankFrozen() ? ", freeze stands until the queue clears."
+                        : ", freeze lifted."));
+        CompanyEvents.emit(plugin, "bank_bailout", bankCo, faction.name(),
+                faction.name() + " bailed out " + bankCo.name() + " for " + money2(need));
+        if (l.listed()) {
+            applyMarketSentiment(bankCo.id(), 0.03, faction.name() + " bails out " + bankCo.name());
+        }
+        save();
+        manager.save();
+        syncSharedListing(l, true);
+        return null;
+    }
+
+    /**
+     * Collapse: remaining assets (liquid treasury + endowment) are
+     * swept and distributed to depositors pro-rata exact to the
+     * cent; accounts and queue close, the shortfall is written
+     * down, sentiment/press interlock fires. Nothing is minted to
+     * make depositors whole - they share what is actually there.
+     */
+    private void collapseBank(Company bankCo, String why) {
+        MarketListing l = bankRecord(bankCo);
+        double deposits = plugin.bank() == null ? 0 : plugin.bank().totalDeposits(bankCo.id());
+        double treasury = companyTreasuryBalance(bankCo);
+        double endowment = bankCo.endowmentFund();
+        double assets = r2(treasury + endowment);
+        Map<String, Double> claims = new java.util.LinkedHashMap<>();
+        Map<String, com.argutus.companies.model.DepositAccount> byKey = new HashMap<>();
+        if (plugin.bank() != null) {
+            for (com.argutus.companies.model.DepositAccount acc
+                    : plugin.bank().accountsOf(bankCo.id())) {
+                if (acc.balance() > 0) {
+                    String key = acc.ownerType() + ":" + acc.ownerId();
+                    claims.merge(key, r2(acc.balance()), Double::sum);
+                    byKey.put(key, acc);
+                }
+            }
+        }
+        // Sweep the assets first; only what the sweep took is distributed.
+        double swept = 0;
+        if (treasury > 0 && withdrawCompanyTreasury(bankCo, r2(treasury))) {
+            swept = r2(swept + treasury);
+        }
+        if (endowment > 0) {
+            bankCo.setEndowmentFund(0);
+            swept = r2(swept + endowment);
+        }
+        Map<String, Double> payouts = MarketWaveCMath.collapsePayouts(
+                Math.min(swept, deposits > 0 ? deposits : swept), claims);
+        double paidTotal = 0;
+        for (Map.Entry<String, Double> e : payouts.entrySet()) {
+            double amount = e.getValue();
+            if (amount <= 0) {
+                continue;
+            }
+            String[] parts = e.getKey().split(":", 2);
+            Loan.PartyType type = Loan.PartyType.valueOf(parts[0]);
+            UUID ownerId = UUID.fromString(parts[1]);
+            MarketMath.Holder payee = switch (type) {
+                case CITIZEN -> new MarketMath.Holder(MarketMath.HolderType.CITIZEN, ownerId);
+                case COMPANY -> new MarketMath.Holder(MarketMath.HolderType.COMPANY, ownerId);
+                case FACTION -> new MarketMath.Holder(MarketMath.HolderType.FACTION, ownerId);
+                case PLAYER -> new MarketMath.Holder(MarketMath.HolderType.PLAYER, ownerId);
+            };
+            if (!payChecked(payee, amount)) {
+                // Citizen purse refused: try the Vault rail, else the
+                // jurisdiction/endowment - collapse money never burns.
+                boolean landed = type == Loan.PartyType.CITIZEN
+                        && manager.deposit(ownerId, amount);
+                if (!landed) {
+                    manager.creditJurisdictionOrEndowment(bankCo, amount,
+                            "unpayable collapse distribution");
+                }
+            } else {
+                garnishPlayerLanding(payee, amount);
+            }
+            paidTotal = r2(paidTotal + amount);
+        }
+        double leftover = r2(swept - paidTotal);
+        if (leftover > 0) {
+            // Assets above deposit claims stay with the bank shell.
+            depositCompanyTreasury(bankCo, leftover);
+        }
+        if (plugin.bank() != null) {
+            plugin.bank().closeAllDeposits(bankCo.id());
+        }
+        l.setBankCollapsed(true);
+        l.setBankConfidence(0);
+        l.setCrisisCloses(0);
+        bankCo.setBankFrozen(true);
+        noteCapitalFlow(bankCo.id(), -paidTotal);
+        manager.announce(bankCo, "BANK COLLAPSE: " + bankCo.name() + " has COLLAPSED (" + why
+                + ") - remaining assets " + money2(swept) + " distributed pro-rata to "
+                + "depositors (" + money2(paidTotal) + " paid on " + money2(deposits)
+                + " of deposits); the shortfall is written down and the deposit ledger closes.");
+        CompanyEvents.emit(plugin, "bank_collapse", bankCo, null,
+                bankCo.name() + " collapsed; depositors shared " + money2(paidTotal));
+        if (l.listed()) {
+            applyMarketSentiment(bankCo.id(), -bondDefaultSentimentHit(),
+                    bankCo.name() + " collapses in a bank run");
+        }
+        save();
+        manager.save();
+        syncSharedListing(l, true);
+    }
+
+    // ----- wave C close step -----
+
+    /**
+     * The close's wave C step: spot indices move on
+     * harvest/war/sentiment, options and futures age and settle at
+     * expiry, proxy windows tick and tally (with accumulator
+     * auto-open), bank confidence updates and crises resolve by
+     * bailout or collapse. Runs on the one close runner.
+     */
+    private void waveCClose(List<Company> listed) {
+        // Spot indices: war pressure is the share of listed
+        // companies in debt or carrying missed/defaulted paper -
+        // the realm stress the existing books actually record.
+        MarketListing book = futuresBook(true);
+        double avgSentiment = 0;
+        int stressed = 0;
+        for (Company co : listed) {
+            MarketListing l = listings.get(co.id());
+            if (l != null) {
+                avgSentiment += l.sentiment();
+                if (co.inDebt() || badPaperCount(l) > 0) {
+                    stressed++;
+                }
+            }
+        }
+        avgSentiment = listed.isEmpty() ? 0 : avgSentiment / listed.size();
+        double warPressure = listed.isEmpty() ? 0 : (double) stressed / listed.size();
+        book.setFuturesCloses(book.futuresCloses() + 1);
+        for (String c : List.of("wheat", "iron", "gold")) {
+            double next = MarketWaveCMath.spotNext(c, commoditySpot(c), commodityBase(c),
+                    avgSentiment, warPressure, book.futuresCloses(),
+                    futureHarvestPeriodCloses(), futureMaxSpotMovePercent());
+            book.spotPrices().put(c, next);
+        }
+        // Futures expiry cohorts.
+        Map<String, List<MarketListing.FutureContract>> cohorts = new HashMap<>();
+        for (MarketListing.FutureContract f : new ArrayList<>(book.futures())) {
+            if (!f.live()) {
+                continue;
+            }
+            f.setClosesElapsed(f.closesElapsed() + 1);
+            if (f.closesElapsed() >= f.termDays()) {
+                cohorts.computeIfAbsent(f.commodity(), k -> new ArrayList<>()).add(f);
+            }
+        }
+        for (Map.Entry<String, List<MarketListing.FutureContract>> e : cohorts.entrySet()) {
+            settleFutureCohort(book, e.getKey(), e.getValue());
+        }
+        syncSharedListing(book, true);
+        // Options age/settle and proxy windows tick on listed names.
+        for (Company co : listed) {
+            MarketListing l = listings.get(co.id());
+            if (l == null) {
+                continue;
+            }
+            for (MarketListing.OptionContract o : new ArrayList<>(l.options())) {
+                if (!o.live()) {
+                    continue;
+                }
+                o.setClosesElapsed(o.closesElapsed() + 1);
+                if (o.closesElapsed() >= o.termDays()) {
+                    settleOption(co, l, o, "expiry at the close");
+                }
+            }
+            if (l.proxyCooldownCloses() > 0 && l.proxyFight() == null) {
+                l.setProxyCooldownCloses(l.proxyCooldownCloses() - 1);
+            }
+            if (l.proxyFight() != null) {
+                l.proxyFight().setClosesLeft(l.proxyFight().closesLeft() - 1);
+                if (l.proxyFight().closesLeft() <= 0) {
+                    resolveProxyFight(co, l);
+                }
+            } else if (l.proxyCooldownCloses() <= 0) {
+                maybeAutoOpenProxy(co, l);
+            }
+        }
+        // Bank confidence / panic / crisis resolution over every bank.
+        if (plugin.bank() != null) {
+            for (Company co : new ArrayList<>(manager.companies().values())) {
+                if (co.isBank()) {
+                    bankCloseStep(co);
+                }
+            }
+        }
+    }
+
+    /** An accumulator over threshold with no fight live opens one at the close. */
+    private void maybeAutoOpenProxy(Company target, MarketListing l) {
+        String controller = controllerKey(target);
+        String ceoKey = new MarketMath.Holder(MarketMath.HolderType.PLAYER, target.ceo()).key();
+        MarketMath.Holder best = null;
+        int bestShares = 0;
+        for (Map.Entry<String, Integer> e : l.holdings().entrySet()) {
+            MarketMath.Holder h = MarketMath.Holder.parse(e.getKey());
+            if (h == null || h.type() == MarketMath.HolderType.CITIZEN
+                    || h.type() == MarketMath.HolderType.FUND
+                    || e.getKey().equals(selfKey(target))
+                    || e.getKey().equals(controller) || e.getKey().equals(ceoKey)) {
+                continue;
+            }
+            if (e.getValue() > bestShares
+                    && MarketWaveCMath.proxyThresholdMet(e.getValue(), l.outstanding(),
+                            proxyThresholdPercent())) {
+                best = h;
+                bestShares = e.getValue();
+            }
+        }
+        if (best != null) {
+            startProxyFight(best, target, null);
+        }
+    }
+
+    /** One bank's close: confidence toward target, panic freeze, crisis resolution. */
+    private void bankCloseStep(Company bankCo) {
+        MarketListing l = bankRecord(bankCo);
+        if (l.bankCollapsed()) {
+            return;
+        }
+        double deposits = plugin.bank().totalDeposits(bankCo.id());
+        double treasury = companyTreasuryBalance(bankCo);
+        int bad = badPaperCount(l) + plugin.bank().creditorDefaults(bankCo.id());
+        double target = MarketWaveCMath.confidenceTarget(treasury, deposits,
+                l.listed() ? l.sentiment() : 0, bankCo.inDebt(), bankCo.bankFrozen(), bad);
+        double confidence = MarketWaveCMath.confidenceNext(bankConfidenceOf(bankCo), target,
+                bankConfidenceFallStep(), bankConfidenceRiseStep());
+        l.setBankConfidence(confidence);
+        boolean panic = MarketWaveCMath.panic(confidence, bankPanicThreshold())
+                && deposits > 0;
+        if (panic && l.crisisCloses() == 0) {
+            bankCo.setBankFrozen(true);
+            manager.announce(bankCo, "BANK RUN: confidence in " + bankCo.name() + " has fallen to "
+                    + String.format(java.util.Locale.ROOT, "%.0f%%", confidence * 100.0)
+                    + " - depositors are queueing withdrawals against "
+                    + money2(deposits) + " of deposits and " + money2(treasury)
+                    + " liquid. Liquidity crisis: a faction bailout within "
+                    + bankCrisisGraceCloses() + " close(s), or collapse.");
+            CompanyEvents.emit(plugin, "bank_run", bankCo, null,
+                    "Bank run on " + bankCo.name());
+            if (l.listed()) {
+                applyMarketSentiment(bankCo.id(), -bondMissedSentimentHit(),
+                        "Bank run on " + bankCo.name());
+            }
+        }
+        if (panic || (l.crisisCloses() > 0 && deposits > treasury + 1e-9)) {
+            l.setCrisisCloses(l.crisisCloses() + 1);
+            if (l.crisisCloses() > bankCrisisGraceCloses()
+                    && MarketWaveCMath.bailoutNeed(treasury, deposits) <= 0) {
+                // Liquid enough to cover deposits: the run burns
+                // out on its own - no bailout needed, no collapse.
+                l.setCrisisCloses(0);
+                if (plugin.bank().queuedWithdrawals(bankCo.id()) <= treasury + 1e-9) {
+                    bankCo.setBankFrozen(false);
+                }
+                manager.announce(bankCo, "Bank run over: " + bankCo.name()
+                        + " covered its deposits from liquid treasury - crisis resolved "
+                        + "without a bailout.");
+            } else if (l.crisisCloses() > bankCrisisGraceCloses()) {
+                // Bailout road: guarantee faction, then HQ
+                // jurisdiction, then owner faction - routed exact.
+                UUID rescuer = bankCo.depositGuaranteeFaction();
+                if (rescuer == null) {
+                    FactionsHook.FactionInfo hq = manager.hqFaction(bankCo);
+                    rescuer = hq == null ? bankCo.ownerFaction() : hq.id();
+                }
+                String err = rescuer == null ? "no faction stands behind the bank"
+                        : bailoutBank(rescuer, bankCo);
+                if (err != null) {
+                    collapseBank(bankCo, "no bailout landed: " + err);
+                }
+            }
+        } else if (l.crisisCloses() > 0) {
+            l.setCrisisCloses(0);
+            double queued = plugin.bank().queuedWithdrawals(bankCo.id());
+            if (queued <= treasury + 1e-9) {
+                bankCo.setBankFrozen(false);
+            }
+            manager.announce(bankCo, "Bank run over: confidence in " + bankCo.name()
+                    + " recovered to "
+                    + String.format(java.util.Locale.ROOT, "%.0f%%", confidence * 100.0)
+                    + (bankCo.bankFrozen() ? "; freeze stands until the queue clears."
+                            : "; freeze lifted."));
+        }
+        syncSharedListing(l, true);
+    }
+
+    /** Estate settlement for dead/departed citizens' wave C positions (close step 0b). */
+    private void settleWaveCEstate() {
+        Set<String> deadKeys = new HashSet<>();
+        for (MarketListing book : listings.values()) {
+            Set<String> keys = new HashSet<>();
+            for (MarketListing.OptionContract o : book.options()) {
+                keys.add(o.writerKey());
+                keys.add(o.buyerKey());
+            }
+            for (MarketListing.FutureContract f : book.futures()) {
+                keys.add(f.holderKey());
+            }
+            if (book.proxyFight() != null) {
+                keys.addAll(book.proxyFight().votes().keySet());
+            }
+            for (String key : keys) {
+                MarketMath.Holder h = MarketMath.Holder.parse(key);
+                if (h != null && h.type() == MarketMath.HolderType.CITIZEN
+                        && !npcs.citizenReceivable(h.id())) {
+                    deadKeys.add(key);
+                }
+            }
+        }
+        for (String key : deadKeys) {
+            MarketMath.Holder dead = MarketMath.Holder.parse(key);
+            UUID heir = npcs.citizenHeir(dead.id());
+            String heirKey = heir == null ? null
+                    : new MarketMath.Holder(MarketMath.HolderType.CITIZEN, heir).key();
+            for (Company co : listedCompanies()) {
+                MarketListing l = listings.get(co.id());
+                for (MarketListing.OptionContract o : new ArrayList<>(l.options())) {
+                    if (key.equals(o.buyerKey()) || key.equals(o.writerKey())) {
+                        if (heirKey != null) {
+                            if (key.equals(o.buyerKey())) {
+                                o.setBuyerKey(heirKey);
+                            }
+                            if (key.equals(o.writerKey())) {
+                                o.setWriterKey(heirKey);
+                            }
+                        } else {
+                            settleOption(co, l, o, "estate settlement, no heir");
+                        }
+                    }
+                }
+                if (l.proxyFight() != null) {
+                    Boolean vote = l.proxyFight().votes().remove(key);
+                    if (vote != null && heirKey != null) {
+                        l.proxyFight().votes().put(heirKey, vote);
+                    }
+                }
+            }
+            MarketListing book = futuresBook(false);
+            if (book != null) {
+                for (MarketListing.FutureContract f : new ArrayList<>(book.futures())) {
+                    if (key.equals(f.holderKey())) {
+                        if (heirKey != null) {
+                            f.setHolderKey(heirKey);
+                        } else {
+                            // No heir: margin returns to the largest
+                            // constituent's HQ/endowment at settlement
+                            // value - the contract leaves the pool.
+                            book.futures().remove(f);
+                            double pnl = MarketWaveCMath.futurePnl(f.longSide(), f.entrySpot(),
+                                    commoditySpot(f.commodity()), futureUnitsPerContract(),
+                                    f.contracts());
+                            double value = MarketWaveCMath.futureValue(f.margin(), pnl);
+                            // Only the margin actually escrowed can
+                            // move; a paper gain with no counterparty
+                            // payment yet is not minted for the estate.
+                            double routed = Math.min(f.margin(), value);
+                            String recipient = routeIndexFee(routed);
+                            plugin.getLogger().info("[Futures] estate settlement: departed "
+                                    + "citizen's " + f.commodity() + " margin "
+                                    + money2(routed) + " routed to " + recipient + ".");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ----- SPEC 33 public API (NPCs reflective-optional, exact signatures) -----
+
+    public String citizenBuyOption(UUID citizen, UUID company, boolean call, int contracts) {
+        Company co = manager.byId(company);
+        if (co == null) {
+            return "No such company.";
+        }
+        return buyOption(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizen),
+                co, call, contracts);
+    }
+
+    public String companyBuyOption(UUID company, UUID target, boolean call, int contracts) {
+        Company co = manager.byId(target);
+        if (co == null) {
+            return "No such company.";
+        }
+        if (manager.byId(company) == null) {
+            return "No such buying company.";
+        }
+        return buyOption(new MarketMath.Holder(MarketMath.HolderType.COMPANY, company),
+                co, call, contracts);
+    }
+
+    public double citizenOptionValue(UUID citizen) {
+        if (citizen == null) {
+            return 0;
+        }
+        return optionValueOf(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizen), null);
+    }
+
+    public String citizenOpenFuture(UUID citizen, String commodity, boolean longSide,
+                                    int contracts) {
+        return openFuture(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizen),
+                commodity, longSide, contracts);
+    }
+
+    public String companyOpenFuture(UUID company, String commodity, boolean longSide,
+                                    int contracts) {
+        if (manager.byId(company) == null) {
+            return "No such company.";
+        }
+        return openFuture(new MarketMath.Holder(MarketMath.HolderType.COMPANY, company),
+                commodity, longSide, contracts);
+    }
+
+    public double citizenFutureValue(UUID citizen) {
+        if (citizen == null) {
+            return 0;
+        }
+        return futureValueOf(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizen));
+    }
+
+    public String proxyLine(UUID company) {
+        Company co = manager.byId(company);
+        return co == null ? "No such company." : proxyLineFor(co);
+    }
+
+    public String citizenProxyVote(UUID citizen, UUID company, boolean support) {
+        Company co = manager.byId(company);
+        if (co == null) {
+            return "No such company.";
+        }
+        return proxyVote(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizen),
+                co, support);
+    }
+
+    public String bankRunLine(UUID company) {
+        return bankRunLineFor(company);
+    }
+
+    public String citizenPanicWithdraw(UUID citizen) {
+        if (citizen == null) {
+            return "No such citizen.";
+        }
+        return panicWithdraw(Loan.PartyType.CITIZEN, citizen);
+    }
+
+    /** Per-company wave C readout: options, proxy, bank, futures spots. */
+    public String marketWaveCLine(UUID company) {
+        Company co = manager.byId(company);
+        if (co == null) {
+            return "No such company.";
+        }
+        MarketListing l = listings.get(co.id());
+        int openOptions = 0;
+        double escrow = 0;
+        if (l != null) {
+            for (MarketListing.OptionContract o : l.options()) {
+                if (MarketListing.OptionContract.OPEN.equals(o.status())) {
+                    openOptions++;
+                    escrow += o.escrow();
+                }
+            }
+        }
+        int proxyFights = 0;
+        int crisis = 0;
+        for (MarketListing book : listings.values()) {
+            if (book.proxyFight() != null) {
+                proxyFights++;
+            }
+            if (book.crisisCloses() > 0) {
+                crisis++;
+            }
+        }
+        return MarketWaveCMath.waveCLine(openOptions, r2(escrow),
+                "wheat " + money2(commoditySpot("wheat")) + ", iron "
+                        + money2(commoditySpot("iron")) + ", gold "
+                        + money2(commoditySpot("gold")),
+                proxyFights, crisis)
+                + " " + proxyLineFor(co) + " " + bankRunLineFor(co.id());
     }
 
     // ---------- the machine step (19.9) ----------

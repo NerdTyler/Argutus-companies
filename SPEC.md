@@ -4099,3 +4099,144 @@ writes like other book state.
   faction bond offers are accepted by naming an online seller
   player, so company/faction-held offers settle through the same
   text leg only when the seller key is a player's.
+
+## 33. Market-sim wave C: options, futures, proxy fights, bank runs (Companies 1.3.31, 2026-12-11)
+
+Tyler's order: "add it" for wave C, the final wave of the
+market-simulation list (wave A SPEC 31, wave B SPEC 32). All of
+it: money routed exact to the cent, uniform tax, NPC and player
+same rules, no mint. NPC citizen/company policy lives in
+ArgutusNPCs; this section is the Companies side: the core, the
+books, the API. All numbers are DESIGN DEFAULTS under
+`stock-market.wave-c.*`, none Tyler-locked. State rides the
+listing record (options and the proxy fight on the target
+listing, bank confidence/crisis on the bank company's record,
+futures contracts and commodity spot prices on a fixed futures
+book record) so local YAML and the shared codec carry it with
+the existing spine discipline; absent/malformed fields on old
+records degrade to empty books/default confidence. Degraded mode
+refuses wave C writes like other book state.
+
+- **Public API on MarketManager** (NPCs reflective-optional,
+  exact signatures, String = error or null):
+  `citizenBuyOption(UUID,UUID,boolean,int) -> String`,
+  `companyBuyOption(UUID,UUID,boolean,int) -> String`,
+  `citizenOptionValue(UUID) -> double`,
+  `citizenOpenFuture(UUID,String,boolean,int) -> String`,
+  `companyOpenFuture(UUID,String,boolean,int) -> String`,
+  `citizenFutureValue(UUID) -> double`,
+  `proxyLine(UUID) -> String`,
+  `citizenProxyVote(UUID,UUID,boolean) -> String`,
+  `bankRunLine(UUID) -> String`,
+  `citizenPanicWithdraw(UUID) -> String`,
+  `marketWaveCLine(UUID) -> String`.
+- **Options:** calls/puts on listed companies, one contract =
+  `option-shares-per-contract` shares (DESIGN DEFAULT 10), strike
+  at the close price when written, term `option-term-days`
+  closes (DESIGN DEFAULT 14). Premium is priced off volatility:
+  realised volatility is the standard deviation of per-close log
+  returns over the price history (floored/capped), and the
+  premium is notional x (base percent + volatility x factor x
+  sqrt(term/30) + |sentiment| x sentiment factor) - deterministic
+  pure math, news raises the premium either way. A writer posts
+  escrow collateral (`option-collateral-percent`, DESIGN DEFAULT
+  50% of strike notional) drawn exact before the contract can
+  sell; holder-written offers are matched oldest-first (split
+  when larger than the buy) and the underlying company
+  auto-writes the remainder from its treasury like bond
+  auto-issue, capped at `option-writer-treasury-cap-percent` of
+  treasury and the redemption floor. The buyer premium splits
+  uniform withholding at the HQ climate rate (routed HQ
+  treasury/endowment) and writer net exact; a leg that cannot
+  land routes/refunds, never burns. Expiry cash-settles intrinsic
+  exact from escrow - the writer's loss is capped at the escrow -
+  and the remainder returns to the writer; unsold offers return
+  escrow whole; writers may cancel unsold offers. Delisting is
+  blocked with open options or a live proxy fight; disband
+  cash-settles at the last close; a dead citizen's option passes
+  to their heir, else settles at the close estate step.
+- **Commodity futures:** wheat/iron/gold spot indices with base
+  prices, moving each close deterministically: mean reversion to
+  base, a wheat harvest sine cycle, war pressure (the share of
+  listed companies in debt or carrying missed/defaulted paper -
+  the realm stress the books record) lifting iron/gold/wheat,
+  and average listed sentiment; per-close move clamped, spot
+  floored at a tenth of base. Long/short contracts
+  (`future-units-per-contract` units, DESIGN DEFAULT 10) post
+  both-side margin (`future-margin-percent`, DESIGN DEFAULT 25%
+  of entry notional) into the cohort pool; hedging and
+  speculation are the same contract on the same rules. Expiry
+  cash-settles exact against spot, zero-sum from the pool:
+  losers forfeit up to their margin, winners claim pro-rata when
+  the pool is short (an unmatched directional book has no
+  counterparty to mint from - named limit), uniform tax on a
+  realised gain at the largest constituent's HQ climate rate
+  routed like the index fee, remaining margin returns exact.
+  No early close (the pool settles as a cohort). A dead
+  citizen's future passes to their heir, else its escrowed
+  margin routes to the largest constituent's HQ/endowment.
+- **Hostile takeover depth - proxy fights:** an accumulator at
+  `proxy-threshold-percent` of outstanding (DESIGN DEFAULT 15%)
+  opens a fight naming an appointee - manually through the
+  player doors, or automatically at the close when the largest
+  non-controller accumulator crosses the threshold (citizens and
+  the fund vote but never lead). Shareholders vote
+  share-weighted (weight = shares at tally; citizens included,
+  self-holding and fund excluded) over `proxy-window-closes`
+  closes (DESIGN DEFAULT 7); success needs support over
+  opposition AND `proxy-quorum-percent` of outstanding (DESIGN
+  DEFAULT 25), then transfers control through the existing
+  seams: a company raider becomes parent (merger seam) and a
+  named free appointee is installed CEO through the
+  shareholder-vote seam (golden share still vetoes), announced
+  with press/sentiment interlock. Incumbent defenses: buyback
+  through the core trade path into the self-holding, poison
+  pill through the section 23 seam, and a white knight who
+  declares, is recorded, and casts its shares oppose (further
+  accumulation through the ordinary buy path - no treasury is
+  conscripted). Cooldown between fights; announcements name
+  raider, tally and outcome.
+- **Bank runs/panics:** a confidence metric per banking company
+  (stored on its record; any company reads a confidence target,
+  a faction id reads treasury confidence - factions hold no
+  deposit ledger here, named limit). Confidence targets reserve
+  cover (liquid treasury over deposits) with sentiment, debt,
+  freeze and missed/defaulted paper (own bonds + defaulted loans
+  owed to the bank) dragging; it falls fast and rises slow per
+  close, and bad news through the sentiment seam hits it
+  immediately. Below `bank-panic-confidence-threshold` (DESIGN
+  DEFAULT 0.35) with deposits outstanding is a bank run:
+  liquidity-crisis state, the existing freeze engages, and
+  depositor withdrawals (player panic door, citizen panic API)
+  pay where liquid and queue in request order against liquidity
+  where not. After `bank-crisis-grace-closes` (DESIGN DEFAULT
+  3) the crisis resolves: a bailout from the guarantee/HQ/owner
+  faction treasury covering the full shortfall exact (routed,
+  announced, confidence restored, freeze lifted once the queue
+  is covered; faction leadership may also bail out manually),
+  or collapse - remaining assets (liquid treasury + endowment)
+  swept and distributed to depositors pro-rata exact to the
+  cent, accounts and queue closed, shortfall written down,
+  sentiment/press interlock. A disbanding bank with deposits
+  collapses the same way before other settlement legs.
+- **Surfaces:** `/company market option|future|proxy|bank` with
+  quote-and-confirm on money-moving legs, GUI tiles on the
+  market page (futures desk, wave C readout) and the company
+  page (buy call/put, write options, proxy desk, options/proxy/
+  bank readout, panic withdrawal, bailout), and wave C lines in
+  market list/info/portfolio. Announcements name amounts and
+  recipients.
+- **Limits (named):** wave C writes publish through the listing
+  merge like wave B state, not a trade pair journal -
+  simultaneous wave C writes to the same book on both servers
+  resolve by merge, not pair atomicity; futures winners are
+  capped at what the opposing side actually posted (zero-sum
+  pool, no clearinghouse mint) and there is no early futures
+  close; a citizen payout whose purse rail cannot land it
+  routes to the jurisdiction/endowment (or the Vault rail for
+  collapse distributions) rather than waiting in an intent;
+  faction banks have no deposit ledger in Companies, so
+  `bankRunLine` on a faction is a confidence readout with no
+  depositor queue; a dead citizen's bank deposits are not
+  estate-settled by wave C (they pay/queue/collapse on the
+  ordinary rails).

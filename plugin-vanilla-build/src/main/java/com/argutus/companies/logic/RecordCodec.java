@@ -478,6 +478,58 @@ public final class RecordCodec {
         });
         fu.sort(String::compareTo);
         m.put("fund-units", String.join(";", fu));
+
+        // SPEC 33 (1.3.31) wave C fields ride the shared record like
+        // every other listing field (20.3.2): options on the
+        // underlying, futures/spot on the futures book, proxy fight
+        // on the target, bank confidence on the bank's record.
+        List<String> oc = new ArrayList<>();
+        for (MarketListing.OptionContract o : l.options()) {
+            if (o.contracts() > 0) {
+                oc.add(o.id() + "=" + enc(o.writerKey()) + ":" + enc(o.buyerKey()) + ":"
+                        + (o.call() ? "1" : "0") + ":" + o.contracts() + ":"
+                        + d(o.strike()) + ":" + d(o.premium()) + ":" + d(o.escrow()) + ":"
+                        + o.termDays() + ":" + o.closesElapsed() + ":" + o.status());
+            }
+        }
+        oc.sort(String::compareTo);
+        m.put("options", String.join(";", oc));
+        List<String> fc = new ArrayList<>();
+        for (MarketListing.FutureContract f : l.futures()) {
+            if (f.contracts() > 0) {
+                fc.add(f.id() + "=" + enc(f.holderKey()) + ":" + enc(f.commodity()) + ":"
+                        + (f.longSide() ? "1" : "0") + ":" + f.contracts() + ":"
+                        + d(f.entrySpot()) + ":" + d(f.margin()) + ":"
+                        + f.termDays() + ":" + f.closesElapsed() + ":" + f.status());
+            }
+        }
+        fc.sort(String::compareTo);
+        m.put("futures", String.join(";", fc));
+        List<String> sp = new ArrayList<>();
+        l.spotPrices().forEach((k, v) -> {
+            if (v != null && v > 0) {
+                sp.add(enc(k) + "=" + d(v));
+            }
+        });
+        sp.sort(String::compareTo);
+        m.put("spot-prices", String.join(";", sp));
+        m.put("futures-closes", Long.toString(l.futuresCloses()));
+        if (l.proxyFight() != null) {
+            MarketListing.ProxyFight fight = l.proxyFight();
+            List<String> votes = new ArrayList<>();
+            fight.votes().forEach((k, v) -> votes.add(enc(k) + ":" + (Boolean.TRUE.equals(v) ? "1" : "0")));
+            votes.sort(String::compareTo);
+            m.put("proxy-fight", enc(fight.raiderKey()) + ":"
+                    + (fight.appointee() == null ? "" : fight.appointee().toString()) + ":"
+                    + fight.closesLeft() + ":" + enc(fight.whiteKnightKey()) + ":"
+                    + fight.startedAt() + ":" + String.join(",", votes));
+        } else {
+            m.put("proxy-fight", "");
+        }
+        m.put("proxy-cooldown-closes", Integer.toString(l.proxyCooldownCloses()));
+        m.put("bank-confidence", d(l.bankConfidence()));
+        m.put("crisis-closes", Integer.toString(l.crisisCloses()));
+        m.put("bank-collapsed", Boolean.toString(l.bankCollapsed()));
         stamps(m, l.revision(), l.writer());
         return m;
     }
@@ -570,6 +622,7 @@ public final class RecordCodec {
         // SPEC 32 fields: absent on pre-1.3.30 records (empty books),
         // malformed entries degrade to skipped, never sink the record.
         decodeWaveB(m, l);
+        decodeWaveC(m, l);
         l.setRevision(pl(m, "revision"));
         l.setWriter(m.get("writer"));
         return l;
@@ -785,5 +838,109 @@ public final class RecordCodec {
                 }
             }
         }
+    }
+
+    /** SPEC 33 wave C decode: every entry is independently malformed-safe. */
+    private static void decodeWaveC(Map<String, String> m, MarketListing l) {
+        String oc = m.get("options");
+        if (oc != null && !oc.isEmpty()) {
+            for (String e : oc.split(";")) {
+                try {
+                    String[] kv = e.split("=", 2);
+                    String[] f = kv[1].split(":");
+                    MarketListing.OptionContract o = new MarketListing.OptionContract();
+                    o.setId(UUID.fromString(kv[0]));
+                    o.setWriterKey(decOrEmpty(f[0]));
+                    o.setBuyerKey(decOrEmpty(f[1]));
+                    o.setCall("1".equals(f[2]));
+                    o.setContracts(Integer.parseInt(f[3]));
+                    o.setStrike(Double.parseDouble(f[4]));
+                    o.setPremium(Double.parseDouble(f[5]));
+                    o.setEscrow(Double.parseDouble(f[6]));
+                    o.setTermDays(Integer.parseInt(f[7]));
+                    o.setClosesElapsed(Integer.parseInt(f[8]));
+                    o.setStatus(f[9]);
+                    if (o.contracts() > 0 && !o.writerKey().isEmpty()) {
+                        l.options().add(o);
+                    }
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        String fc = m.get("futures");
+        if (fc != null && !fc.isEmpty()) {
+            for (String e : fc.split(";")) {
+                try {
+                    String[] kv = e.split("=", 2);
+                    String[] f = kv[1].split(":");
+                    MarketListing.FutureContract fut = new MarketListing.FutureContract();
+                    fut.setId(UUID.fromString(kv[0]));
+                    fut.setHolderKey(decOrEmpty(f[0]));
+                    fut.setCommodity(decOrEmpty(f[1]));
+                    fut.setLongSide("1".equals(f[2]));
+                    fut.setContracts(Integer.parseInt(f[3]));
+                    fut.setEntrySpot(Double.parseDouble(f[4]));
+                    fut.setMargin(Double.parseDouble(f[5]));
+                    fut.setTermDays(Integer.parseInt(f[6]));
+                    fut.setClosesElapsed(Integer.parseInt(f[7]));
+                    fut.setStatus(f[8]);
+                    if (fut.contracts() > 0 && !fut.holderKey().isEmpty()
+                            && !fut.commodity().isEmpty()) {
+                        l.futures().add(fut);
+                    }
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        String sp = m.get("spot-prices");
+        if (sp != null && !sp.isEmpty()) {
+            for (String e : sp.split(";")) {
+                try {
+                    String[] kv = e.split("=", 2);
+                    String key = dec(kv[0]);
+                    double v = Double.parseDouble(kv[1]);
+                    if (key != null && v > 0 && !Double.isNaN(v) && !Double.isInfinite(v)) {
+                        l.spotPrices().put(key, v);
+                    }
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        try {
+            l.setFuturesCloses(Long.parseLong(m.getOrDefault("futures-closes", "0")));
+        } catch (RuntimeException ignored) {
+        }
+        String pf = m.get("proxy-fight");
+        if (pf != null && !pf.isEmpty()) {
+            try {
+                String[] f = pf.split(":", 6);
+                MarketListing.ProxyFight fight = new MarketListing.ProxyFight();
+                fight.setRaiderKey(decOrEmpty(f[0]));
+                if (!f[1].isEmpty()) {
+                    fight.setAppointee(UUID.fromString(f[1]));
+                }
+                fight.setClosesLeft(Integer.parseInt(f[2]));
+                fight.setWhiteKnightKey(decOrEmpty(f[3]));
+                fight.setStartedAt(Long.parseLong(f[4]));
+                if (f.length > 5 && !f[5].isEmpty()) {
+                    for (String v : f[5].split(",")) {
+                        String[] pv = v.split(":", 2);
+                        String key = dec(pv[0]);
+                        if (key != null) {
+                            fight.votes().put(key, "1".equals(pv[1]));
+                        }
+                    }
+                }
+                if (!fight.raiderKey().isEmpty()) {
+                    l.setProxyFight(fight);
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
+        l.setProxyCooldownCloses(piSafe(m, "proxy-cooldown-closes"));
+        l.setBankConfidence(m.containsKey("bank-confidence")
+                ? pdSafe(m, "bank-confidence") : -1);
+        l.setCrisisCloses(piSafe(m, "crisis-closes"));
+        l.setBankCollapsed(Boolean.parseBoolean(m.getOrDefault("bank-collapsed", "false")));
     }
 }

@@ -3,6 +3,7 @@ package com.argutus.companies;
 import com.argutus.companies.hook.CompanyEvents;
 import com.argutus.companies.hook.FactionsHook;
 import com.argutus.companies.hook.FaithHook;
+import com.argutus.companies.hook.NpcsHook;
 import com.argutus.companies.logic.BankMath;
 import com.argutus.companies.logic.DonationMath;
 import com.argutus.companies.model.Company;
@@ -40,6 +41,17 @@ public final class BankManager {
     private final CompanyManager manager;
     private final BankStore store;
     private final FaithHook faith;
+    /** Citizen purse rail (SPEC 33): set by the plugin on enable, shared with the market. */
+    private NpcsHook npcs;
+
+    public void setNpcsHook(NpcsHook npcs) {
+        this.npcs = npcs;
+    }
+
+    /** True when this id is a living ArgutusNPCs citizen (purse rail), not a player-as-citizen. */
+    private boolean purseCitizen(UUID id) {
+        return npcs != null && npcs.available() && npcs.citizenReceivable(id);
+    }
 
     private final Map<UUID, Loan> loans = new HashMap<>();
     private final Map<UUID, LoanApplication> applications = new HashMap<>();
@@ -127,7 +139,8 @@ public final class BankManager {
 
     private double balanceOf(Loan.PartyType type, UUID id) {
         return switch (type) {
-            case PLAYER, CITIZEN -> manager.balance(id);
+            case PLAYER -> manager.balance(id);
+            case CITIZEN -> purseCitizen(id) ? npcs.citizenPurseBalance(id) : manager.balance(id);
             case COMPANY -> {
                 Company co = manager.shared() != null ? manager.freshCompany(id) : manager.byId(id);
                 yield co == null ? 0 : co.treasury();
@@ -141,7 +154,9 @@ public final class BankManager {
             return true;
         }
         return switch (type) {
-            case PLAYER, CITIZEN -> manager.withdraw(id, amount);
+            case PLAYER -> manager.withdraw(id, amount);
+            case CITIZEN -> purseCitizen(id)
+                    ? npcs.citizenPurseWithdraw(id, amount) : manager.withdraw(id, amount);
             case COMPANY -> {
                 // With the spine on, a company leg is a rule-3 delta
                 // on the shared record through the treasury seam -
@@ -162,7 +177,15 @@ public final class BankManager {
             return;
         }
         switch (type) {
-            case PLAYER, CITIZEN -> manager.deposit(id, amount);
+            case PLAYER -> manager.deposit(id, amount);
+            case CITIZEN -> {
+                // SPEC 33: a real citizen is paid on the purse rail;
+                // a refused purse falls back to the Vault account so
+                // a freeze-queue payout never burns.
+                if (!purseCitizen(id) || !npcs.citizenPurseDeposit(id, amount)) {
+                    manager.deposit(id, amount);
+                }
+            }
             case COMPANY -> {
                 if (manager.shared() != null) {
                     manager.companyTreasuryDeposit(id, amount);
@@ -875,6 +898,89 @@ public final class BankManager {
         save();
         manager.save();
         return null;
+    }
+
+
+    // ---------- SPEC 33 bank-run seams (market-sim wave C) ----------
+    // Confidence/crisis state lives on the bank's market record
+    // (MarketManager); the deposit ledger and freeze queue live
+    // here. These seams are the only doors wave C uses.
+
+    /** Every deposit account one owner holds, across all banks. */
+    public List<DepositAccount> depositsOfOwner(Loan.PartyType type, UUID ownerId) {
+        List<DepositAccount> out = new ArrayList<>();
+        for (DepositAccount d : deposits.values()) {
+            if (d.ownerType() == type && d.ownerId().equals(ownerId) && d.balance() > 0) {
+                out.add(d);
+            }
+        }
+        return out;
+    }
+
+    /** Total queued (unpaid) withdrawal requests against one bank. */
+    public double queuedWithdrawals(UUID bankId) {
+        double total = 0;
+        for (BankStore.WithdrawalRequest q : store.freezeQueue()) {
+            if (q.bankCompanyId().equals(bankId)) {
+                total += Math.max(0, q.amount());
+            }
+        }
+        return total;
+    }
+
+    /**
+     * Queue a panic withdrawal of an account's whole balance (or a
+     * part) against a frozen/illiquid bank, in request order like
+     * every freeze-queue entry (18.7). The balance stays on the
+     * account until the queue pays it - queuing moves no money and
+     * a duplicate queue for the same account is refused by capping
+     * the queued total at the balance. Returns the amount queued.
+     */
+    public double queuePanicWithdrawal(DepositAccount acc, double amount) {
+        if (acc == null || amount <= 0 || acc.balance() <= 0) {
+            return 0;
+        }
+        double already = 0;
+        for (BankStore.WithdrawalRequest q : store.freezeQueue()) {
+            if (q.bankCompanyId().equals(acc.bankCompanyId())
+                    && q.ownerType() == acc.ownerType() && q.ownerId().equals(acc.ownerId())) {
+                already += Math.max(0, q.amount());
+            }
+        }
+        double queue = Math.min(amount, Math.max(0, acc.balance() - already));
+        queue = Math.round(queue * 100.0) / 100.0;
+        if (queue <= 0) {
+            return 0;
+        }
+        store.freezeQueue().add(new BankStore.WithdrawalRequest(acc.bankCompanyId(),
+                acc.ownerType(), acc.ownerId(), acc.ownerName(), queue,
+                System.currentTimeMillis()));
+        save();
+        return queue;
+    }
+
+    /**
+     * Collapse bookkeeping (SPEC 33): every deposit account at the
+     * bank is closed and its queue entries dropped - the caller
+     * (MarketManager) has already distributed the remaining assets
+     * pro-rata exact, so nothing here moves money.
+     */
+    public void closeAllDeposits(UUID bankId) {
+        deposits.values().removeIf(d -> d.bankCompanyId().equals(bankId));
+        store.freezeQueue().removeIf(q -> q.bankCompanyId().equals(bankId));
+        save();
+    }
+
+    /** Open loan defaults where this company is the creditor (bad-news input to confidence). */
+    public int creditorDefaults(UUID bankId) {
+        int n = 0;
+        for (Loan l : loans.values()) {
+            if (l.creditorType() == Loan.PartyType.COMPANY && l.creditorId().equals(bankId)
+                    && l.state() == Loan.State.DEFAULTED) {
+                n++;
+            }
+        }
+        return n;
     }
 
     public String setDepositRate(Player actor, Company bank, double ratePerDay) {

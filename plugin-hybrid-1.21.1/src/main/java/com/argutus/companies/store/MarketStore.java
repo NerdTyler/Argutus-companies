@@ -238,6 +238,98 @@ public final class MarketStore {
                         }
                     }
                 }
+
+                // SPEC 33 (1.3.31) wave C books; absent = empty/default (old records degrade).
+                ConfigurationSection opts = c.getConfigurationSection("options");
+                if (opts != null) {
+                    for (String ok : opts.getKeys(false)) {
+                        ConfigurationSection os = opts.getConfigurationSection(ok);
+                        if (os == null) {
+                            continue;
+                        }
+                        try {
+                            MarketListing.OptionContract o = new MarketListing.OptionContract();
+                            o.setId(UUID.fromString(ok));
+                            o.setWriterKey(os.getString("writer", ""));
+                            o.setBuyerKey(os.getString("buyer", ""));
+                            o.setCall(os.getBoolean("call", true));
+                            o.setContracts(os.getInt("contracts", 0));
+                            o.setStrike(os.getDouble("strike", 0));
+                            o.setPremium(os.getDouble("premium", 0));
+                            o.setEscrow(os.getDouble("escrow", 0));
+                            o.setTermDays(os.getInt("term-days", 0));
+                            o.setClosesElapsed(os.getInt("closes-elapsed", 0));
+                            o.setStatus(os.getString("status", MarketListing.OptionContract.OFFER));
+                            if (o.contracts() > 0 && !o.writerKey().isEmpty()) {
+                                l.options().add(o);
+                            }
+                        } catch (IllegalArgumentException ignored) {
+                        }
+                    }
+                }
+                ConfigurationSection futs = c.getConfigurationSection("futures");
+                if (futs != null) {
+                    for (String fk : futs.getKeys(false)) {
+                        ConfigurationSection fs = futs.getConfigurationSection(fk);
+                        if (fs == null) {
+                            continue;
+                        }
+                        try {
+                            MarketListing.FutureContract f = new MarketListing.FutureContract();
+                            f.setId(UUID.fromString(fk));
+                            f.setHolderKey(fs.getString("holder", ""));
+                            f.setCommodity(fs.getString("commodity", ""));
+                            f.setLongSide(fs.getBoolean("long", true));
+                            f.setContracts(fs.getInt("contracts", 0));
+                            f.setEntrySpot(fs.getDouble("entry-spot", 0));
+                            f.setMargin(fs.getDouble("margin", 0));
+                            f.setTermDays(fs.getInt("term-days", 0));
+                            f.setClosesElapsed(fs.getInt("closes-elapsed", 0));
+                            f.setStatus(fs.getString("status", MarketListing.FutureContract.OPEN));
+                            if (f.contracts() > 0 && !f.holderKey().isEmpty()
+                                    && !f.commodity().isEmpty()) {
+                                l.futures().add(f);
+                            }
+                        } catch (IllegalArgumentException ignored) {
+                        }
+                    }
+                }
+                ConfigurationSection spot = c.getConfigurationSection("spot-prices");
+                if (spot != null) {
+                    for (String k : spot.getKeys(false)) {
+                        double v = spot.getDouble(k, 0);
+                        if (v > 0) {
+                            l.spotPrices().put(k, v);
+                        }
+                    }
+                }
+                l.setFuturesCloses(c.getLong("futures-closes", 0));
+                ConfigurationSection pf = c.getConfigurationSection("proxy-fight");
+                if (pf != null && !pf.getString("raider", "").isEmpty()) {
+                    MarketListing.ProxyFight fight = new MarketListing.ProxyFight();
+                    fight.setRaiderKey(pf.getString("raider", ""));
+                    String appointee = pf.getString("appointee", "");
+                    if (!appointee.isEmpty()) {
+                        try {
+                            fight.setAppointee(UUID.fromString(appointee));
+                        } catch (IllegalArgumentException ignored) {
+                        }
+                    }
+                    fight.setClosesLeft(pf.getInt("closes-left", 0));
+                    fight.setWhiteKnightKey(pf.getString("white-knight", ""));
+                    fight.setStartedAt(pf.getLong("started-at", 0));
+                    ConfigurationSection votes = pf.getConfigurationSection("votes");
+                    if (votes != null) {
+                        for (String hk : votes.getKeys(false)) {
+                            fight.votes().put(hk, votes.getBoolean(hk, false));
+                        }
+                    }
+                    l.setProxyFight(fight);
+                }
+                l.setProxyCooldownCloses(c.getInt("proxy-cooldown-closes", 0));
+                l.setBankConfidence(c.getDouble("bank-confidence", -1));
+                l.setCrisisCloses(c.getInt("crisis-closes", 0));
+                l.setBankCollapsed(c.getBoolean("bank-collapsed", false));
                 ConfigurationSection cs = c.getConfigurationSection("control-since");
                 if (cs != null) {
                     for (String hk : cs.getKeys(false)) {
@@ -333,6 +425,53 @@ public final class MarketStore {
             for (Map.Entry<String, Double> e : l.fundUnits().entrySet()) {
                 yml.set(p + "fund-units." + e.getKey(), e.getValue());
             }
+
+            // SPEC 33 wave C books.
+            for (MarketListing.OptionContract o : l.options()) {
+                String op = p + "options." + o.id() + ".";
+                yml.set(op + "writer", o.writerKey());
+                yml.set(op + "buyer", o.buyerKey());
+                yml.set(op + "call", o.call());
+                yml.set(op + "contracts", o.contracts());
+                yml.set(op + "strike", o.strike());
+                yml.set(op + "premium", o.premium());
+                yml.set(op + "escrow", o.escrow());
+                yml.set(op + "term-days", o.termDays());
+                yml.set(op + "closes-elapsed", o.closesElapsed());
+                yml.set(op + "status", o.status());
+            }
+            for (MarketListing.FutureContract f : l.futures()) {
+                String fp = p + "futures." + f.id() + ".";
+                yml.set(fp + "holder", f.holderKey());
+                yml.set(fp + "commodity", f.commodity());
+                yml.set(fp + "long", f.longSide());
+                yml.set(fp + "contracts", f.contracts());
+                yml.set(fp + "entry-spot", f.entrySpot());
+                yml.set(fp + "margin", f.margin());
+                yml.set(fp + "term-days", f.termDays());
+                yml.set(fp + "closes-elapsed", f.closesElapsed());
+                yml.set(fp + "status", f.status());
+            }
+            for (Map.Entry<String, Double> e : l.spotPrices().entrySet()) {
+                yml.set(p + "spot-prices." + e.getKey(), e.getValue());
+            }
+            yml.set(p + "futures-closes", l.futuresCloses());
+            if (l.proxyFight() != null) {
+                String pp = p + "proxy-fight.";
+                yml.set(pp + "raider", l.proxyFight().raiderKey());
+                yml.set(pp + "appointee", l.proxyFight().appointee() == null
+                        ? "" : l.proxyFight().appointee().toString());
+                yml.set(pp + "closes-left", l.proxyFight().closesLeft());
+                yml.set(pp + "white-knight", l.proxyFight().whiteKnightKey());
+                yml.set(pp + "started-at", l.proxyFight().startedAt());
+                for (Map.Entry<String, Boolean> e : l.proxyFight().votes().entrySet()) {
+                    yml.set(pp + "votes." + e.getKey(), e.getValue());
+                }
+            }
+            yml.set(p + "proxy-cooldown-closes", l.proxyCooldownCloses());
+            yml.set(p + "bank-confidence", l.bankConfidence());
+            yml.set(p + "crisis-closes", l.crisisCloses());
+            yml.set(p + "bank-collapsed", l.bankCollapsed());
         }
         try {
             saveAtomic(file, yml);

@@ -363,6 +363,16 @@ public final class Menus implements Listener {
         inv.setItem(47, item(Material.PAPER, "&eMarket wave B",
                 List.of(market().marketWaveBLine(),
                         "Text: /company market short|cover|margin|bond|index"), null));
+        // SPEC 33 tiles: commodity futures + wave C readout, the
+        // GUI twin of /company market future|option|proxy|bank.
+        inv.setItem(51, item(Material.WHEAT, "&eCommodity futures",
+                List.of(market().futuresLine(),
+                        market().futurePositionLine(marketHolder(player, holder)),
+                        "Text: /company market future long|short <wheat|iron|gold> <contracts>"), "mk-future"));
+        inv.setItem(52, item(Material.PAPER, "&eMarket wave C",
+                List.of(market().futuresLine(),
+                        "Options/proxy/bank-run desks live on each company page",
+                        "Text: /company market option|future|proxy|bank"), null));
         footer(holder, inv, "open:hub");
         player.openInventory(inv);
     }
@@ -512,6 +522,28 @@ public final class Menus implements Listener {
                             market().marginLine(mh, co),
                             market().bondOffersLine(co.id()),
                             "Text: /company market margin|bond " + manager().displayNameOf(co)), null));
+            // SPEC 33 tiles: options, proxy fight, bank run - GUI
+            // twins of /company market option|proxy|bank.
+            inv.setItem(45, item(Material.LIME_DYE, "&aBuy call options",
+                    List.of(market().optionQuoteLine(co, true, 1)), "mk-optcall"));
+            inv.setItem(46, item(Material.RED_DYE, "&cBuy put options",
+                    List.of(market().optionQuoteLine(co, false, 1)), "mk-optput"));
+            inv.setItem(47, item(Material.FEATHER, "&eWrite options",
+                    List.of("Post escrow, earn the premium at sale",
+                            market().optionLine(mh, co)), "mk-optwrite"));
+            inv.setItem(48, item(Material.NETHERITE_SWORD, "&eProxy fight",
+                    List.of(market().proxyLine(co.id()),
+                            "Vote, start, white-knight, pill or buyback"), "mk-proxy"));
+            inv.setItem(50, item(Material.ENDER_EYE, "&eOptions, proxy & bank",
+                    List.of(market().optionLine(mh, co),
+                            market().proxyLine(co.id()),
+                            market().bankRunLine(co.id())), null));
+            inv.setItem(51, item(Material.BELL, "&cPanic withdrawal",
+                    List.of(market().bankRunLine(co.id()),
+                            "Withdraw all your deposits; queued where frozen"), "mk-bankpanic"));
+            inv.setItem(52, item(Material.GOLD_BLOCK, "&eBail out this bank",
+                    List.of("Faction leadership: faction treasury covers the shortfall",
+                            market().bankRunLine(co.id())), "mk-bankbailout"));
         } else {
             // Bonds do not need a listing: an unlisted issuer's page
             // still carries the bond desk.
@@ -522,6 +554,16 @@ public final class Menus implements Listener {
             inv.setItem(22, item(Material.ENDER_EYE, "&eBonds",
                     List.of(market().bondOffersLine(co.id()),
                             "Text: /company market bond info " + manager().displayNameOf(co)), null));
+            // SPEC 33: bank-run desk does not need a listing either.
+            inv.setItem(24, item(Material.BELL, "&cPanic withdrawal",
+                    List.of(market().bankRunLine(co.id()),
+                            "Withdraw all your deposits; queued where frozen"), "mk-bankpanic"));
+            inv.setItem(26, item(Material.GOLD_BLOCK, "&eBail out this bank",
+                    List.of("Faction leadership: faction treasury covers the shortfall",
+                            market().bankRunLine(co.id())), "mk-bankbailout"));
+            inv.setItem(28, item(Material.ENDER_EYE, "&eBank confidence",
+                    List.of(market().bankRunLine(co.id()),
+                            "Text: /company market bank info " + manager().displayNameOf(co)), null));
         }
         Company ownCo = own(player);
         if (ownCo != null && ownCo.id().equals(co.id()) && co.roleOf(player.getUniqueId()) == Role.CEO) {
@@ -2799,6 +2841,187 @@ public final class Menus implements Listener {
                                 result(player, error, backTo);
                             }, backTo);
                 });
+            }
+            case "mk-optcall", "mk-optput" -> {
+                boolean call = cmd.equals("mk-optcall");
+                if (co == null) {
+                    return;
+                }
+                MarketMath.Holder mh = marketHolder(player, holder);
+                MenuHolder backTo = new MenuHolder("market-company");
+                backTo.companyId = co.id();
+                backTo.purpose = holder.purpose;
+                promptShares(player, "How many " + (call ? "call" : "put") + " contracts on "
+                        + manager().displayNameOf(co) + " to buy (as "
+                        + market().holderName(mh) + ")? Type a whole number.", backTo, contracts -> {
+                    List<String> lines = new ArrayList<>();
+                    lines.add(market().optionQuoteLine(co, call, contracts));
+                    lines.add("Premium splits writer net / uniform HQ tax; expiry pays intrinsic from escrow.");
+                    confirm(player, "Confirm option purchase", lines, () -> {
+                        String auth = market().authorizeHolder(player, mh);
+                        String error = auth != null ? auth
+                                : market().buyOption(mh, co, call, contracts);
+                        result(player, error, backTo);
+                    }, backTo);
+                });
+            }
+            case "mk-optwrite" -> {
+                if (co == null) {
+                    return;
+                }
+                MarketMath.Holder mh = marketHolder(player, holder);
+                MenuHolder backTo = new MenuHolder("market-company");
+                backTo.companyId = co.id();
+                backTo.purpose = holder.purpose;
+                askReturn(player, "Write options on " + manager().displayNameOf(co)
+                        + " as " + market().holderName(mh)
+                        + " - type: call|put <contracts> (escrow is drawn now).", backTo, text -> {
+                    String[] parts = text.trim().toLowerCase().split("\\s+");
+                    if (parts.length != 2 || (!parts[0].equals("call") && !parts[0].equals("put"))) {
+                        manager().msg(player, "&cType: call|put <contracts>");
+                        open(player, backTo);
+                        return;
+                    }
+                    int contracts;
+                    try {
+                        contracts = Integer.parseInt(parts[1]);
+                    } catch (NumberFormatException e) {
+                        manager().msg(player, "&cContract count must be a whole number.");
+                        open(player, backTo);
+                        return;
+                    }
+                    boolean call = parts[0].equals("call");
+                    List<String> lines = new ArrayList<>();
+                    lines.add(market().optionQuoteLine(co, call, contracts));
+                    lines.add("Your escrow is drawn now; premium is priced at sale; unsold escrow returns at expiry.");
+                    confirm(player, "Confirm option writing", lines, () -> {
+                        String auth = market().authorizeHolder(player, mh);
+                        String error = auth != null ? auth
+                                : market().writeOption(mh, co, call, contracts);
+                        result(player, error, backTo);
+                    }, backTo);
+                });
+            }
+            case "mk-future" -> {
+                MarketMath.Holder mh = marketHolder(player, holder);
+                MenuHolder backTo = new MenuHolder("market");
+                backTo.purpose = holder.purpose;
+                askReturn(player, market().futuresLine() + " Type: long|short <wheat|iron|gold> <contracts> (as "
+                        + market().holderName(mh) + ").", backTo, text -> {
+                    String[] parts = text.trim().toLowerCase().split("\\s+");
+                    if (parts.length != 3 || (!parts[0].equals("long") && !parts[0].equals("short"))) {
+                        manager().msg(player, "&cType: long|short <wheat|iron|gold> <contracts>");
+                        open(player, backTo);
+                        return;
+                    }
+                    int contracts;
+                    try {
+                        contracts = Integer.parseInt(parts[2]);
+                    } catch (NumberFormatException e) {
+                        manager().msg(player, "&cContract count must be a whole number.");
+                        open(player, backTo);
+                        return;
+                    }
+                    boolean longSide = parts[0].equals("long");
+                    String commodity = parts[1];
+                    List<String> lines = new ArrayList<>();
+                    lines.add(market().futuresLine());
+                    lines.add("Open " + parts[0] + " " + contracts + " " + commodity
+                            + " contract(s); margin escrowed, expiry cash-settles zero-sum.");
+                    lines.add(market().futurePositionLine(mh));
+                    confirm(player, "Confirm futures contract", lines, () -> {
+                        String auth = market().authorizeHolder(player, mh);
+                        String error = auth != null ? auth
+                                : market().openFuture(mh, commodity, longSide, contracts);
+                        result(player, error, backTo);
+                    }, backTo);
+                });
+            }
+            case "mk-proxy" -> {
+                if (co == null) {
+                    return;
+                }
+                MarketMath.Holder mh = marketHolder(player, holder);
+                MenuHolder backTo = new MenuHolder("market-company");
+                backTo.companyId = co.id();
+                backTo.purpose = holder.purpose;
+                askReturn(player, market().proxyLine(co.id())
+                        + " Type: support | oppose | start | knight | pill | buyback <shares> (as "
+                        + market().holderName(mh) + ").", backTo, text -> {
+                    String[] parts = text.trim().toLowerCase().split("\\s+");
+                    String verb = parts.length == 0 ? "" : parts[0];
+                    List<String> lines = new ArrayList<>();
+                    lines.add(market().proxyLine(co.id()));
+                    lines.add("Action: " + text.trim() + " as " + market().holderName(mh));
+                    confirm(player, "Confirm proxy action", lines, () -> {
+                        String auth = market().authorizeHolder(player, mh);
+                        String error;
+                        if (auth != null) {
+                            error = auth;
+                        } else {
+                            error = switch (verb) {
+                                case "support" -> market().proxyVote(mh, co, true);
+                                case "oppose" -> market().proxyVote(mh, co, false);
+                                case "start" -> market().startProxyFight(mh, co, null);
+                                case "knight" -> market().proxyWhiteKnight(mh, co);
+                                case "pill" -> co.roleOf(player.getUniqueId()) == Role.CEO
+                                        ? market().proxyDefensePill(co)
+                                        : "Only the incumbent CEO fires the poison pill.";
+                                case "buyback" -> {
+                                    if (co.roleOf(player.getUniqueId()) != Role.CEO) {
+                                        yield "Only the incumbent CEO orders a proxy-defense buyback.";
+                                    }
+                                    int shares = 0;
+                                    try {
+                                        shares = parts.length > 1 ? Integer.parseInt(parts[1]) : 0;
+                                    } catch (NumberFormatException ignored) {
+                                    }
+                                    yield shares > 0 ? market().proxyDefenseBuyback(co, shares)
+                                            : "Type: buyback <shares>";
+                                }
+                                default -> "Type: support | oppose | start | knight | pill | buyback <shares>";
+                            };
+                        }
+                        result(player, error, backTo);
+                    }, backTo);
+                });
+            }
+            case "mk-bankpanic" -> {
+                MenuHolder backTo = new MenuHolder("market-company");
+                if (co != null) {
+                    backTo.companyId = co.id();
+                }
+                backTo.purpose = holder.purpose;
+                List<String> lines = new ArrayList<>();
+                if (co != null) {
+                    lines.add(market().bankRunLine(co.id()));
+                }
+                lines.add("Withdraw ALL your deposits everywhere: paid where liquid, queued where frozen.");
+                confirm(player, "Confirm panic withdrawal", lines, () -> {
+                    String error = market().panicWithdraw(
+                            com.argutus.companies.model.Loan.PartyType.PLAYER,
+                            player.getUniqueId());
+                    result(player, error, backTo);
+                }, backTo);
+            }
+            case "mk-bankbailout" -> {
+                if (co == null) {
+                    return;
+                }
+                MenuHolder backTo = new MenuHolder("market-company");
+                backTo.companyId = co.id();
+                backTo.purpose = holder.purpose;
+                List<String> lines = new ArrayList<>();
+                lines.add(market().bankRunLine(co.id()));
+                lines.add("Your faction treasury covers the full liquidity shortfall (leadership only).");
+                confirm(player, "Confirm bank bailout", lines, () -> {
+                    var faction = manager().factions() == null ? null
+                            : manager().factions().factionOf(player.getUniqueId());
+                    String error = faction == null || faction.rankLevelOfCaller() < 2
+                            ? "Only faction leadership (Officer+) order a bailout."
+                            : market().bailoutBank(faction.id(), co);
+                    result(player, error, backTo);
+                }, backTo);
             }
             case "mk-list" -> {
                 if (co != null) {

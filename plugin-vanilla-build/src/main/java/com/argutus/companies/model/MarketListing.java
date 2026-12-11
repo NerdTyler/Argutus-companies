@@ -225,6 +225,171 @@ public final class MarketListing {
         }
     }
 
+
+    // SPEC 33 (1.3.31) market-sim wave C state. Options live on the
+    // UNDERLYING listing (writer escrow ledger-held there); futures
+    // contracts + commodity spot prices live on the futures book
+    // record; a proxy fight lives on the target listing; bank
+    // confidence/crisis live on the bank company's record (listed
+    // or not). All ride this record so local YAML + the shared
+    // codec carry them with the existing spine discipline.
+    /** Option contracts written on THIS listing (offers + bought). */
+    private final List<OptionContract> options = new ArrayList<>();
+    /** Futures book only: open commodity futures contracts. */
+    private final List<FutureContract> futures = new ArrayList<>();
+    /** Futures book only: commodity -> spot index price. */
+    private final Map<String, Double> spotPrices = new HashMap<>();
+    /** Futures book only: closes elapsed (harvest cycle phase). */
+    private long futuresCloses;
+    /** Live proxy fight on THIS listing, or null. */
+    private ProxyFight proxyFight;
+    /** Closes before another proxy fight may open on this listing. */
+    private int proxyCooldownCloses;
+    /** Bank confidence in [0,1]; -1 = never measured (reads the default). */
+    private double bankConfidence = -1;
+    /** Consecutive closes spent in liquidity crisis (panic). */
+    private int crisisCloses;
+    /** True once a collapse has distributed the remaining assets. */
+    private boolean bankCollapsed;
+
+    /** One option: writer escrow posted at writing, premium at sale, cash-settled at expiry. */
+    public static final class OptionContract {
+        public static final String OFFER = "OFFER";
+        public static final String OPEN = "OPEN";
+        public static final String SETTLED = "SETTLED";
+        private UUID id = UUID.randomUUID();
+        private String writerKey = "";
+        private String buyerKey = "";
+        private boolean call = true;
+        private int contracts;
+        private double strike;
+        private double premium;
+        private double escrow;
+        private int termDays;
+        private int closesElapsed;
+        private String status = OFFER;
+
+        public UUID id() { return id; }
+        public void setId(UUID v) { if (v != null) this.id = v; }
+        public String writerKey() { return writerKey == null ? "" : writerKey; }
+        public void setWriterKey(String v) { this.writerKey = v == null ? "" : v; }
+        public String buyerKey() { return buyerKey == null ? "" : buyerKey; }
+        public void setBuyerKey(String v) { this.buyerKey = v == null ? "" : v; }
+        public boolean call() { return call; }
+        public void setCall(boolean v) { this.call = v; }
+        public int contracts() { return Math.max(0, contracts); }
+        public void setContracts(int v) { this.contracts = Math.max(0, v); }
+        public double strike() { return clean(strike); }
+        public void setStrike(double v) { this.strike = clean(v); }
+        public double premium() { return clean(premium); }
+        public void setPremium(double v) { this.premium = clean(v); }
+        public double escrow() { return clean(escrow); }
+        public void setEscrow(double v) { this.escrow = clean(v); }
+        public int termDays() { return Math.max(0, termDays); }
+        public void setTermDays(int v) { this.termDays = Math.max(0, v); }
+        public int closesElapsed() { return Math.max(0, closesElapsed); }
+        public void setClosesElapsed(int v) { this.closesElapsed = Math.max(0, v); }
+        public int closesLeft() { return Math.max(0, termDays() - closesElapsed()); }
+        public String status() { return status == null ? OFFER : status; }
+        public void setStatus(String v) {
+            this.status = (OFFER.equals(v) || OPEN.equals(v) || SETTLED.equals(v)) ? v : OFFER;
+        }
+        public boolean live() { return OFFER.equals(status()) || OPEN.equals(status()); }
+        private static double clean(double v) {
+            return Double.isNaN(v) || Double.isInfinite(v) ? 0 : Math.max(0, v);
+        }
+        public OptionContract copy() {
+            OptionContract c = new OptionContract();
+            c.id = id; c.writerKey = writerKey; c.buyerKey = buyerKey; c.call = call;
+            c.contracts = contracts; c.strike = strike; c.premium = premium;
+            c.escrow = escrow; c.termDays = termDays; c.closesElapsed = closesElapsed;
+            c.status = status;
+            return c;
+        }
+    }
+
+    /** One futures contract: margin escrowed in the cohort pool, cash-settled at expiry. */
+    public static final class FutureContract {
+        public static final String OPEN = "OPEN";
+        public static final String SETTLED = "SETTLED";
+        private UUID id = UUID.randomUUID();
+        private String holderKey = "";
+        private String commodity = "";
+        private boolean longSide = true;
+        private int contracts;
+        private double entrySpot;
+        private double margin;
+        private int termDays;
+        private int closesElapsed;
+        private String status = OPEN;
+
+        public UUID id() { return id; }
+        public void setId(UUID v) { if (v != null) this.id = v; }
+        public String holderKey() { return holderKey == null ? "" : holderKey; }
+        public void setHolderKey(String v) { this.holderKey = v == null ? "" : v; }
+        public String commodity() { return commodity == null ? "" : commodity; }
+        public void setCommodity(String v) { this.commodity = v == null ? "" : v; }
+        public boolean longSide() { return longSide; }
+        public void setLongSide(boolean v) { this.longSide = v; }
+        public int contracts() { return Math.max(0, contracts); }
+        public void setContracts(int v) { this.contracts = Math.max(0, v); }
+        public double entrySpot() { return clean(entrySpot); }
+        public void setEntrySpot(double v) { this.entrySpot = clean(v); }
+        public double margin() { return clean(margin); }
+        public void setMargin(double v) { this.margin = clean(v); }
+        public int termDays() { return Math.max(0, termDays); }
+        public void setTermDays(int v) { this.termDays = Math.max(0, v); }
+        public int closesElapsed() { return Math.max(0, closesElapsed); }
+        public void setClosesElapsed(int v) { this.closesElapsed = Math.max(0, v); }
+        public int closesLeft() { return Math.max(0, termDays() - closesElapsed()); }
+        public String status() { return status == null ? OPEN : status; }
+        public void setStatus(String v) {
+            this.status = (OPEN.equals(v) || SETTLED.equals(v)) ? v : OPEN;
+        }
+        public boolean live() { return OPEN.equals(status()); }
+        private static double clean(double v) {
+            return Double.isNaN(v) || Double.isInfinite(v) ? 0 : Math.max(0, v);
+        }
+        public FutureContract copy() {
+            FutureContract c = new FutureContract();
+            c.id = id; c.holderKey = holderKey; c.commodity = commodity;
+            c.longSide = longSide; c.contracts = contracts; c.entrySpot = entrySpot;
+            c.margin = margin; c.termDays = termDays; c.closesElapsed = closesElapsed;
+            c.status = status;
+            return c;
+        }
+    }
+
+    /** A live proxy fight: raider, named appointee, share-weighted votes. */
+    public static final class ProxyFight {
+        private String raiderKey = "";
+        private UUID appointee;
+        private int closesLeft;
+        private String whiteKnightKey = "";
+        private long startedAt;
+        /** holder key -> support (true) / oppose (false); weight is shares at tally. */
+        private final Map<String, Boolean> votes = new HashMap<>();
+
+        public String raiderKey() { return raiderKey == null ? "" : raiderKey; }
+        public void setRaiderKey(String v) { this.raiderKey = v == null ? "" : v; }
+        public UUID appointee() { return appointee; }
+        public void setAppointee(UUID v) { this.appointee = v; }
+        public int closesLeft() { return Math.max(0, closesLeft); }
+        public void setClosesLeft(int v) { this.closesLeft = Math.max(0, v); }
+        public String whiteKnightKey() { return whiteKnightKey == null ? "" : whiteKnightKey; }
+        public void setWhiteKnightKey(String v) { this.whiteKnightKey = v == null ? "" : v; }
+        public long startedAt() { return startedAt; }
+        public void setStartedAt(long v) { this.startedAt = Math.max(0, v); }
+        public Map<String, Boolean> votes() { return votes; }
+        public ProxyFight copy() {
+            ProxyFight c = new ProxyFight();
+            c.raiderKey = raiderKey; c.appointee = appointee; c.closesLeft = closesLeft;
+            c.whiteKnightKey = whiteKnightKey; c.startedAt = startedAt;
+            c.votes.putAll(votes);
+            return c;
+        }
+    }
+
     // Cross-server spine (SPEC section 20.3.2): stamps carried by the
     // SHARED listing record only; inert when cross-server is disabled.
     private long revision;
@@ -594,6 +759,18 @@ public final class MarketListing {
         this.fundCash = src.fundCash;
         this.fundUnits.clear();
         this.fundUnits.putAll(src.fundUnits);
+        this.options.clear();
+        src.options.forEach(o -> this.options.add(o.copy()));
+        this.futures.clear();
+        src.futures.forEach(f -> this.futures.add(f.copy()));
+        this.spotPrices.clear();
+        this.spotPrices.putAll(src.spotPrices);
+        this.futuresCloses = src.futuresCloses;
+        this.proxyFight = src.proxyFight == null ? null : src.proxyFight.copy();
+        this.proxyCooldownCloses = src.proxyCooldownCloses;
+        this.bankConfidence = src.bankConfidence;
+        this.crisisCloses = src.crisisCloses;
+        this.bankCollapsed = src.bankCollapsed;
         this.revision = src.revision;
         this.writer = src.writer;
         this.citizenHome.clear();
@@ -661,6 +838,31 @@ public final class MarketListing {
         }
         return total;
     }
+
+    // ---------- SPEC 33 market-sim wave C ----------
+
+    public List<OptionContract> options() { return options; }
+    public List<FutureContract> futures() { return futures; }
+    public Map<String, Double> spotPrices() { return spotPrices; }
+    public long futuresCloses() { return Math.max(0, futuresCloses); }
+    public void setFuturesCloses(long v) { this.futuresCloses = Math.max(0, v); }
+    public ProxyFight proxyFight() { return proxyFight; }
+    public void setProxyFight(ProxyFight v) { this.proxyFight = v; }
+    public int proxyCooldownCloses() { return Math.max(0, proxyCooldownCloses); }
+    public void setProxyCooldownCloses(int v) { this.proxyCooldownCloses = Math.max(0, v); }
+    /** Stored confidence, or -1 when never measured. */
+    public double bankConfidence() {
+        return Double.isNaN(bankConfidence) || Double.isInfinite(bankConfidence)
+                ? -1 : Math.max(-1, Math.min(1, bankConfidence));
+    }
+    public void setBankConfidence(double v) {
+        this.bankConfidence = Double.isNaN(v) || Double.isInfinite(v)
+                ? -1 : Math.max(-1, Math.min(1, v));
+    }
+    public int crisisCloses() { return Math.max(0, crisisCloses); }
+    public void setCrisisCloses(int v) { this.crisisCloses = Math.max(0, v); }
+    public boolean bankCollapsed() { return bankCollapsed; }
+    public void setBankCollapsed(boolean v) { this.bankCollapsed = v; }
 
     // ---------- cross-server spine stamps (section 20.3.2) ----------
 

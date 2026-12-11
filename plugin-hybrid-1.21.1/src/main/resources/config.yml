@@ -293,6 +293,41 @@ stock-market:
     index-management-fee-percent: 0.5       # fee on unit buy/redeem, routed to the largest constituent's HQ/endowment
     index-cash-reserve-percent: 5           # target cash-reserve leg, % of NAV; excess buys constituent shares pro-rata
 
+  wave-c:                       # SPEC 33 (1.3.31): market-sim wave C - options, futures, proxy fights, bank runs
+    # Tyler 2026-12-11 "add it" (final wave). ALL numbers below are
+    # DESIGN DEFAULTS - none is Tyler-locked. No mint anywhere:
+    # option escrow is cash the writer really posted, futures
+    # settle zero-sum from the margin pool, a collapse distributes
+    # only the assets actually swept.
+    option-shares-per-contract: 10          # shares one option contract covers
+    option-term-days: 14                    # option life in closes (offers + bought)
+    option-collateral-percent: 50           # writer escrow, % of strike notional; loss caps at escrow
+    option-base-premium-percent: 2          # premium floor leg, % of notional
+    option-volatility-factor-percent: 40    # premium += volatility x this x sqrt(term/30)
+    option-sentiment-factor-percent: 4      # premium += |sentiment| x this (news = uncertainty)
+    option-volatility-floor: 0.02           # realised-vol floor from price history
+    option-volatility-cap: 0.50             # realised-vol cap
+    option-writer-treasury-cap-percent: 25  # company auto-write escrow cap, % of its treasury
+    option-max-contracts-per-trade: 100
+    future-units-per-contract: 10           # commodity units one futures contract covers
+    future-term-days: 14                    # futures life in closes
+    future-margin-percent: 25               # margin each side posts, % of entry notional
+    future-max-contracts-per-trade: 100
+    future-base-spot-wheat: 10              # spot index base prices (mean-reversion anchors)
+    future-base-spot-iron: 50
+    future-base-spot-gold: 200
+    future-max-spot-move-percent-per-close: 8
+    future-harvest-period-closes: 28        # wheat harvest cycle length in closes
+    proxy-threshold-percent: 15             # accumulator stake that may open a proxy fight, % of outstanding
+    proxy-window-closes: 7                  # share-weighted voting window in closes
+    proxy-quorum-percent: 25                # support must reach this % of outstanding AND beat opposition
+    proxy-cooldown-closes: 14               # closes between proxy fights on one listing
+    bank-panic-confidence-threshold: 0.35   # confidence below this = bank run / liquidity crisis
+    bank-crisis-grace-closes: 3             # crisis closes before bailout-or-collapse resolves
+    bank-confidence-fall-step: 0.25         # max confidence fall per close (panic is fast)
+    bank-confidence-rise-step: 0.05         # max confidence rise per close (trust is slow)
+    bank-default-confidence: 0.80           # confidence before first measurement
+
 company-towns:                    # SPEC 27 (1.3.25): company towns, town record lives in ArgutusNPCs
   enabled: true                   # DESIGN DEFAULT on - gates /company town + the GUI tile; facts/dissolution seams always answer
 

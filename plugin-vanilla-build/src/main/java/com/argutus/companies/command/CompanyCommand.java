@@ -944,7 +944,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
 
     private void market(CommandSender sender, Player player, String[] args) {
         if (args.length < 2) {
-            tell(sender, "Usage: /company market list|info|earnings|portfolio|buy|sell|short|cover|margin|bond|index|listcompany|delist|dividend|control|boardclaim|admin");
+            tell(sender, "Usage: /company market list|info|earnings|portfolio|buy|sell|short|cover|margin|bond|index|option|future|proxy|bank|listcompany|delist|dividend|control|boardclaim|admin");
             return;
         }
         switch (args[1].toLowerCase()) {
@@ -962,6 +962,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 }
                 tell(sender, market().marketWaveBLine());
                 tell(sender, market().indexLine());
+                tell(sender, market().futuresLine());
             }
             case "info" -> {
                 Company co = args.length >= 3 ? named(sender, joinFrom(args, 2)) : null;
@@ -1007,12 +1008,19 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 }
                 tell(sender, " - Bonds held: " + CompanyManager.money(market().bondValueOf(h)) + " market value");
                 tell(sender, " - " + market().indexPositionLine(h));
+                tell(sender, " - Options held: " + CompanyManager.money(market().optionValueOf(h, null))
+                        + " mark-to-market");
+                tell(sender, " - " + market().futurePositionLine(h));
             }
             case "buy", "sell" -> marketTrade(sender, player, args, args[1].equalsIgnoreCase("buy"));
             case "short", "cover" -> marketShortCover(sender, player, args, args[1].equalsIgnoreCase("short"));
             case "margin" -> marketMargin(sender, player, args);
             case "bond" -> marketBond(sender, player, args);
             case "index" -> marketIndex(sender, player, args);
+            case "option" -> marketOption(sender, player, args);
+            case "future", "futures" -> marketFuture(sender, player, args);
+            case "proxy" -> marketProxy(sender, player, args);
+            case "bank" -> marketBank(sender, player, args);
             case "listcompany" -> {
                 Company co = manager().companyOf(player.getUniqueId());
                 if (co == null) {
@@ -1075,7 +1083,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             }
             case "control", "boardclaim" -> marketControl(sender, player, args, args[1].equalsIgnoreCase("control"));
             case "admin" -> marketAdmin(sender, Arrays.copyOfRange(args, 2, args.length));
-            default -> tell(sender, "Usage: /company market list|info|earnings|portfolio|buy|sell|short|cover|margin|bond|index|listcompany|delist|dividend|control|boardclaim|admin");
+            default -> tell(sender, "Usage: /company market list|info|earnings|portfolio|buy|sell|short|cover|margin|bond|index|option|future|proxy|bank|listcompany|delist|dividend|control|boardclaim|admin");
         }
     }
 
@@ -1117,6 +1125,8 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         tell(sender, market().shortInterestLine(co));
         String bond = market().bondLine(co.id());
         tell(sender, bond.equals("none") ? "Bonds: none live." : bond);
+        tell(sender, market().proxyLine(co.id()));
+        tell(sender, market().bankRunLine(co.id()));
     }
 
     /** Parsed text market-trade grammar: market buy|sell <company...> <shares> [mode] [confirm]. */
@@ -1696,6 +1706,389 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             tell(sender, market().indexPositionLine(h));
         }
     }
+
+
+    // ---------- SPEC 33 wave C text parity: option|future|proxy|bank ----------
+
+    /** market option info|buy|write|cancel ... (SPEC 33). */
+    private void marketOption(CommandSender sender, Player player, String[] args) {
+        if (args.length < 3) {
+            tell(sender, "Usage: /company market option info|buy|write|cancel <company> [call|put] [contracts] [self|company|faction] [confirm]");
+            return;
+        }
+        String verb = args[2].toLowerCase();
+        if (verb.equals("info") || verb.equals("cancel")) {
+            int end = args.length;
+            String mode = "self";
+            if (end > 4) {
+                String last = args[end - 1].toLowerCase();
+                if (last.equals("self") || last.equals("company") || last.equals("faction")) {
+                    mode = last;
+                    end--;
+                }
+            }
+            if (end < 4) {
+                tell(sender, "Usage: /company market option " + verb + " <company> [self|company|faction]");
+                return;
+            }
+            Company co = named(sender, joinRange(args, 3, end));
+            if (co == null) {
+                return;
+            }
+            MarketMath.Holder h = waveBHolder(sender, player, mode);
+            if (h == null) {
+                return;
+            }
+            if (verb.equals("info")) {
+                tell(sender, market().optionLine(h, co));
+            } else {
+                err(sender, market().cancelOptionOffers(h, co));
+            }
+            return;
+        }
+        if (!verb.equals("buy") && !verb.equals("write")) {
+            tell(sender, "Usage: /company market option info|buy|write|cancel <company> [call|put] [contracts] [self|company|faction] [confirm]");
+            return;
+        }
+        // option buy|write <company...> <call|put> <contracts> [mode] [confirm]
+        int end = args.length;
+        boolean confirm = false;
+        if (end > 3 && args[end - 1].equalsIgnoreCase("confirm")) {
+            confirm = true;
+            end--;
+        }
+        String mode = "self";
+        if (end > 3) {
+            String last = args[end - 1].toLowerCase();
+            if (last.equals("self") || last.equals("company") || last.equals("faction")) {
+                mode = last;
+                end--;
+            }
+        }
+        if (end < 6) {
+            tell(sender, "Usage: /company market option " + verb
+                    + " <company> <call|put> <contracts> [self|company|faction] [confirm]");
+            return;
+        }
+        int contracts;
+        try {
+            contracts = Integer.parseInt(args[end - 1]);
+        } catch (NumberFormatException e) {
+            tell(sender, "&cContract count must be a whole number.");
+            return;
+        }
+        String kind = args[end - 2].toLowerCase();
+        if (!kind.equals("call") && !kind.equals("put")) {
+            tell(sender, "&cOption kind must be call or put.");
+            return;
+        }
+        boolean call = kind.equals("call");
+        Company co = named(sender, joinRange(args, 3, end - 2));
+        if (co == null) {
+            return;
+        }
+        MarketMath.Holder h = waveBHolder(sender, player, mode);
+        if (h == null) {
+            return;
+        }
+        String key = "option" + verb + "|" + co.id() + "|" + kind + "|" + contracts + "|" + mode;
+        if (!confirm) {
+            pendingTrades.put(player.getUniqueId(), key);
+            tell(sender, market().optionQuoteLine(co, call, contracts));
+            tell(sender, verb.equals("buy")
+                    ? "Buying as " + market().holderName(h)
+                            + "; premium splits writer net / uniform HQ tax."
+                    : "Writing as " + market().holderName(h)
+                            + "; escrow is drawn now and returns if unsold at expiry.");
+            tell(sender, "Run the same command with 'confirm' appended to execute.");
+            return;
+        }
+        if (!key.equals(pendingTrades.remove(player.getUniqueId()))) {
+            tell(sender, "&cNo matching quote - run it without 'confirm' first.");
+            return;
+        }
+        String error = verb.equals("buy")
+                ? market().buyOption(h, co, call, contracts)
+                : market().writeOption(h, co, call, contracts);
+        err(sender, error);
+        if (error == null) {
+            tell(sender, market().optionLine(h, co));
+        }
+    }
+
+    /** market future [info] | future long|short <commodity> <contracts> [mode] [confirm] (SPEC 33). */
+    private void marketFuture(CommandSender sender, Player player, String[] args) {
+        if (args.length < 3 || args[2].equalsIgnoreCase("info")) {
+            tell(sender, market().futuresLine());
+            String mode = args.length >= 4 ? args[3] : "self";
+            MarketMath.Holder h = market().resolveHolder(player, mode);
+            if (h != null) {
+                tell(sender, market().futurePositionLine(h));
+            }
+            return;
+        }
+        String side = args[2].toLowerCase();
+        if (!side.equals("long") && !side.equals("short")) {
+            tell(sender, "Usage: /company market future info [mode] | future long|short <wheat|iron|gold> <contracts> [self|company|faction] [confirm]");
+            return;
+        }
+        if (args.length < 5) {
+            tell(sender, "Usage: /company market future " + side
+                    + " <wheat|iron|gold> <contracts> [self|company|faction] [confirm]");
+            return;
+        }
+        int end = args.length;
+        boolean confirm = false;
+        if (args[end - 1].equalsIgnoreCase("confirm")) {
+            confirm = true;
+            end--;
+        }
+        String mode = "self";
+        if (end > 5) {
+            String last = args[end - 1].toLowerCase();
+            if (last.equals("self") || last.equals("company") || last.equals("faction")) {
+                mode = last;
+                end--;
+            }
+        }
+        if (end != 5) {
+            tell(sender, "Usage: /company market future " + side
+                    + " <wheat|iron|gold> <contracts> [self|company|faction] [confirm]");
+            return;
+        }
+        int contracts;
+        try {
+            contracts = Integer.parseInt(args[4]);
+        } catch (NumberFormatException e) {
+            tell(sender, "&cContract count must be a whole number.");
+            return;
+        }
+        String commodity = args[3].toLowerCase();
+        MarketMath.Holder h = waveBHolder(sender, player, mode);
+        if (h == null) {
+            return;
+        }
+        String key = "future|" + side + "|" + commodity + "|" + contracts + "|" + mode;
+        if (!confirm) {
+            pendingTrades.put(player.getUniqueId(), key);
+            tell(sender, market().futuresLine());
+            tell(sender, "Open " + side + " " + contracts + " " + commodity
+                    + " contract(s) as " + market().holderName(h)
+                    + "; margin is escrowed and expiry cash-settles zero-sum from the pool.");
+            tell(sender, "Run the same command with 'confirm' appended to execute.");
+            return;
+        }
+        if (!key.equals(pendingTrades.remove(player.getUniqueId()))) {
+            tell(sender, "&cNo matching quote - run it without 'confirm' first.");
+            return;
+        }
+        String error = market().openFuture(h, commodity, side.equals("long"), contracts);
+        err(sender, error);
+        if (error == null) {
+            tell(sender, market().futurePositionLine(h));
+        }
+    }
+
+    /** market proxy info|start|vote|defend|knight ... (SPEC 33). */
+    private void marketProxy(CommandSender sender, Player player, String[] args) {
+        if (args.length < 3) {
+            tell(sender, "Usage: /company market proxy info|start|vote|defend|knight <company> ...");
+            return;
+        }
+        String verb = args[2].toLowerCase();
+        switch (verb) {
+            case "info" -> {
+                if (args.length < 4) {
+                    tell(sender, "Usage: /company market proxy info <company>");
+                    return;
+                }
+                Company co = named(sender, joinFrom(args, 3));
+                if (co != null) {
+                    tell(sender, market().proxyLine(co.id()));
+                }
+            }
+            case "start" -> {
+                // proxy start <company...> <appointeePlayer|-> [mode]
+                int end = args.length;
+                String mode = "self";
+                if (end > 4) {
+                    String last = args[end - 1].toLowerCase();
+                    if (last.equals("self") || last.equals("company") || last.equals("faction")) {
+                        mode = last;
+                        end--;
+                    }
+                }
+                if (end < 5) {
+                    tell(sender, "Usage: /company market proxy start <company> <appointeePlayer|-> [self|company|faction]");
+                    return;
+                }
+                Company co = named(sender, joinRange(args, 3, end - 1));
+                if (co == null) {
+                    return;
+                }
+                UUID appointee = null;
+                if (!args[end - 1].equals("-")) {
+                    Player namedPlayer = online(sender, args[end - 1]);
+                    if (namedPlayer == null) {
+                        return;
+                    }
+                    appointee = namedPlayer.getUniqueId();
+                }
+                MarketMath.Holder h = waveBHolder(sender, player, mode);
+                if (h == null) {
+                    return;
+                }
+                err(sender, market().startProxyFight(h, co, appointee));
+            }
+            case "vote" -> {
+                // proxy vote <company...> <support|oppose> [mode]
+                int end = args.length;
+                String mode = "self";
+                if (end > 4) {
+                    String last = args[end - 1].toLowerCase();
+                    if (last.equals("self") || last.equals("company") || last.equals("faction")) {
+                        mode = last;
+                        end--;
+                    }
+                }
+                if (end < 5) {
+                    tell(sender, "Usage: /company market proxy vote <company> <support|oppose> [self|company|faction]");
+                    return;
+                }
+                String side = args[end - 1].toLowerCase();
+                if (!side.equals("support") && !side.equals("oppose")) {
+                    tell(sender, "&cVote must be support or oppose.");
+                    return;
+                }
+                Company co = named(sender, joinRange(args, 3, end - 1));
+                if (co == null) {
+                    return;
+                }
+                MarketMath.Holder h = waveBHolder(sender, player, mode);
+                if (h == null) {
+                    return;
+                }
+                err(sender, market().proxyVote(h, co, side.equals("support")));
+            }
+            case "defend" -> {
+                // proxy defend buyback <company...> <shares> | defend pill <company...>
+                if (args.length < 5) {
+                    tell(sender, "Usage: /company market proxy defend buyback <company> <shares> | defend pill <company>");
+                    return;
+                }
+                String defense = args[3].toLowerCase();
+                if (defense.equals("buyback")) {
+                    if (args.length < 6) {
+                        tell(sender, "Usage: /company market proxy defend buyback <company> <shares>");
+                        return;
+                    }
+                    int shares;
+                    try {
+                        shares = Integer.parseInt(args[args.length - 1]);
+                    } catch (NumberFormatException e) {
+                        tell(sender, "&cShare count must be a whole number.");
+                        return;
+                    }
+                    Company co = named(sender, joinRange(args, 4, args.length - 1));
+                    if (co == null) {
+                        return;
+                    }
+                    if (co.roleOf(player.getUniqueId()) != Role.CEO) {
+                        tell(sender, "&cOnly the incumbent CEO orders a proxy-defense buyback.");
+                        return;
+                    }
+                    err(sender, market().proxyDefenseBuyback(co, shares));
+                } else if (defense.equals("pill")) {
+                    Company co = named(sender, joinFrom(args, 4));
+                    if (co == null) {
+                        return;
+                    }
+                    if (co.roleOf(player.getUniqueId()) != Role.CEO) {
+                        tell(sender, "&cOnly the incumbent CEO fires the poison pill.");
+                        return;
+                    }
+                    err(sender, market().proxyDefensePill(co));
+                } else {
+                    tell(sender, "Usage: /company market proxy defend buyback <company> <shares> | defend pill <company>");
+                }
+            }
+            case "knight" -> {
+                // proxy knight <company...> [mode]
+                int end = args.length;
+                String mode = "self";
+                if (end > 4) {
+                    String last = args[end - 1].toLowerCase();
+                    if (last.equals("self") || last.equals("company") || last.equals("faction")) {
+                        mode = last;
+                        end--;
+                    }
+                }
+                if (end < 4) {
+                    tell(sender, "Usage: /company market proxy knight <company> [self|company|faction]");
+                    return;
+                }
+                Company co = named(sender, joinRange(args, 3, end));
+                if (co == null) {
+                    return;
+                }
+                MarketMath.Holder h = waveBHolder(sender, player, mode);
+                if (h == null) {
+                    return;
+                }
+                err(sender, market().proxyWhiteKnight(h, co));
+            }
+            default -> tell(sender,
+                    "Usage: /company market proxy info|start|vote|defend|knight <company> ...");
+        }
+    }
+
+    /** market bank info|panic|bailout ... (SPEC 33). */
+    private void marketBank(CommandSender sender, Player player, String[] args) {
+        if (args.length < 3) {
+            tell(sender, "Usage: /company market bank info <company> | bank panic | bank bailout <company>");
+            return;
+        }
+        switch (args[2].toLowerCase()) {
+            case "info" -> {
+                if (args.length < 4) {
+                    tell(sender, "Usage: /company market bank info <company>");
+                    return;
+                }
+                Company co = named(sender, joinFrom(args, 3));
+                if (co != null) {
+                    tell(sender, market().bankRunLine(co.id()));
+                }
+            }
+            case "panic" -> {
+                String error = market().panicWithdraw(Loan.PartyType.PLAYER, player.getUniqueId());
+                err(sender, error);
+                if (error == null) {
+                    tell(sender, "Panic withdrawal processed: paid where liquid, queued where frozen.");
+                }
+            }
+            case "bailout" -> {
+                if (args.length < 4) {
+                    tell(sender, "Usage: /company market bank bailout <company> (faction leadership; your faction pays)");
+                    return;
+                }
+                Company co = named(sender, joinFrom(args, 3));
+                if (co == null) {
+                    return;
+                }
+                var faction = manager().factions() == null ? null
+                        : manager().factions().factionOf(player.getUniqueId());
+                if (faction == null || faction.rankLevelOfCaller() < 2) {
+                    tell(sender, "&cOnly faction leadership (Officer+) order a bailout from the faction treasury.");
+                    return;
+                }
+                tell(sender, market().bankRunLine(co.id()));
+                err(sender, market().bailoutBank(faction.id(), co));
+            }
+            default -> tell(sender,
+                    "Usage: /company market bank info <company> | bank panic | bank bailout <company>");
+        }
+    }
+
 
     private void marketAdmin(CommandSender sender, String[] args) {
         if (!sender.hasPermission("argutuscompanies.admin")) {
@@ -2585,7 +2978,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 }
                 case "market" -> {
                     out.addAll(List.of("list", "info", "portfolio", "buy", "sell", "short", "cover",
-                            "margin", "bond", "index", "listcompany",
+                            "margin", "bond", "index", "option", "future", "proxy", "bank", "listcompany",
                             "delist", "dividend", "control", "boardclaim"));
                     if (sender.hasPermission("argutuscompanies.admin")) {
                         out.add("admin");
@@ -2600,6 +2993,10 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                         market().listedCompanies().forEach(c -> out.add(c.name()));
                 case "bond" -> out.addAll(List.of("info", "buy", "issue", "offer", "accept", "cancel", "offers"));
                 case "index" -> out.addAll(List.of("buy", "sell", "self", "company", "faction"));
+                case "option" -> out.addAll(List.of("info", "buy", "write", "cancel"));
+                case "future", "futures" -> out.addAll(List.of("info", "long", "short"));
+                case "proxy" -> out.addAll(List.of("info", "start", "vote", "defend", "knight"));
+                case "bank" -> out.addAll(List.of("info", "panic", "bailout"));
                 case "delist" -> out.add("confirm");
                 case "portfolio" -> out.addAll(List.of("self", "company", "faction"));
                 case "admin" -> {

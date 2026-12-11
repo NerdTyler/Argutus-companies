@@ -73,6 +73,7 @@ public final class ArgutusCompanies extends JavaPlugin {
         // the §71 company-gift record seam (1.3.14) resolve through it.
         NpcsHook npcsHook = new NpcsHook(getLogger());
         marketManager.setNpcsHook(npcsHook);
+        bankManager.setNpcsHook(npcsHook); // SPEC 33: citizen deposit/panic legs ride the purse rail
         manager.setNpcsHook(npcsHook);
         marketManager.load();
         getLogger().info("Stock market registry loaded: " + marketManager.listings().size() + " listing record(s).");
