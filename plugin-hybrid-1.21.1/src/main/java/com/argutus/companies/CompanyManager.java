@@ -2140,6 +2140,15 @@ public final class CompanyManager {
         if (cost > 0 && !co.treasuryWithdraw(cost)) {
             return "The treasury cannot cover the claim cost (" + money(cost) + ").";
         }
+        if (cost > 0 && landlord != null) {
+            // SPEC 25: the claim price on a landlord's land goes to
+            // the landlord; failed deposit refunds the company.
+            if (factions == null || !factions.treasuryDeposit(landlordId, cost)) {
+                co.treasuryDeposit(cost);
+                plugin.getLogger().warning("Claim-cost deposit of " + money(cost) + " to landlord "
+                        + landlord.name() + " failed - refunded to " + co.name() + " (SPEC 25).");
+            }
+        }
         co.claims().add(key);
         if (landlordId != null) {
             co.claimLandlords().put(key, landlordId);
@@ -2455,6 +2464,10 @@ public final class CompanyManager {
                 continue;
             }
             double due = 0;
+            // SPEC 25 (no burned money): upkeep + tribute owed on a
+            // landlord's land is paid TO that landlord; only the
+            // wilderness slice has no recipient (class-B sink, flagged).
+            Map<UUID, Double> owedToLandlord = new HashMap<>();
             Map<UUID, Integer> claimsPerLandlord = new HashMap<>();
             // 1.3.13 (quality pass): a landlord's government is resolved
             // ONCE per company per upkeep run, not once per claim plus
@@ -2477,15 +2490,23 @@ public final class CompanyManager {
                     gov = govByLandlord.get(landlordId);
                     claimsPerLandlord.merge(landlordId, 1, Integer::sum);
                 }
-                due += UpkeepMath.claimUpkeep(perChunk, climateOf(gov).upkeepSubsidy());
+                double claimDue = UpkeepMath.claimUpkeep(perChunk, climateOf(gov).upkeepSubsidy());
+                due += claimDue;
+                if (landlordId != null) {
+                    owedToLandlord.merge(landlordId, claimDue, Double::sum);
+                }
             }
             for (Map.Entry<UUID, Integer> e : claimsPerLandlord.entrySet()) {
-                due += UpkeepMath.tribute(e.getValue(), climateOf(govByLandlord.get(e.getKey())).tributePerClaim());
+                double tribute = UpkeepMath.tribute(e.getValue(),
+                        climateOf(govByLandlord.get(e.getKey())).tributePerClaim());
+                due += tribute;
+                owedToLandlord.merge(e.getKey(), tribute, Double::sum);
             }
             due = UpkeepMath.totalDue(due, 0);
             if (due <= 0) {
                 continue;
             }
+            double paid = Math.min(due, co.treasury());
             if (co.treasuryCanAfford(due)) {
                 co.treasuryWithdraw(due);
             } else {
@@ -2498,6 +2519,31 @@ public final class CompanyManager {
                 }
                 announce(co, "Upkeep of " + money(due) + " could not be fully paid - the company is now "
                         + money(co.debt()) + " in debt. Claims are frozen; a rival may buy the debt.");
+            }
+            // Landlord slices of what was actually paid (pro-rata on
+            // shortfall); a failed treasury deposit refunds the
+            // company, never destroyed (SPEC 25, LOW-6 pattern).
+            if (paid > 0 && due > 0) {
+                java.util.List<String> parts = new java.util.ArrayList<>();
+                for (Map.Entry<UUID, Double> e : owedToLandlord.entrySet()) {
+                    double slice = Math.round(e.getValue() * paid / due * 100.0) / 100.0;
+                    if (slice <= 0) {
+                        continue;
+                    }
+                    boolean landed = factions != null && factions.treasuryDeposit(e.getKey(), slice);
+                    if (!landed) {
+                        co.treasuryDeposit(slice);
+                        plugin.getLogger().warning("Upkeep/tribute deposit of " + money(slice)
+                                + " to landlord faction " + e.getKey() + " failed - refunded to "
+                                + co.name() + " (SPEC 25).");
+                        continue;
+                    }
+                    FactionsHook.FactionInfo lf = factions.byId(e.getKey(), null);
+                    parts.add(money(slice) + " to " + (lf == null ? "the landlord faction" : lf.name()));
+                }
+                if (!parts.isEmpty()) {
+                    announce(co, "Upkeep/tribute paid: " + String.join(", ", parts) + ".");
+                }
             }
         }
     }
@@ -2986,6 +3032,26 @@ public final class CompanyManager {
         String posterName;
         String posterGov = null;
         double fee = ContractMath.escrowFee(reward, plugin.getConfig().getDouble("contracts.escrow-fee-percent", 0));
+        // SPEC 25: the escrow fee goes to the poster-jurisdiction
+        // faction treasury (player: own faction; company: HQ faction;
+        // faction poster: itself). No jurisdiction = fee waived,
+        // never burned.
+        FactionsHook.FactionInfo feeJurisdiction = null;
+        if (fee > 0 && factions != null) {
+            feeJurisdiction = switch (type) {
+                case PLAYER -> factions.factionOf(poster.getUniqueId());
+                case COMPANY -> {
+                    Company pc = companyOf(poster.getUniqueId());
+                    yield pc == null ? null : hqFaction(pc);
+                }
+                case FACTION -> factions.factionOf(poster.getUniqueId());
+            };
+            if (feeJurisdiction == null) {
+                fee = 0;
+            }
+        } else if (fee > 0) {
+            fee = 0;
+        }
         switch (type) {
             case PLAYER -> {
                 if (!withdraw(poster.getUniqueId(), reward + fee)) {
@@ -3046,6 +3112,22 @@ public final class CompanyManager {
             }
             primeContract(ct);
             publishedBoardIds.add(ct.id());
+        }
+        if (fee > 0 && feeJurisdiction != null
+                && !factions.treasuryDeposit(feeJurisdiction.id(), fee)) {
+            // Failed collection refunds the poster, never destroyed.
+            switch (type) {
+                case PLAYER -> deposit(poster.getUniqueId(), fee);
+                case COMPANY -> {
+                    Company pc = companyOf(poster.getUniqueId());
+                    if (pc != null) {
+                        pc.treasuryDeposit(fee);
+                    }
+                }
+                case FACTION -> factions.treasuryDeposit(feeJurisdiction.id(), fee);
+            }
+            plugin.getLogger().warning("Escrow-fee deposit of " + money(fee) + " to "
+                    + feeJurisdiction.name() + " failed - refunded to poster (SPEC 25).");
         }
         save();
         return null;

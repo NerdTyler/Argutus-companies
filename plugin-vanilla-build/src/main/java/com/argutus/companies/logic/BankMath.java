@@ -63,7 +63,7 @@ public final class BankMath {
         return base;
     }
 
-    /** Origination fee (percent of principal), BURNED at signing - paid to no one (18.2). */
+    /** Origination fee (percent of principal), paid to the bank at signing (SPEC 25; was burned under 18.2). */
     public static double originationFee(double principal, Config cfg) {
         return round2(Math.max(0, principal) * Math.max(0, cfg.originationFeePercent()) / 100.0);
     }
@@ -187,7 +187,7 @@ public final class BankMath {
         return round2(Math.max(0, missedAmount) + Math.max(0, accruedPenalty));
     }
 
-    /** Late-penalty split (18.2): half to the lender, half burned. Returns {toLender, burned}. */
+    /** Late-penalty split: legacy shares; SPEC 25 pays BOTH shares to the lender. Returns {shareA, shareB}. */
     public static double[] penaltySplit(double penaltyCollected, Config cfg) {
         double burned = round2(Math.max(0, penaltyCollected) * cfg.penaltyBurnShare());
         return new double[]{round2(Math.max(0, penaltyCollected) - burned), burned};

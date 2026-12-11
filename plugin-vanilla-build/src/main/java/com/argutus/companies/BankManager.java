@@ -28,8 +28,8 @@ import java.util.UUID;
  * Banking & loans service layer (SPEC section 18, phases A-D in one
  * build). Commands and GUI call ONLY these methods (Interface Law).
  * ZERO faucets: every movement below is a transfer between two real
- * balances, minus the two named sinks (origination fee burned, half of
- * late penalties burned). Justice/Crown/Faith are hooks: Justice case
+ * balances; SPEC 25 (no burned money) routes the origination fee and
+ * the full late penalty to the lender. Justice/Crown/Faith are hooks: Justice case
  * filings and Crown legitimacy events are emitted as structured log
  * events + ledger state (no Justice/Crown plugin API exists in this
  * tree to call); Faith reads through FaithHook.
@@ -434,13 +434,15 @@ public final class BankManager {
         }
         double fee = BankMath.originationFee(app.amount(), cfg());
         if (!draw(app.borrowerType(), app.borrowerId(), fee)) {
-            return "The borrower cannot cover the origination fee (" + CompanyManager.money(fee) + ", burned).";
+            return "The borrower cannot cover the origination fee (" + CompanyManager.money(fee) + ", to " + bank.name() + ").";
         }
-        // The fee is drawn and paid to NO ONE: burned (18.2 sink).
         if (!bank.treasuryWithdraw(app.amount())) {
             pay(app.borrowerType(), app.borrowerId(), fee); // refund the fee; nothing signed
             return "The bank's treasury cannot cover the principal.";
         }
+        // SPEC 25: the origination fee is the bank's income, paid to
+        // the bank treasury - never burned (supersedes 18.2 sink).
+        bank.treasuryDeposit(fee);
         pay(app.borrowerType(), app.borrowerId(), app.amount());
         Loan loan = new Loan(UUID.randomUUID(), Loan.PartyType.COMPANY, bank.id(), bank.name(),
                 app.borrowerType(), app.borrowerId(), app.borrowerName(), app.amount(), rate, app.termDays(),
@@ -587,7 +589,7 @@ public final class BankManager {
             return "The borrower cannot cover the cure (" + CompanyManager.money(cureAmt) + ").";
         }
         double[] split = BankMath.penaltySplit(loan.penaltyAccrued(), cfg());
-        pay(loan.creditorType(), loan.creditorId(), loan.missedAmount() + split[0]); // missed + lender half of penalty; rest burned
+        pay(loan.creditorType(), loan.creditorId(), loan.missedAmount() + split[0] + split[1]); // SPEC 25: full penalty to lender, none burned
         loan.addPaid(loan.missedAmount());
         loan.setMissedAmount(0);
         loan.setPenaltyAccrued(0);
@@ -946,7 +948,7 @@ public final class BankManager {
         if (drawn > 0 && draw(loan.borrowerType(), loan.borrowerId(), drawn)) {
             double penaltyPart = Math.min(drawn, loan.penaltyAccrued());
             double[] split = BankMath.penaltySplit(penaltyPart, cfg);
-            pay(loan.creditorType(), loan.creditorId(), drawn - split[1]); // penalty burn share is destroyed
+            pay(loan.creditorType(), loan.creditorId(), drawn); // SPEC 25: full drawn amount to lender, penalty share not burned
             loan.addPaid(drawn - penaltyPart);
             loan.setPenaltyAccrued(loan.penaltyAccrued() - penaltyPart);
             // Principal portion of the installment (pro-rata convention) is a

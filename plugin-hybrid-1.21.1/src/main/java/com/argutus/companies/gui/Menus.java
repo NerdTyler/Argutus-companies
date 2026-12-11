@@ -1290,7 +1290,7 @@ public final class Menus implements Listener {
         if (bankCo != null && w.amount > 0) {
             inv.setItem(40, item(Material.LIME_WOOL, "&aSubmit application",
                     List.of("Total owed if signed: " + CompanyManager.money(BankMath.totalOwed(w.amount, BankMath.clampRate(w.rate, bank().effectiveCap(bankCo)), w.days)),
-                            "Origination fee (burned): " + CompanyManager.money(BankMath.originationFee(w.amount, bank().cfg())),
+                            "Origination fee (to the bank): " + CompanyManager.money(BankMath.originationFee(w.amount, bank().cfg())),
                             "Nothing is final until the bank approves AND you confirm the priced terms."), "bk-wz-submit"));
         }
         footer(holder, inv, "open:borrower");
@@ -2432,7 +2432,7 @@ public final class Menus implements Listener {
                             List.of("Principal " + CompanyManager.money(app.amount()),
                                     "TOTAL OWED " + CompanyManager.money(BankMath.totalOwed(app.amount(), app.ratePerDay(), app.termDays())),
                                     "Rate " + app.ratePerDay() + "/day over " + app.termDays() + " days - no compounding, no balloon",
-                                    "Origination fee (burned): " + CompanyManager.money(BankMath.originationFee(app.amount(), bank().cfg())),
+                                    "Origination fee (to the bank): " + CompanyManager.money(BankMath.originationFee(app.amount(), bank().cfg())),
                                     "Collateral: " + app.collateralType()),
                             () -> {
                                 String err = bank().confirmApplication(player, app);

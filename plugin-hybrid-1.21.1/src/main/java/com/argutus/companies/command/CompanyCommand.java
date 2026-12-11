@@ -1221,7 +1221,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                     tell(sender, "&ePriced terms: principal " + CompanyManager.money(a.amount()) + ", total owed "
                             + CompanyManager.money(BankMath.totalOwed(a.amount(), a.ratePerDay(), a.termDays()))
                             + " over " + a.termDays() + "d at " + a.ratePerDay() + "/day, origination fee "
-                            + CompanyManager.money(BankMath.originationFee(a.amount(), bank().cfg())) + " (burned).");
+                            + CompanyManager.money(BankMath.originationFee(a.amount(), bank().cfg())) + " (to the bank).");
                     err(sender, bank().confirmApplication(player, a));
                 }
             }

@@ -3486,6 +3486,36 @@ tax/premium/discount at all.
 
 No locked numbers changed; no new config.
 
+
+## 25. No burned money (Companies 1.3.23, 2026-12-11)
+
+Tyler's ruling, verbatim: "never let the money just disappear /
+make it go where it is meant to go." Doctrine: **every charge names
+its recipient; payer debit == recipient credit exactly; a failed
+credit refunds the payer (LOW-6 pattern), logged, never destroyed.**
+True design sinks are not silently rerouted — they are listed for
+Tyler's ruling in the wave BUILD-NOTES.
+
+Fixed in this section (superseding the named sinks):
+- **Claim upkeep + tribute** on a landlord's land is paid to that
+  landlord faction's treasury (pro-rata slice of what was actually
+  paid on shortfall; announce names recipient(s)). The wilderness
+  upkeep slice has no recipient and remains a flagged sink.
+- **Claim cost** on a landlord's land goes to the landlord.
+- **Contract escrow fee** (`contracts.escrow-fee-percent`) goes to
+  the poster-jurisdiction faction treasury (player: own faction;
+  company: HQ faction; faction poster: itself). No jurisdiction =
+  fee waived, never burned.
+- **Loan origination fee** is the bank's income (bank treasury),
+  superseding the section 18.2 burn.
+- **Late penalty** is paid in full to the lender, superseding the
+  section 18.2 penalty-burn share (`banking.penalty-burn-share` is
+  now inert for routing; both legacy shares land on the lender).
+
+Still burned by design, awaiting Tyler's ruling (not changed here):
+share-market spread (section 19.6), wilderness claim upkeep/cost,
+espionage mission costs, company-debt repayment (creditor untracked).
+
 ## Provenance
 Designed in chat 2026-11-26/27 from the Armada #general-chat riffing
 (all4mario's "Ecological Logging and Forestry Guild / E.L.F.", Mr.Finch's

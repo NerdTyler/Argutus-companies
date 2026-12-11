@@ -6,7 +6,7 @@
 
     <groupId>com.argutus</groupId>
     <artifactId>ArgutusCompanies</artifactId>
-    <version>1.3.22-hybrid1</version>
+    <version>1.3.23-hybrid1</version>
     <packaging>jar</packaging>
 
     <name>ArgutusCompanies</name>
