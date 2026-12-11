@@ -4,6 +4,8 @@ import org.bukkit.Bukkit;
 import org.bukkit.plugin.Plugin;
 
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.logging.Logger;
 
@@ -55,6 +57,9 @@ public final class NpcsHook {
     private Method recordsM, recIdM, recParentAM, recParentBM, recStateM;
     private boolean giftResolved;
     private Method giftM;
+    private boolean townResolved;
+    private Method townDissolvedM, townCommandM;
+    private boolean townAbsentWarned;
 
     public NpcsHook(Logger logger) {
         this.logger = logger;
@@ -305,6 +310,108 @@ public final class NpcsHook {
             return !(r instanceof Boolean b) || b;
         } catch (ReflectiveOperationException | RuntimeException e) {
             return false;
+        }
+    }
+
+    // ---------- SPEC 27 company-town seams (1.3.25) ----------
+
+    /**
+     * Resolve the company-town surface SEPARATELY from the purse
+     * chain (the recordCompanyGift pattern): a pre-SPEC-27 NPCs jar
+     * must not hard-fail the purse rail, and a missing town surface
+     * only means towns refuse cleanly / dissolution proceeds without
+     * the independence conversion. Transient absence (plugin not up
+     * yet) never latches; only a signature failure against the
+     * resolved manager hard-caches, logged once.
+     */
+    private boolean resolveTown() {
+        if (townResolved) {
+            return townDissolvedM != null && townCommandM != null;
+        }
+        if (!resolve()) {
+            if (!townAbsentWarned) {
+                townAbsentWarned = true;
+                logger.info("ArgutusNPCs absent - company towns unavailable, will retry (SPEC 27).");
+            }
+            return false; // transient: base seam not up yet, retry next call
+        }
+        try {
+            townDissolvedM = manager.getClass().getMethod("onCompanyDissolved",
+                    String.class, String.class);
+            townCommandM = manager.getClass().getMethod("companyTownCommand",
+                    UUID.class, String[].class);
+            townResolved = true;
+            logger.info("ArgutusNPCs company-town surface hooked (SPEC 27).");
+            return true;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            townResolved = true;
+            townDissolvedM = null;
+            townCommandM = null;
+            logger.info("ArgutusNPCs predates company towns (no onCompanyDissolved/companyTownCommand)"
+                    + " - company towns off, dissolution proceeds without town conversion (SPEC 27).");
+            return false;
+        }
+    }
+
+    /** True when the NPCs company-town surface is reachable. */
+    public boolean companyTownsAvailable() {
+        return resolveTown();
+    }
+
+    /**
+     * Dissolution notice (SPEC 27): NpcManager.onCompanyDissolved(
+     * companyId, companyName) — NPCs converts any company town of
+     * the dissolving company into an independent host-faction town
+     * (purse to the town pool, never destroyed). Called BEFORE the
+     * company record is removed, so NPCs can still read
+     * companyTownFacts. Returns true only when the notice landed;
+     * false (NPCs absent / pre-SPEC-27 / reflective failure) never
+     * blocks dissolution and never moves money here.
+     */
+    public boolean companyDissolved(UUID companyId, String companyName) {
+        if (companyId == null || !resolveTown()) {
+            return false;
+        }
+        try {
+            townDissolvedM.invoke(manager, companyId.toString(),
+                    companyName == null ? "" : companyName);
+            return true;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            logger.warning("ArgutusNPCs onCompanyDissolved failed for " + companyName
+                    + " (" + e.getMessage() + ") - dissolution proceeds; any company town"
+                    + " was not converted by this notice (SPEC 27).");
+            return false;
+        }
+    }
+
+    /**
+     * Forward /company town <args...> to NpcManager.companyTownCommand(
+     * playerId, args) -> List<String> lines for the sender. Returns
+     * null when NPCs / the town surface is absent or the call fails
+     * (caller prints the clean refusal); an empty list means NPCs
+     * answered with nothing (caller prints usage).
+     */
+    public List<String> companyTownCommand(UUID playerId, String[] args) {
+        if (playerId == null || !resolveTown()) {
+            return null;
+        }
+        try {
+            Object r = townCommandM.invoke(manager, playerId,
+                    args == null ? new String[0] : args);
+            if (!(r instanceof Iterable<?> lines)) {
+                return null;
+            }
+            List<String> out = new ArrayList<>();
+            for (Object line : lines) {
+                if (line != null) {
+                    out.add(line.toString());
+                }
+            }
+            return out;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            logger.warning("ArgutusNPCs companyTownCommand failed (" + e.getMessage()
+                    + ") - refusing cleanly (SPEC 27).");
+            return null;
         }
     }
 

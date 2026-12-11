@@ -3568,3 +3568,59 @@ endowment fund, never destroyed. No amounts retuned.
   refunds the debtor (pay) or queues in the endowment fund
   (buyout). Legacy untracked debt pays HQ jurisdiction, else
   endowment.
+
+## 27. Company towns (Companies 1.3.25, 2026-12-11)
+
+Tyler's order: "allow companies to setup company towns". The town
+record lives in ArgutusNPCs (host-faction Town + company ownership
+overlay, citizens, wage/rent/tax policy, Director machinery);
+Companies owns the company side of the contract. A company town is
+**administered, not sovereign**: it sits inside a host faction's
+territory (or, founded in the wilderness, under the company's HQ
+jurisdiction as host), and host law and host taxes apply to it
+exactly as to any town of that faction. The company administers —
+policy, treasury, rename, transfer — it does not secede.
+
+- **CEO authority:** only the CEO founds or administers a company
+  town (board/employees see the GUI tile as CEO-only lore; the
+  click re-judges the role fresh). NPC/state-led companies stand
+  on equal footing: an NPC-director company's town is administered
+  by the Director through the same NPCs surface, judged by the
+  same facts.
+- **Charter endowment, no burned money:** founding moves the
+  charter endowment (amount is ArgutusNPCs' config) from the
+  company treasury into the town purse through the existing
+  treasury seam — debit == credit, announced, never destroyed
+  (sections 25/26 doctrine). Host consent rides the instruments
+  Companies already records: tenancy grants, charters, CEO
+  membership of the host.
+- **Dissolution -> independent town:** when a company dissolves
+  (any door: CEO, admin, nationalization, debt buyout),
+  `disbandCompany` first notifies NPCs reflectively
+  (`NpcsHook.companyDissolved` -> `NpcManager.onCompanyDissolved
+  (companyId, companyName)`) BEFORE the record is removed, so
+  NPCs can still read the facts. NPCs converts the town into an
+  independent host-faction town; the company purse lands in the
+  town pool, never destroyed. Absent or pre-SPEC-27 NPCs logs
+  once and never blocks dissolution.
+- **Facts contract:** `CompanyManager.companyTownFacts(UUID)`
+  returns null for no such company, else exactly: `name`,
+  `ceo` (uuid string), `treasury` (Double), `hqFactionId`
+  (jurisdictionOf — HQ claim faction, else home-faction anchor;
+  "" if none), `tenancyGrants`, `charters` (faction uuid lists),
+  `claims` (this server's chunk keys), `npcCeo` (heuristic:
+  npcBank flag, CEO is a known NPC citizen, or CEO uuid never
+  played — ownerFaction alone does not mark a player CEO).
+  Cross-server fresh: local copies refresh from the shared book
+  (refreshCompany), peer-only companies read fresh from it.
+- **Command surface:** `/company town <args...>` forwards to
+  `NpcManager.companyTownCommand(playerId, args)` and prints the
+  returned lines; subcommands live NPCs-side: `found <name>`,
+  `list`, `info`, `policy`, `treasury`, `rename`, `transfer`,
+  `dissolve`. NPCs absent = one clean refusal line. The GUI hub
+  tile "Company towns" (member branch) opens the same surface
+  (`company town list`) for the CEO.
+- **Config:** `company-towns.enabled` (DESIGN DEFAULT on) gates
+  the command and the GUI tile only; the facts and dissolution
+  seams always answer, so a town founded before a toggle-off
+  still goes independent cleanly if its company dissolves.

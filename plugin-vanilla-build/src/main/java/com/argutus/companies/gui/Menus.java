@@ -978,6 +978,9 @@ public final class Menus implements Listener {
             slots.put("open:governance", 24);
             slots.put("open:espionage", 25);
             slots.put("openmarket", 26);
+            // SPEC 27: company towns ride the member hub; only the
+            // CEO's tile is enabled (others explain CEO-only).
+            slots.put("company-towns", 27);
             slots.put("storage", 28);
             slots.put("sell", 29);
             slots.put("home", 30);
@@ -1040,6 +1043,28 @@ public final class Menus implements Listener {
                             "Buys issue into the treasury; sells redeem from it",
                             "The spread goes to the HQ faction treasury (or endowment fund) - dividends pay at the daily close"), "openmarket"));
             inv.setItem(slots.get("open:espionage"), item(Material.SPYGLASS, "&eEspionage", null, "open:espionage"));
+            // SPEC 27 company towns: the CEO's tile opens the NPCs
+            // town surface; everyone else sees why it is CEO-only.
+            // The charter endowment is named, not priced - its amount
+            // is ArgutusNPCs' config, and it moves company treasury
+            // -> town purse (no burned money).
+            boolean townsOn = manager().companyTownsEnabled();
+            inv.setItem(slots.get("company-towns"), item(Material.BELL,
+                    (role == Role.CEO && townsOn ? "&e" : "&7") + "Company towns",
+                    !townsOn
+                            ? List.of("Company towns are disabled on this server",
+                                    "(company-towns.enabled)")
+                            : role == Role.CEO
+                            ? List.of("Found and administer a company town (SPEC 27)",
+                                    "The charter endowment moves from the company",
+                                    "treasury into the town purse - never burned",
+                                    "Host faction law and taxes still apply",
+                                    "Click to open your company towns")
+                            : List.of("Only the CEO administers company towns",
+                                    "The charter endowment moves from the company",
+                                    "treasury into the town purse - never burned",
+                                    "Ask your CEO to found or run the town"),
+                    "company-towns"));
             inv.setItem(slots.get("storage"), item(Material.CHEST, "&eCompany storage", null, "storage"));
             inv.setItem(slots.get("sell"), item(Material.EMERALD, "&eSell industry goods", List.of("The company exchange (market rate)"), "sell"));
             inv.setItem(slots.get("home"), item(Material.ENDER_PEARL, "&eCompany home", null, "home"));
@@ -2219,6 +2244,23 @@ public final class Menus implements Listener {
     private void dispatchAction(Player player, MenuHolder holder, String cmd, String arg, ClickType click) {
         Company co = subject(holder, player);
         switch (cmd) {
+            case "company-towns" -> {
+                // SPEC 27: CEO-only, judged fresh at the click (the
+                // tile's enabled state is render-time). The town
+                // surface itself is NPCs-side, reached through the
+                // /company town forwarding leg.
+                if (!manager().companyTownsEnabled()) {
+                    manager().msg(player, "&c"
+                            + com.argutus.companies.logic.CompanyTownMath.DISABLED_REFUSAL);
+                    openHub(player);
+                } else if (co == null || co.roleOf(player.getUniqueId()) != Role.CEO) {
+                    manager().msg(player, "&cOnly the CEO administers company towns.");
+                    openHub(player);
+                } else {
+                    player.closeInventory();
+                    player.performCommand("company town list");
+                }
+            }
             case "openbank" -> openBank(player);
             case "openmarket" -> {
                 MenuHolder h = new MenuHolder("market");

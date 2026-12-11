@@ -512,9 +512,39 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             case "spy" -> spy(sender, player, args);
             case "bank" -> bank(sender, player, args);
             case "market" -> market(sender, player, args);
+            case "town" -> town(sender, player, args);
             default -> help(sender);
         }
         return true;
+    }
+
+    /**
+     * SPEC 27: /company town <args...> forwards to NPCs'
+     * companyTownCommand(playerId, args) — the subcommands (found,
+     * list, info, policy, treasury, rename, transfer, dissolve)
+     * live NPCs-side, where the town record does. Companies only
+     * gates the toggle and prints the lines NPCs returns; absent
+     * NPCs is a clean refusal, never a stack trace.
+     */
+    private void town(CommandSender sender, Player player, String[] args) {
+        if (!manager().companyTownsEnabled()) {
+            tell(sender, "&c" + com.argutus.companies.logic.CompanyTownMath.DISABLED_REFUSAL);
+            return;
+        }
+        String[] tail = Arrays.copyOfRange(args, 1, args.length);
+        List<String> lines = manager().npcsHook() == null ? null
+                : manager().npcsHook().companyTownCommand(player.getUniqueId(), tail);
+        if (lines == null) {
+            tell(sender, "&c" + com.argutus.companies.logic.CompanyTownMath.ABSENT_REFUSAL);
+            return;
+        }
+        if (lines.isEmpty()) {
+            tell(sender, com.argutus.companies.logic.CompanyTownMath.usage());
+            return;
+        }
+        for (String line : lines) {
+            tell(sender, line);
+        }
     }
 
     private void debt(CommandSender sender, Player player, String[] args) {
@@ -1869,6 +1899,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         tell(sender, "bank open|vault|book|applications|pending|apply|approve|counter|decline|confirmapp|loans|loan|prepay|cure|forgive|deposit|withdraw|sellloan|credit|execute|waivecapital|setrate|guarantee|microloans (SPEC 18)");
         tell(sender, "bank pending lists applications awaiting YOUR confirmation (yours, your company's, your faction's); bank apply borrows as you — add --company, --faction or --citizen to borrow as them instead");
         tell(sender, "market list|info|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim [self|company|faction] (SPEC 19 - valuation-priced shares, spread to HQ faction/endowment (SPEC 26); buy/sell print the quote first - append confirm to execute)");
+        tell(sender, "town found <name>|list|info|policy|treasury|rename|transfer|dissolve (SPEC 27 company towns - CEO administers, host faction law applies; needs ArgutusNPCs)");
     }
 
     @Override
@@ -1879,7 +1910,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                     "fire", "board", "deposit", "withdraw", "balance", "wage", "claim", "unclaim", "sethq", "sethome",
                     "home", "industry", "storage", "sell", "tenancy", "charter", "monopoly", "bless", "unholy",
                     "vassal", "requisition", "nationalize", "collectivize", "pushout", "strike", "debt", "contract",
-                    "spy", "bank", "market"));
+                    "spy", "bank", "market", "town"));
             // Completion offers only what the handler would accept from
             // this sender (pre-deploy NEW-4): the admin family refuses
             // non-admins, so it is offered to admins only.
@@ -1924,6 +1955,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 case "debt" -> out.addAll(List.of("pay", "buyout"));
                 case "contract" -> out.addAll(List.of("list", "post", "accept", "deliver", "done", "confirm", "cancel"));
                 case "spy" -> out.addAll(List.of("intel", "siphon", "mole"));
+                case "town" -> out.addAll(com.argutus.companies.logic.CompanyTownMath.SUBCOMMANDS);
                 case "bank" -> {
                     out.addAll(List.of("open", "vault", "book", "applications", "pending", "apply", "approve", "counter",
                             "decline", "confirmapp", "loans", "loan", "prepay", "cure", "forgive", "deposit", "withdraw", "sellloan",

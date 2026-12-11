@@ -466,6 +466,63 @@ public final class CompanyManager {
         return co == null ? null : co.hqClaimKey();
     }
 
+    // ---------- SPEC 27 company towns: Companies-side seams (1.3.25) ----------
+
+    /** company-towns.enabled toggle (DESIGN DEFAULT on, SPEC 27). */
+    public boolean companyTownsEnabled() {
+        return plugin.getConfig().getBoolean("company-towns.enabled", true);
+    }
+
+    /**
+     * The company-town facts contract (SPEC 27): the reflective read
+     * NPCs' CompaniesHook binds to judge town founding/administration.
+     * Null when no such company exists. Keys (CompanyTownMath.facts):
+     * name(String), ceo(String uuid), treasury(Double),
+     * hqFactionId(String, "" if none), tenancyGrants(List<String>
+     * faction uuids), charters(List<String>), claims(List<String>
+     * chunk keys), npcCeo(Boolean).
+     *
+     * hqFactionId is jurisdictionOf — the HQ claim's faction, else
+     * the home-faction anchor (cross-server: the HQ claim may sit on
+     * the peer while the anchor travels with the record) — the same
+     * jurisdiction routed charges pay (SPEC 26), and the host a
+     * wilderness founding falls back to. claims are THIS server's
+     * physical slice (the peer's claims live in its slice; the
+     * shared holdings index carries only counts). npcCeo follows
+     * CompanyTownMath.npcCeo's documented heuristic.
+     *
+     * Cross-server fresh (spine rule 1): a local copy is refreshed
+     * from the shared book before it is read (refreshCompany); a
+     * company known only to the shared book is read fresh from it
+     * (freshCompany), so NPCs on either server judges the same
+     * treasury/membership/standing the peer wrote seconds ago.
+     */
+    public Map<String, Object> companyTownFacts(UUID companyId) {
+        if (companyId == null) {
+            return null;
+        }
+        Company co = byId(companyId);
+        if (co != null) {
+            refreshCompany(co);
+        } else {
+            co = freshCompany(companyId);
+        }
+        if (co == null) {
+            return null;
+        }
+        FactionsHook.FactionInfo jurisdiction = jurisdictionOf(co);
+        boolean ceoIsCitizen = npcs != null && co.ceo() != null
+                && npcs.citizenName(co.ceo()) != null;
+        boolean ceoHasPlayed = co.ceo() != null
+                && Bukkit.getOfflinePlayer(co.ceo()).hasPlayedBefore();
+        return com.argutus.companies.logic.CompanyTownMath.facts(
+                co.name(), co.ceo(), co.treasury(),
+                jurisdiction == null ? "" : jurisdiction.id().toString(),
+                co.tenancyGrants(), co.charters(), co.claims(),
+                com.argutus.companies.logic.CompanyTownMath.npcCeo(
+                        co.npcBank(), ceoHasPlayed, ceoIsCitizen));
+    }
+
     /**
      * §71 state-levy seam: withdraw an assessed amount from a
      * company's treasury, honouring ONLY the §71 rows where the
@@ -1922,6 +1979,24 @@ public final class CompanyManager {
     }
 
     public void disbandCompany(Company co, String how, String actorName) {
+        // SPEC 27 dissolution notice FIRST, before any mutation or
+        // removal: NPCs converts the company's town(s) into
+        // independent host-faction towns (purse to the town pool,
+        // never destroyed) and may still read companyTownFacts while
+        // the record stands. Absent/pre-SPEC-27 NPCs logs once in the
+        // hook and returns false — it never blocks dissolution and
+        // never moves money on this side.
+        if (npcs != null) {
+            try {
+                if (npcs.companyDissolved(co.id(), co.name())) {
+                    plugin.getLogger().info("SPEC 27: dissolution notice for " + co.name()
+                            + " delivered to ArgutusNPCs - its company town(s) go independent.");
+                }
+            } catch (RuntimeException e) {
+                plugin.getLogger().warning("SPEC 27: dissolution notice for " + co.name()
+                        + " failed (" + e.getMessage() + ") - dissolution proceeds.");
+            }
+        }
         for (UUID member : co.allMembers()) {
             membership.remove(member);
             Player p = Bukkit.getPlayer(member);
