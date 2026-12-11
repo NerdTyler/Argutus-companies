@@ -3416,6 +3416,76 @@ write paths as everything else. Pure math: `GovernanceMath` (tested).
 
 No locked numbers changed; three new config defaults above.
 
+## 24. Deposit-jurisdiction contract tax (Companies 1.3.22, 2026-12-11)
+
+Tyler's order, verbatim: "make sure taxes are being collected
+depending on where the materials are being deposited" + "even if
+its a command or gui deposit", corrected same day: "for
+command/gui, it still applies to the chest that the materials are
+being deposited into". Before 1.3.22 a DELIVERY completion was
+taxed at the acceptor company's HQ government (player acceptors
+untaxed) and the NPC-director door paid the full reward with no
+tax/premium/discount at all.
+
+- **Doctrine (Tyler, 2026-12-11): companies pay taxes where they
+  are operating and based.** Based = HQ jurisdiction (charter,
+  climate, state levy, government tools - as today). Operating =
+  where the activity happens (contract chest deposit, this
+  section; exchange sale at the seller's chunk, section 12). A
+  tax paid to a faction that is neither is a defect.
+- **One jurisdiction, every door.** The materials land in the
+  contract's designated delivery chest, so the physical chest
+  door, `/company contract deliver` and the GUI Deliver button all
+  judge tax jurisdiction at that chest's claim owner. The actor's
+  location is never the jurisdiction. Rate = that faction's
+  government climate `tax-rate` (section 7 table, unchanged);
+  wilderness chest = no collector, rate 0.
+- **Tax lots.** Every actually-credited deposit records a lot
+  (jurisdiction faction id + government id at deposit time +
+  credited units), merged by jurisdiction, persisted in the local
+  store and the shared shard (`tax-lots`, RecordCodec), absorbed
+  and merge-preserved under the section 22 revision gate (lots
+  only grow; a stale copy never regresses them). A cross-server
+  race loser credits 0 and lots nothing; refunded items lot
+  nothing. Lots spanning jurisdictions (chest re-stamped or claim
+  changed mid-contract) apportion: completion tax =
+  `fundedTotal x sum(lotUnits / amount x lotRate)`, each
+  jurisdiction paid its slice into its faction treasury
+  (`DepositTaxMath`, pure, tested). Slices round to the cent;
+  net + slices == funded total exactly. A slice whose treasury
+  deposit fails refunds to the payer (LOW-6 pattern), never
+  destroyed, never announced as collected.
+- **Unstamped contracts** (no delivery point, or a point this
+  server cannot judge - peer-server chest, unloaded world) have no
+  chest to judge: poster jurisdiction (faction poster = that
+  faction; company poster = its HQ faction; player poster = their
+  faction), else acceptor HQ, else wilderness.
+- **Legacy share.** Units delivered before 1.3.22 carry no lots;
+  that share is judged at the stamped chest if present, else
+  acceptor HQ, else wilderness. No tax escape, no retroactive
+  repricing of completed contracts; old records load clean.
+- **Player acceptors** on DELIVERY contracts pay the same
+  deposit-jurisdiction tax (net deposit, slices to jurisdiction
+  treasuries, failed slice refunded to the player). SERVICE
+  contracts are unchanged (company: HQ tax; player: untaxed) -
+  the ruling is about materials. Gift-declared waiver (section
+  71) unchanged: no tax on a gift.
+- **NPC director door.** `CompanyManager.npcCompleteDelivery`
+  is the public settlement API: live-record guard (ACCEPTED +
+  DELIVERY + acceptor company match), exactly-once claim on the
+  shard, real completion (tax/premium/discount). Remaining units
+  lot at the stamped chest, else acceptor HQ (materials come out
+  of company storage - documented fallback). ArgutusNPCs 1.5.56
+  routes through it reflectively, falling back to the old
+  full-reward seam only when the method is absent (older
+  Companies jar), with a loud warning. The NPCs section 92.2
+  foreign-firm tariff is a separate levy and is untouched.
+- **Surfaces.** Completion announce names the tax and collecting
+  faction(s). Deposit feedback on all three doors names the
+  jurisdiction and rate identically; no new GUI screen.
+
+No locked numbers changed; no new config.
+
 ## Provenance
 Designed in chat 2026-11-26/27 from the Armada #general-chat riffing
 (all4mario's "Ecological Logging and Forestry Guild / E.L.F.", Mr.Finch's

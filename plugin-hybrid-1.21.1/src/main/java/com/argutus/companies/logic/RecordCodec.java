@@ -502,6 +502,16 @@ public final class RecordCodec {
         m.put("origin-town", enc(ct.originTown()));
         m.put("delivery-point", enc(ct.deliveryPoint()));
         m.put("origin-server", ct.originServer() == null ? "" : ct.originServer());
+        // Section 24 (1.3.22): deposit tax lots, "factionId|gov|units"
+        // joined by ';' (empty faction/gov = wilderness lot).
+        StringBuilder lots = new StringBuilder();
+        for (com.argutus.companies.model.Contract.TaxLot lot : ct.taxLots()) {
+            if (lots.length() > 0) lots.append(';');
+            lots.append(lot.factionId() == null ? "" : lot.factionId().toString())
+                    .append('|').append(lot.governmentId() == null ? "" : lot.governmentId())
+                    .append('|').append(lot.units());
+        }
+        m.put("tax-lots", lots.toString());
         stamps(m, ct.revision(), ct.writer());
         return m;
     }
@@ -534,6 +544,26 @@ public final class RecordCodec {
         ct.setDeliveryPoint(dec(m.get("delivery-point")));
         String origin = m.getOrDefault("origin-server", "");
         ct.setOriginServer(origin.isEmpty() ? null : origin);
+        // Section 24: old shards carry no tax-lots field - they load
+        // with no lots and the delivered count is the legacy share.
+        String lots = m.getOrDefault("tax-lots", "");
+        if (!lots.isEmpty()) {
+            java.util.List<com.argutus.companies.model.Contract.TaxLot> parsed = new java.util.ArrayList<>();
+            for (String entry : lots.split(";")) {
+                String[] f = entry.split("\\|", -1);
+                if (f.length != 3) continue;
+                try {
+                    int units = Integer.parseInt(f[2]);
+                    if (units <= 0) continue;
+                    parsed.add(new com.argutus.companies.model.Contract.TaxLot(
+                            f[0].isEmpty() ? null : UUID.fromString(f[0]),
+                            f[1].isEmpty() ? null : f[1], units));
+                } catch (IllegalArgumentException ignored) {
+                    // one malformed lot never sinks the record
+                }
+            }
+            ct.setTaxLots(parsed);
+        }
         ct.setRevision(pl(m, "revision"));
         ct.setWriter(m.get("writer"));
         return ct;

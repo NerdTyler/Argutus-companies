@@ -333,6 +333,26 @@ public final class CompanyStore {
                 ct.setGiftDeclared(c.getBoolean("gift-declared", false));
                 ct.setOriginTown(c.getString("origin-town"));
                 ct.setDeliveryPoint(c.getString("delivery-point"));
+                // Section 24 (1.3.22): deposit tax lots, same flat
+                // format as the shard codec; absent on old records
+                // (the delivered count is then the legacy share).
+                String lots = c.getString("tax-lots", "");
+                if (lots != null && !lots.isEmpty()) {
+                    java.util.List<Contract.TaxLot> parsed = new java.util.ArrayList<>();
+                    for (String entry : lots.split(";")) {
+                        String[] f = entry.split("\\|", -1);
+                        if (f.length != 3) continue;
+                        try {
+                            int units = Integer.parseInt(f[2]);
+                            if (units <= 0) continue;
+                            parsed.add(new Contract.TaxLot(
+                                    f[0].isEmpty() ? null : UUID.fromString(f[0]),
+                                    f[1].isEmpty() ? null : f[1], units));
+                        } catch (IllegalArgumentException ignored) {
+                        }
+                    }
+                    ct.setTaxLots(parsed);
+                }
                 out.add(ct);
             } catch (IllegalArgumentException e) {
                 logger.warning("Skipping malformed contract entry " + key + ": " + e.getMessage());
@@ -377,6 +397,14 @@ public final class CompanyStore {
             yml.set(p + "gift-declared", ct.giftDeclared());
             yml.set(p + "origin-town", ct.originTown());
             yml.set(p + "delivery-point", ct.deliveryPoint());
+            StringBuilder lots = new StringBuilder();
+            for (Contract.TaxLot lot : ct.taxLots()) {
+                if (lots.length() > 0) lots.append(';');
+                lots.append(lot.factionId() == null ? "" : lot.factionId().toString())
+                        .append('|').append(lot.governmentId() == null ? "" : lot.governmentId())
+                        .append('|').append(lot.units());
+            }
+            yml.set(p + "tax-lots", lots.toString());
         }
         write(contractsFile, yml);
     }

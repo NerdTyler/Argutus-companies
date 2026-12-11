@@ -8,9 +8,9 @@ import com.argutus.companies.model.Contract;
  * State contracts carry the poster government's contract-rate:
  * Fascist states pay cheaper (0.8x - the company makes it up in volume,
  * subsidy and safety), a Junta pays premium rates (1.25x, the extra
- * quarter funded from the faction treasury at completion). A state tax
- * is then taken by the government of the territory where the performing
- * company is HQ'd, and paid into that faction's treasury.
+ * quarter funded from the faction treasury at completion). Tax then
+ * follows SPEC section 24: DELIVERY contracts are taxed by deposit
+ * jurisdiction (DepositTaxMath), SERVICE company contracts at HQ.
  */
 public final class ContractMath {
 
@@ -82,7 +82,7 @@ public final class ContractMath {
         return reward * (1.0 - contractRate);
     }
 
-    /** Tax taken from a payout by the performing company's HQ government. */
+    /** Tax on a payout at a flat rate (SERVICE/HQ shape; DELIVERY uses DepositTaxMath). */
     public static double taxOn(double gross, double taxRate) {
         return gross * Math.max(0, Math.min(1, taxRate));
     }

@@ -3188,7 +3188,7 @@ public final class Menus implements Listener {
                     if (err != null) {
                         manager().msg(player, "&c" + err);
                     } else {
-                        manager().msg(player, "Delivered. Progress: " + ct.delivered() + "/" + ct.amount());
+                        manager().msg(player, "Delivered. Progress: " + ct.delivered() + "/" + ct.amount() + ". " + manager().depositJurisdictionLine(ct));
                     }
                     open(player, contractDetail(ct));
                 }

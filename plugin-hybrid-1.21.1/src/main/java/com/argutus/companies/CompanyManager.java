@@ -749,7 +749,9 @@ public final class CompanyManager {
                         return null;
                     }
                     int freshDelivered = fresh.delivered();
+                    java.util.List<Contract.TaxLot> freshLots = fresh.taxLots();
                     fresh.absorbFrom(ct);
+                    fresh.mergeTaxLots(freshLots); // section 24: lots never regress
                     // Delivered counts only ever grow (applyDelivery's
                     // own merge): a peer delivery that landed after
                     // the caller's refresh must not regress.
@@ -825,7 +827,9 @@ public final class CompanyManager {
                             return null;
                         }
                         int freshDelivered = fresh.delivered();
+                        java.util.List<Contract.TaxLot> freshLots = fresh.taxLots();
                         fresh.absorbFrom(ct);
+                        fresh.mergeTaxLots(freshLots); // section 24: lots never regress
                         fresh.setDelivered(Math.max(freshDelivered, ct.delivered()));
                         return com.argutus.companies.logic.RecordCodec.encodeContract(fresh);
                     });
@@ -3191,7 +3195,7 @@ public final class CompanyManager {
                 toRemove -= take;
             }
         }
-        int credited = applyDelivery(ct, give);
+        int credited = applyDelivery(ct, give, depositJurisdiction(ct));
         if (credited < give) {
             // The tally moved under us (22.3): the un-credited part
             // goes back into the hauler's hands - items never vanish
@@ -3215,9 +3219,11 @@ public final class CompanyManager {
      * quota flips the record to COMPLETED, so only that server pays
      * out. A lost race credits 0 and the caller refunds the items.
      */
-    private int applyDelivery(Contract ct, int give) {
+    private int applyDelivery(Contract ct, int give, Contract.TaxLot jurisdiction) {
         if (shared == null) {
             ct.setDelivered(ct.delivered() + give);
+            // Section 24: only actually-credited units create a tax lot.
+            ct.addTaxLot(jurisdiction.factionId(), jurisdiction.governmentId(), give);
             if (ct.delivered() >= ct.amount()) {
                 completeContract(ct);
                 // Audit-fix SMALL-3: a gift-declared completion was NOT
@@ -3256,6 +3262,9 @@ public final class CompanyManager {
                         return null;
                     }
                     fresh.setDelivered(fresh.delivered() + add);
+                    // Section 24: the lot rides the same gated write as
+                    // the tally - a race loser credits 0 and lots nothing.
+                    fresh.addTaxLot(jurisdiction.factionId(), jurisdiction.governmentId(), add);
                     credited.set(add);
                     if (fresh.delivered() >= fresh.amount()) {
                         fresh.setState(Contract.State.COMPLETED);
@@ -3332,7 +3341,230 @@ public final class CompanyManager {
      * deliverContract — the chest and the command are two doors into
      * one verification, and neither invents its own tally.
      */
-    public String creditChestDelivery(Player actor, Contract ct, int count) {
+    // ---------- deposit-jurisdiction tax (SPEC section 24, 1.3.22) ----------
+
+    private static Contract.TaxLot lotOf(FactionsHook.FactionInfo f) {
+        return f == null ? new Contract.TaxLot(null, null, 0)
+                : new Contract.TaxLot(f.id(), f.governmentId(), 0);
+    }
+
+    /** Tax jurisdiction of a physical location: its claim owner, else wilderness. */
+    private Contract.TaxLot jurisdictionAt(Location loc) {
+        if (loc == null || loc.getWorld() == null || factions == null) {
+            return new Contract.TaxLot(null, null, 0);
+        }
+        return lotOf(factions.claimOwnerAt(loc, null));
+    }
+
+    /**
+     * Jurisdiction of the contract's designated delivery chest, or
+     * null when there is no stamped point this server can judge
+     * (unstamped, world not loaded, or the chest sits on the peer
+     * server - a same-named world here is a different chest in
+     * different claims, section 22). A stamped chest in wilderness
+     * returns the wilderness lot, not null: no collector is a
+     * judgement, not an absence of one.
+     */
+    private Contract.TaxLot stampedJurisdiction(Contract ct) {
+        String[] p = ct.pointParts();
+        if (p == null) {
+            return null;
+        }
+        if (shared != null && ct.originServer() != null
+                && !ct.originServer().equals(shared.serverId())) {
+            return null;
+        }
+        World world = Bukkit.getWorld(p[0]);
+        if (world == null) {
+            return null;
+        }
+        return jurisdictionAt(new Location(world,
+                Integer.parseInt(p[1]), Integer.parseInt(p[2]), Integer.parseInt(p[3])));
+    }
+
+    /**
+     * Poster jurisdiction for an unstamped contract (no chest for
+     * the materials to land in): a faction poster is its own
+     * jurisdiction, a company poster judges by its HQ faction, a
+     * player poster by their faction. Null when none resolves.
+     */
+    private Contract.TaxLot posterJurisdiction(Contract ct) {
+        if (factions == null) {
+            return null;
+        }
+        FactionsHook.FactionInfo f = switch (ct.posterType()) {
+            case FACTION -> factions.byId(ct.posterId(), null);
+            case COMPANY -> {
+                Company pc = byId(ct.posterId());
+                yield pc == null ? null : hqFaction(pc);
+            }
+            case PLAYER -> factions.factionOf(ct.posterId());
+        };
+        if (f != null) {
+            return lotOf(f);
+        }
+        // A faction poster whose record no longer resolves still
+        // names its government on the contract stamp.
+        if (ct.posterType() == Contract.PosterType.FACTION && ct.posterGov() != null) {
+            return new Contract.TaxLot(ct.posterId(), ct.posterGov(), 0);
+        }
+        return null;
+    }
+
+    /** Acceptor company's HQ jurisdiction, or null (player acceptor / homeless). */
+    private Contract.TaxLot acceptorHqJurisdiction(Contract ct) {
+        if (ct.acceptorCompany() == null) {
+            return null;
+        }
+        Company co = byId(ct.acceptorCompany());
+        FactionsHook.FactionInfo hq = co == null ? null : hqFaction(co);
+        return hq == null ? null : lotOf(hq);
+    }
+
+    /**
+     * THE deposit jurisdiction (Tyler's ruling, 2026-12-11): taxes
+     * are collected depending on where the materials are deposited,
+     * and command/GUI are only interfaces - the materials land in
+     * the contract's designated delivery chest, so every door
+     * (physical chest, command, GUI) judges jurisdiction at that
+     * chest. The actor's location is NEVER the jurisdiction.
+     * Unstamped contracts have no chest: poster jurisdiction, else
+     * acceptor HQ, else wilderness (no collector).
+     */
+    private Contract.TaxLot depositJurisdiction(Contract ct) {
+        Contract.TaxLot stamped = stampedJurisdiction(ct);
+        if (stamped != null) {
+            return stamped;
+        }
+        Contract.TaxLot poster = posterJurisdiction(ct);
+        if (poster != null) {
+            return poster;
+        }
+        Contract.TaxLot hq = acceptorHqJurisdiction(ct);
+        return hq != null ? hq : new Contract.TaxLot(null, null, 0);
+    }
+
+    /**
+     * NPC-director jurisdiction: the same chest-first rule; the
+     * materials come out of company storage, so an unstamped (or
+     * peer-server-stamped) contract falls back to the acceptor HQ,
+     * else wilderness. Documented fallback, section 24.
+     */
+    private Contract.TaxLot npcJurisdiction(Contract ct) {
+        Contract.TaxLot stamped = stampedJurisdiction(ct);
+        if (stamped != null) {
+            return stamped;
+        }
+        Contract.TaxLot hq = acceptorHqJurisdiction(ct);
+        return hq != null ? hq : new Contract.TaxLot(null, null, 0);
+    }
+
+    /**
+     * Legacy-share jurisdiction (units delivered before 1.3.22, no
+     * lots): the stamped chest if present, else acceptor HQ, else
+     * wilderness - no tax escape, no repricing of completed work.
+     */
+    private Contract.TaxLot legacyJurisdiction(Contract ct) {
+        return npcJurisdiction(ct);
+    }
+
+    /**
+     * Deposit feedback naming the jurisdiction and rate, shared by
+     * the command, GUI and chest doors so the surfaces cannot drift.
+     */
+    public String depositJurisdictionLine(Contract ct) {
+        return depositJurisdictionLine(depositJurisdiction(ct));
+    }
+
+    private String depositJurisdictionLine(Contract.TaxLot j) {
+        if (j.factionId() == null) {
+            return "Deposit jurisdiction: wilderness - no state tax on this delivery.";
+        }
+        double rate = climateOf(j.governmentId()).taxRate();
+        String name = factions == null ? null
+                : java.util.Optional.ofNullable(factions.byId(j.factionId(), null))
+                        .map(FactionsHook.FactionInfo::name).orElse(null);
+        return "Deposit jurisdiction: " + (name == null ? "the collecting faction" : name)
+                + " (" + Math.round(rate * 100) + "% tax at completion).";
+    }
+
+    /**
+     * NPC completion API (section 24, 1.3.22): the ArgutusNPCs
+     * director settles an accepted DELIVERY contract through
+     * Companies' real completion - deposit-jurisdiction tax,
+     * premium funding and discount refund all apply, where the old
+     * reflective seam paid the full reward untouched. Guarded on
+     * the LIVE record (refresh first): ACCEPTED, DELIVERY, acceptor
+     * company exactly {@code companyId}; amounts are the record's
+     * own. Exactly-once: with the spine on, the COMPLETED flip is
+     * claimed on the shard under the revision gate and only the
+     * winner settles; degraded mode refuses (no money moves on a
+     * guess). The remaining units lot at the NPC jurisdiction
+     * (stamped chest, else acceptor HQ).
+     */
+    public boolean npcCompleteDelivery(UUID contractId, UUID companyId) {
+        if (contractId == null || companyId == null || sharedRefusalOrNull() != null) {
+            return false;
+        }
+        Contract ct = contracts.get(contractId);
+        if (ct == null) {
+            return false;
+        }
+        refreshContract(ct);
+        if (ct.state() != Contract.State.ACCEPTED || ct.kind() != Contract.Kind.DELIVERY
+                || !companyId.equals(ct.acceptorCompany())) {
+            return false;
+        }
+        Contract.TaxLot jurisdiction = npcJurisdiction(ct);
+        if (shared == null) {
+            int remaining = Math.max(0, ct.amount() - ct.delivered());
+            ct.setDelivered(ct.amount());
+            ct.addTaxLot(jurisdiction.factionId(), jurisdiction.governmentId(), remaining);
+            completeContract(ct);
+            save();
+            return true;
+        }
+        java.util.concurrent.atomic.AtomicBoolean won =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        var result = shared.mutate(
+                com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT, ct.id(), fields -> {
+                    won.set(false);
+                    Contract fresh;
+                    try {
+                        fresh = com.argutus.companies.logic.RecordCodec.decodeContract(fields);
+                    } catch (IllegalArgumentException e) {
+                        return null;
+                    }
+                    if (fresh.state() != Contract.State.ACCEPTED
+                            || fresh.kind() != Contract.Kind.DELIVERY
+                            || !companyId.equals(fresh.acceptorCompany())) {
+                        return null;
+                    }
+                    int remaining = Math.max(0, fresh.amount() - fresh.delivered());
+                    fresh.setDelivered(fresh.amount());
+                    fresh.addTaxLot(jurisdiction.factionId(), jurisdiction.governmentId(), remaining);
+                    fresh.setState(Contract.State.COMPLETED);
+                    won.set(true);
+                    return com.argutus.companies.logic.RecordCodec.encodeContract(fresh);
+                });
+        var snap = shared.readFresh(
+                com.argutus.companies.store.SharedRecordStore.Kind.CONTRACT, ct.id());
+        if (snap != null) {
+            try {
+                ct.absorbFrom(com.argutus.companies.logic.RecordCodec.decodeContract(snap.fields()));
+                contractBaselines.put(ct.id(), snap.fields());
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        if (result != com.argutus.companies.store.SharedRecordStore.MutateResult.OK || !won.get()) {
+            return false; // settled by the peer first - no money moves here
+        }
+        completeContract(ct);
+        save();
+        return true;
+    }
+
+    public String creditChestDelivery(Player actor, Contract ct, int count, Location chestLoc) {
         String refusal = sharedRefusalOrNull();
         if (refusal != null) {
             return refusal;
@@ -3348,13 +3580,22 @@ public final class CompanyManager {
         if (give <= 0) {
             return "The contract quota is already met.";
         }
-        if (applyDelivery(ct, give) <= 0) {
+        // Section 24: jurisdiction is the chest block itself.
+        Contract.TaxLot jurisdiction = chestLoc != null
+                ? jurisdictionAt(chestLoc) : depositJurisdiction(ct);
+        if (applyDelivery(ct, give, jurisdiction) <= 0) {
             // The tally was settled by the peer in the window; the
             // deposited items stay in the chest, as they always did
             // when a quota filled first.
             return "That contract was just settled on the other server.";
         }
+        msg(actor, depositJurisdictionLine(jurisdiction));
         return null;
+    }
+
+    /** Pre-1.3.22 signature: jurisdiction resolves from the stamped chest. */
+    public String creditChestDelivery(Player actor, Contract ct, int count) {
+        return creditChestDelivery(actor, ct, count, null);
     }
 
     public String requestCompletion(Player actor, Contract ct) {
@@ -3543,12 +3784,41 @@ public final class CompanyManager {
         }
         double total = ContractMath.fundedTotal(ct.reward(), ct.stateContract(),
                 posterClimate.contractRate(), premiumFunded);
+        // Section 24 (1.3.22): DELIVERY tax follows the deposit
+        // jurisdiction lots (the chest the materials landed in, every
+        // door alike), apportioned per credited unit, for company
+        // and player acceptors alike. SERVICE keeps the old shape:
+        // company acceptors taxed at HQ, player acceptors untaxed -
+        // Tyler's ruling is about materials. Gift waiver returned
+        // above, untaxed as before.
+        com.argutus.companies.logic.DepositTaxMath.Result tax;
+        if (ct.kind() == Contract.Kind.DELIVERY) {
+            java.util.List<com.argutus.companies.logic.DepositTaxMath.Lot> lots =
+                    new java.util.ArrayList<>();
+            for (Contract.TaxLot lot : ct.taxLots()) {
+                lots.add(new com.argutus.companies.logic.DepositTaxMath.Lot(
+                        lot.factionId(), lot.governmentId(), lot.units()));
+            }
+            Contract.TaxLot legacy = legacyJurisdiction(ct);
+            tax = com.argutus.companies.logic.DepositTaxMath.apportion(total, ct.amount(), lots,
+                    new com.argutus.companies.logic.DepositTaxMath.Lot(
+                            legacy.factionId(), legacy.governmentId(), 0),
+                    gov -> climateOf(gov).taxRate());
+        } else if (ct.acceptorCompany() != null) {
+            Contract.TaxLot hq = acceptorHqJurisdiction(ct);
+            tax = hq == null
+                    ? new com.argutus.companies.logic.DepositTaxMath.Result(total, 0, java.util.List.of())
+                    : com.argutus.companies.logic.DepositTaxMath.apportion(total, 1,
+                            java.util.List.of(new com.argutus.companies.logic.DepositTaxMath.Lot(
+                                    hq.factionId(), hq.governmentId(), 1)),
+                            null, gov -> climateOf(gov).taxRate());
+        } else {
+            tax = new com.argutus.companies.logic.DepositTaxMath.Result(total, 0, java.util.List.of());
+        }
+        double net = tax.net();
         if (ct.acceptorCompany() != null) {
             Company co = byId(ct.acceptorCompany());
             if (co != null) {
-                String hqGov = hqGovernment(co);
-                double tax = ContractMath.taxOn(total, climateOf(hqGov).taxRate());
-                double net = total - tax;
                 co.treasuryDeposit(net);
                 if (plugin.market() != null) {
                     // Related-party exclusion (19.5): a commonly-controlled
@@ -3562,22 +3832,54 @@ public final class CompanyManager {
                         plugin.market().noteRelatedPartyInflow(co.id(), net);
                     }
                 }
-                if (tax > 0) {
-                    FactionsHook.FactionInfo hq = hqFaction(co);
-                    if (hq != null && factions != null) {
-                        factions.treasuryDeposit(hq.id(), tax);
-                    }
-                }
+                String collected = payTaxSlices(ct, tax, slice -> co.treasuryDeposit(slice));
                 announce(co, "Contract complete: " + money(net) + " paid to the treasury"
-                        + (tax > 0 ? " (" + money(tax) + " state tax)" : "") + ".");
+                        + collected + ".");
             }
         } else if (ct.acceptorPlayer() != null) {
-            deposit(ct.acceptorPlayer(), total);
+            deposit(ct.acceptorPlayer(), net);
+            String collected = payTaxSlices(ct, tax,
+                    slice -> deposit(ct.acceptorPlayer(), slice));
             Player p = Bukkit.getPlayer(ct.acceptorPlayer());
             if (p != null) {
-                msg(p, "Contract complete: " + money(total) + " paid.");
+                msg(p, "Contract complete: " + money(net) + " paid" + collected + ".");
             }
         }
+    }
+
+    /**
+     * Pay each jurisdiction its tax slice into its faction treasury.
+     * LOW-6 pattern (exchange precedent): a slice whose treasury
+     * deposit fails is refunded to the payer, never destroyed, and
+     * is not announced as collected. Returns the announce segment
+     * naming the tax and collecting faction(s), or "" when no tax
+     * was collected.
+     */
+    private String payTaxSlices(Contract ct,
+                                com.argutus.companies.logic.DepositTaxMath.Result tax,
+                                java.util.function.DoubleConsumer refundToPayer) {
+        java.util.List<String> parts = new java.util.ArrayList<>();
+        for (com.argutus.companies.logic.DepositTaxMath.Slice slice : tax.slices()) {
+            if (slice.amount() <= 0 || slice.factionId() == null) {
+                continue;
+            }
+            boolean paid = factions != null
+                    && factions.treasuryDeposit(slice.factionId(), slice.amount());
+            if (!paid) {
+                refundToPayer.accept(slice.amount());
+                plugin.getLogger().warning("Contract tax deposit of " + money(slice.amount())
+                        + " to faction " + slice.factionId() + " failed - refunded to the payer"
+                        + " (section 24, LOW-6).");
+                continue;
+            }
+            FactionsHook.FactionInfo f = factions.byId(slice.factionId(), null);
+            parts.add(money(slice.amount()) + " to " + (f == null ? "the collecting faction" : f.name()));
+        }
+        if (parts.isEmpty()) {
+            return "";
+        }
+        String label = ct.kind() == Contract.Kind.DELIVERY ? "deposit tax" : "state tax";
+        return " (" + label + ": " + String.join(", ", parts) + ")";
     }
 
     /** Minute tick: expire stale contracts and refund their escrow. */

@@ -660,7 +660,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                     if (e != null) {
                         err(sender, e);
                     } else {
-                        tell(sender, "Delivered. Progress: " + ct.delivered() + "/" + ct.amount());
+                        tell(sender, "Delivered. Progress: " + ct.delivered() + "/" + ct.amount() + ". " + manager().depositJurisdictionLine(ct));
                     }
                 }
             }

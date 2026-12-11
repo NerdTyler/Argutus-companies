@@ -2,6 +2,9 @@ package com.argutus.companies.model;
 
 import org.bukkit.Material;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 
 /**
@@ -67,6 +70,19 @@ public final class Contract {
      * before 1.3.19 until the migration stamps them.
      */
     private String originServer;
+    /**
+     * Deposit tax lots (SPEC section 24, 1.3.22): one entry per
+     * deposit jurisdiction actually credited toward this contract —
+     * the claim-owning faction at the deposit location (null =
+     * wilderness, no collector), its government id at deposit time,
+     * and the credited units. Completion tax is apportioned over
+     * these lots; delivered units with no lot are the legacy share.
+     * Lots only ever grow and merge by jurisdiction.
+     */
+    public record TaxLot(UUID factionId, String governmentId, int units) {
+    }
+
+    private final List<TaxLot> taxLots = new ArrayList<>();
     /** Spine stamps of the shared record (section 20 rule 3); local books leave them 0/null. */
     private long revision;
     private String writer;
@@ -191,6 +207,66 @@ public final class Contract {
                 description, reward, openToIndividuals, createdAt, expiresAt, true);
     }
 
+    /** Credited deposit tax lots, merged by jurisdiction (section 24). */
+    public List<TaxLot> taxLots() { return List.copyOf(taxLots); }
+
+    /** Total units carrying a tax lot; delivered() minus this is the legacy share. */
+    public int taxLotUnits() {
+        int n = 0;
+        for (TaxLot lot : taxLots) n += lot.units();
+        return n;
+    }
+
+    /** Record credited units under a deposit jurisdiction (merges same faction+government). */
+    public void addTaxLot(UUID factionId, String governmentId, int units) {
+        if (units <= 0) return;
+        for (int i = 0; i < taxLots.size(); i++) {
+            TaxLot lot = taxLots.get(i);
+            if (Objects.equals(lot.factionId(), factionId)
+                    && Objects.equals(lot.governmentId(), governmentId)) {
+                taxLots.set(i, new TaxLot(factionId, governmentId, lot.units() + units));
+                return;
+            }
+        }
+        taxLots.add(new TaxLot(factionId, governmentId, units));
+    }
+
+    /** Replace the lots wholesale (store/codec load path). */
+    public void setTaxLots(List<TaxLot> lots) {
+        taxLots.clear();
+        if (lots != null) {
+            for (TaxLot lot : lots) {
+                if (lot != null) addTaxLot(lot.factionId(), lot.governmentId(), lot.units());
+            }
+        }
+    }
+
+    /**
+     * Monotonic lot merge for the shared-board publish/claim paths
+     * (section 24): lots only grow, so per jurisdiction the larger
+     * count wins and a stale local copy can never regress the fresh
+     * record's lots (the delivered-count max rule, applied to lots).
+     */
+    public void mergeTaxLotsFrom(Contract other) {
+        if (other != null) mergeTaxLots(other.taxLots);
+    }
+
+    public void mergeTaxLots(List<TaxLot> lots) {
+        if (lots == null) return;
+        for (TaxLot lot : lots) {
+            int have = 0;
+            for (TaxLot mine : taxLots) {
+                if (Objects.equals(mine.factionId(), lot.factionId())
+                        && Objects.equals(mine.governmentId(), lot.governmentId())) {
+                    have = mine.units();
+                }
+            }
+            if (lot.units() > have) {
+                addTaxLot(lot.factionId(), lot.governmentId(), lot.units() - have);
+            }
+        }
+    }
+
     public String originServer() { return originServer; }
     public void setOriginServer(String v) { this.originServer = v; }
     public long revision() { return revision; }
@@ -220,6 +296,7 @@ public final class Contract {
         this.originTown = fresh.originTown;
         this.deliveryPoint = fresh.deliveryPoint;
         this.originServer = fresh.originServer;
+        setTaxLots(fresh.taxLots);
         this.revision = fresh.revision;
         this.writer = fresh.writer;
     }

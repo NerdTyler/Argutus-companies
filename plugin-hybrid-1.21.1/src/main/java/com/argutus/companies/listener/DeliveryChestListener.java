@@ -71,6 +71,16 @@ public final class DeliveryChestListener implements Listener {
         return null;
     }
 
+    /** The designated chest block among the candidates (the tax jurisdiction, SPEC section 24). */
+    private Location guardedChestLocation(Player player, List<Location> candidates) {
+        for (Location loc : candidates) {
+            if (manager().deliveryContractFor(player, loc) != null) {
+                return loc;
+            }
+        }
+        return null;
+    }
+
     /** A chest block plus the other half when it is one side of a double chest. */
     private List<Location> chestCandidates(Block block) {
         List<Location> out = new ArrayList<>();
@@ -121,10 +131,12 @@ public final class DeliveryChestListener implements Listener {
         if (!(event.getWhoClicked() instanceof Player player) || !isChestInventory(event.getInventory())) {
             return;
         }
-        Contract ct = guardedContract(player, chestCandidates(event.getInventory()));
+        List<Location> candidates = chestCandidates(event.getInventory());
+        Contract ct = guardedContract(player, candidates);
         if (ct == null) {
             return;
         }
+        Location chestLoc = guardedChestLocation(player, candidates);
         Material mat = Material.matchMaterial(ct.item() == null ? "" : ct.item());
         ItemStack cursor = player.getItemOnCursor();
         ItemStack current = event.getCurrentItem();
@@ -138,8 +150,8 @@ public final class DeliveryChestListener implements Listener {
                         + " for your accepted contract — nothing else goes in, and nothing comes back out.");
             }
             case CREDIT_CURSOR -> credit(player, ct, mat,
-                    event.getAction() == InventoryAction.PLACE_ONE ? 1 : cursor.getAmount(), event.getInventory());
-            case CREDIT_STACK -> credit(player, ct, mat, current == null ? 0 : current.getAmount(), event.getInventory());
+                    event.getAction() == InventoryAction.PLACE_ONE ? 1 : cursor.getAmount(), event.getInventory(), chestLoc);
+            case CREDIT_STACK -> credit(player, ct, mat, current == null ? 0 : current.getAmount(), event.getInventory(), chestLoc);
             case PASS -> {
                 // the hauler's own inventory housekeeping — no chest involvement
             }
@@ -169,7 +181,7 @@ public final class DeliveryChestListener implements Listener {
     }
 
     /** Credit what an allowed deposit actually lands, computed from the pre-click chest. */
-    private void credit(Player player, Contract ct, Material mat, int offered, Inventory chest) {
+    private void credit(Player player, Contract ct, Material mat, int offered, Inventory chest, Location chestLoc) {
         if (mat == null || offered <= 0) {
             return;
         }
@@ -186,7 +198,7 @@ public final class DeliveryChestListener implements Listener {
         int space = DeliveryChestMath.spaceFor(amounts, empty, mat.getMaxStackSize());
         int placed = DeliveryChestMath.placed(offered, space);
         if (placed > 0) {
-            manager().creditChestDelivery(player, ct, placed);
+            manager().creditChestDelivery(player, ct, placed, chestLoc);
         }
     }
 }

@@ -56,6 +56,7 @@ class ContractCodecTest {
         assertEquals(ct.originServer(), back.originServer());
         assertEquals(ct.revision(), back.revision());
         assertEquals(ct.writer(), back.writer());
+        assertEquals(ct.taxLots(), back.taxLots());
     }
 
     @Test
@@ -119,6 +120,31 @@ class ContractCodecTest {
         assertRoundTrip(ct);
         assertNull(RecordCodec.decodeContract(RecordCodec.encodeContract(ct)).posterGov());
         assertNull(RecordCodec.decodeContract(RecordCodec.encodeContract(ct)).originServer());
+    }
+
+    /** Section 24 (1.3.22): deposit tax lots ride the shard, wilderness lot included. */
+    @Test
+    void taxLotsRoundTrip() {
+        Contract ct = base(Contract.Kind.DELIVERY);
+        ct.setState(Contract.State.ACCEPTED);
+        ct.setAcceptorCompany(UUID.randomUUID());
+        ct.setDelivered(64);
+        ct.addTaxLot(UUID.randomUUID(), "fascist", 40);
+        ct.addTaxLot(null, null, 24);
+        ct.setOriginServer("vanilla");
+        assertRoundTrip(ct);
+    }
+
+    /** Section 24: a pre-1.3.22 shard without tax-lots loads with no lots (legacy share). */
+    @Test
+    void oldShardWithoutTaxLotsLoads() {
+        Contract ct = base(Contract.Kind.DELIVERY);
+        ct.setDelivered(30);
+        Map<String, String> fields = RecordCodec.encodeContract(ct);
+        fields.remove("tax-lots");
+        Contract back = RecordCodec.decodeContract(fields);
+        assertEquals(30, back.delivered());
+        assertEquals(java.util.List.of(), back.taxLots());
     }
 
     /** A shard naming an item this server cannot resolve still decodes (the restore path). */
