@@ -944,7 +944,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
 
     private void market(CommandSender sender, Player player, String[] args) {
         if (args.length < 2) {
-            tell(sender, "Usage: /company market list|info|earnings|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim|admin");
+            tell(sender, "Usage: /company market list|info|earnings|portfolio|buy|sell|short|cover|margin|bond|index|listcompany|delist|dividend|control|boardclaim|admin");
             return;
         }
         switch (args[1].toLowerCase()) {
@@ -960,6 +960,8 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                             + String.format("%+.1f", chg) + "% at the close) · " + l.outstanding()
                             + " shares out · treasury " + CompanyManager.money(co.treasury()));
                 }
+                tell(sender, market().marketWaveBLine());
+                tell(sender, market().indexLine());
             }
             case "info" -> {
                 Company co = args.length >= 3 ? named(sender, joinFrom(args, 2)) : null;
@@ -997,8 +999,20 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 if (!any) {
                     tell(sender, " (no holdings)");
                 }
+                for (Company co : market().listedCompanies()) {
+                    MarketListing l = market().listing(co);
+                    if (l.shorts().containsKey(h.key())) {
+                        tell(sender, " - " + market().marginLine(h, co));
+                    }
+                }
+                tell(sender, " - Bonds held: " + CompanyManager.money(market().bondValueOf(h)) + " market value");
+                tell(sender, " - " + market().indexPositionLine(h));
             }
             case "buy", "sell" -> marketTrade(sender, player, args, args[1].equalsIgnoreCase("buy"));
+            case "short", "cover" -> marketShortCover(sender, player, args, args[1].equalsIgnoreCase("short"));
+            case "margin" -> marketMargin(sender, player, args);
+            case "bond" -> marketBond(sender, player, args);
+            case "index" -> marketIndex(sender, player, args);
             case "listcompany" -> {
                 Company co = manager().companyOf(player.getUniqueId());
                 if (co == null) {
@@ -1061,7 +1075,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             }
             case "control", "boardclaim" -> marketControl(sender, player, args, args[1].equalsIgnoreCase("control"));
             case "admin" -> marketAdmin(sender, Arrays.copyOfRange(args, 2, args.length));
-            default -> tell(sender, "Usage: /company market list|info|earnings|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim|admin");
+            default -> tell(sender, "Usage: /company market list|info|earnings|portfolio|buy|sell|short|cover|margin|bond|index|listcompany|delist|dividend|control|boardclaim|admin");
         }
     }
 
@@ -1100,6 +1114,9 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         }
         tell(sender, market().earningsReportLine(co.id()));
         tell(sender, market().marketMakerLine(co.id()));
+        tell(sender, market().shortInterestLine(co));
+        String bond = market().bondLine(co.id());
+        tell(sender, bond.equals("none") ? "Bonds: none live." : bond);
     }
 
     /** Parsed text market-trade grammar: market buy|sell <company...> <shares> [mode] [confirm]. */
@@ -1263,6 +1280,421 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         }
         err(sender, control ? market().exerciseControl(player, h, co, nominee)
                 : market().claimBoardSeat(player, h, co, nominee));
+    }
+
+    // ---------- SPEC 32 wave B text parity: short|cover|margin|bond|index ----------
+
+    /** Resolve a bond issuer name: a company first, then a faction. Null (with a message) when neither. */
+    private java.util.UUID issuerNamed(CommandSender sender, String name) {
+        java.util.List<Company> matches = manager().nameMatches(name);
+        if (matches.size() == 1) {
+            return matches.get(0).id();
+        }
+        if (matches.size() > 1) {
+            named(sender, name); // prints the ambiguity refusal
+            return null;
+        }
+        if (manager().factions() != null) {
+            var f = manager().factions().byName(name, null);
+            if (f != null) {
+                return f.id();
+            }
+        }
+        tell(sender, "&cNo company or faction named " + name + ".");
+        return null;
+    }
+
+    private MarketMath.Holder waveBHolder(CommandSender sender, Player player, String mode) {
+        MarketMath.Holder h = market().resolveHolder(player, mode);
+        if (h == null) {
+            tell(sender, "&cYou have no " + mode + " to act for.");
+            return null;
+        }
+        String auth = market().authorizeHolder(player, h);
+        if (auth != null) {
+            tell(sender, "&c" + auth);
+            return null;
+        }
+        return h;
+    }
+
+    /** market short|cover <company...> <shares> [mode] [confirm] - quote first, like buy/sell. */
+    private void marketShortCover(CommandSender sender, Player player, String[] args, boolean shorting) {
+        String verb = shorting ? "short" : "cover";
+        TradeParse parsed = parseTradeArgs(args);
+        if (parsed == null) {
+            tell(sender, "Usage: /company market " + verb + " <company> <shares> [self|company|faction] [confirm]");
+            return;
+        }
+        int shares;
+        try {
+            shares = Integer.parseInt(parsed.sharesToken());
+        } catch (NumberFormatException e) {
+            tell(sender, "&cShare count must be a whole number.");
+            return;
+        }
+        Company co = named(sender, parsed.companyName());
+        if (co == null) {
+            return;
+        }
+        MarketMath.Holder h = waveBHolder(sender, player, parsed.mode());
+        if (h == null) {
+            return;
+        }
+        String key = verb + "|" + co.id() + "|" + shares + "|" + parsed.mode();
+        if (!parsed.confirm()) {
+            MarketListing l = market().listing(co);
+            if (l == null || !l.listed()) {
+                tell(sender, "&c" + co.name() + " is not listed on the stock market.");
+                return;
+            }
+            pendingTrades.put(player.getUniqueId(), key);
+            tell(sender, (shorting ? "Short " : "Cover ") + shares + " shares of " + co.name()
+                    + " at the close price " + CompanyManager.money(l.lastPrice()) + "/share");
+            tell(sender, shorting
+                    ? "Borrowed shares sell into the treasury redemption; proceeds + initial margin sit in escrow, borrow fees accrue daily, equity below maintenance at a close is liquidated."
+                    : market().marginLine(h, co));
+            tell(sender, "Acting as: " + market().holderName(h));
+            tell(sender, "Run /company market " + verb + " " + co.name() + " " + shares
+                    + (parsed.mode().equals("self") ? "" : " " + parsed.mode()) + " confirm to execute.");
+            return;
+        }
+        if (!key.equals(pendingTrades.remove(player.getUniqueId()))) {
+            tell(sender, "&cNo matching quote - run it without 'confirm' first to see the quote.");
+            return;
+        }
+        String error = shorting ? market().openShort(h, co, shares)
+                : market().coverShort(h, co, shares, false);
+        err(sender, error);
+        if (error == null) {
+            tell(sender, market().marginLine(h, co));
+        }
+    }
+
+    /** market margin <company...> [mode] | margin add|withdraw <company...> <amount> [mode]. */
+    private void marketMargin(CommandSender sender, Player player, String[] args) {
+        if (args.length >= 3 && (args[2].equalsIgnoreCase("add") || args[2].equalsIgnoreCase("withdraw"))) {
+            boolean withdraw = args[2].equalsIgnoreCase("withdraw");
+            // Reuse the trade grammar on a shifted view: amount is the shares token.
+            String[] shifted = new String[args.length - 1];
+            shifted[0] = args[0];
+            shifted[1] = args[1];
+            System.arraycopy(args, 3, shifted, 2, args.length - 3);
+            TradeParse parsed = parseTradeArgs(shifted);
+            if (parsed == null) {
+                tell(sender, "Usage: /company market margin " + (withdraw ? "withdraw" : "add")
+                        + " <company> <amount> [self|company|faction]");
+                return;
+            }
+            double amount;
+            try {
+                amount = Double.parseDouble(parsed.sharesToken());
+            } catch (NumberFormatException e) {
+                tell(sender, "&cAmount must be a number.");
+                return;
+            }
+            Company co = named(sender, parsed.companyName());
+            if (co == null) {
+                return;
+            }
+            MarketMath.Holder h = waveBHolder(sender, player, parsed.mode());
+            if (h == null) {
+                return;
+            }
+            err(sender, market().adjustMargin(h, co, amount, withdraw));
+            tell(sender, market().marginLine(h, co));
+            return;
+        }
+        // Readout: margin <company...> [mode]
+        int end = args.length;
+        String mode = "self";
+        if (end > 3) {
+            String last = args[end - 1].toLowerCase();
+            if (last.equals("self") || last.equals("company") || last.equals("faction")) {
+                mode = last;
+                end--;
+            }
+        }
+        if (end < 3) {
+            tell(sender, "Usage: /company market margin <company> [mode] | margin add|withdraw <company> <amount> [mode]");
+            return;
+        }
+        Company co = named(sender, joinRange(args, 2, end));
+        if (co == null) {
+            return;
+        }
+        MarketMath.Holder h = market().resolveHolder(player, mode);
+        if (h == null) {
+            tell(sender, "&cYou have no " + mode + " to act for.");
+            return;
+        }
+        tell(sender, market().marginLine(h, co));
+        tell(sender, market().shortInterestLine(co));
+    }
+
+    /** market bond info|buy|issue|offer|accept|cancel|offers ... (SPEC 32). */
+    private void marketBond(CommandSender sender, Player player, String[] args) {
+        if (args.length < 3) {
+            tell(sender, "Usage: /company market bond info|buy|issue|offer|accept|cancel|offers ...");
+            return;
+        }
+        switch (args[2].toLowerCase()) {
+            case "info" -> {
+                if (args.length < 4) {
+                    tell(sender, "Usage: /company market bond info <company|faction>");
+                    return;
+                }
+                java.util.UUID issuer = issuerNamed(sender, joinFrom(args, 3));
+                if (issuer != null) {
+                    String line = market().bondLine(issuer);
+                    tell(sender, line.equals("none")
+                            ? "No live bonds from that issuer - buying auto-issues at the credit-priced coupon if net worth allows."
+                            : line);
+                    tell(sender, market().bondOffersLine(issuer));
+                }
+            }
+            case "offers" -> {
+                if (args.length < 4) {
+                    tell(sender, "Usage: /company market bond offers <company|faction>");
+                    return;
+                }
+                java.util.UUID issuer = issuerNamed(sender, joinFrom(args, 3));
+                if (issuer != null) {
+                    tell(sender, market().bondOffersLine(issuer));
+                }
+            }
+            case "buy" -> {
+                // bond buy <issuer...> <amount> [mode] [confirm]
+                String[] shifted = new String[args.length - 1];
+                shifted[0] = args[0];
+                shifted[1] = args[1];
+                System.arraycopy(args, 3, shifted, 2, args.length - 3);
+                TradeParse parsed = parseTradeArgs(shifted);
+                if (parsed == null) {
+                    tell(sender, "Usage: /company market bond buy <company|faction> <amount> [self|company|faction] [confirm]");
+                    return;
+                }
+                double amount;
+                try {
+                    amount = Double.parseDouble(parsed.sharesToken());
+                } catch (NumberFormatException e) {
+                    tell(sender, "&cAmount must be a number.");
+                    return;
+                }
+                java.util.UUID issuer = issuerNamed(sender, parsed.companyName());
+                if (issuer == null) {
+                    return;
+                }
+                MarketMath.Holder h = waveBHolder(sender, player, parsed.mode());
+                if (h == null) {
+                    return;
+                }
+                String key = "bondbuy|" + issuer + "|" + amount + "|" + parsed.mode();
+                if (!parsed.confirm()) {
+                    pendingTrades.put(player.getUniqueId(), key);
+                    String line = market().bondLine(issuer);
+                    tell(sender, line.equals("none")
+                            ? "No live issue - this buy auto-issues at the credit-priced coupon."
+                            : line);
+                    tell(sender, "Buy up to " + CompanyManager.money(amount) + " of bonds as "
+                            + market().holderName(h) + "; proceeds go to the issuer treasury.");
+                    tell(sender, "Run the same command with 'confirm' appended to execute.");
+                    return;
+                }
+                if (!key.equals(pendingTrades.remove(player.getUniqueId()))) {
+                    tell(sender, "&cNo matching quote - run it without 'confirm' first.");
+                    return;
+                }
+                err(sender, market().buyBond(h, issuer, amount));
+            }
+            case "issue" -> {
+                // bond issue <face> <couponPercent> <termDays> [company|faction]
+                if (args.length < 6) {
+                    tell(sender, "Usage: /company market bond issue <face> <coupon%> <termDays> [company|faction]");
+                    return;
+                }
+                double face;
+                double coupon;
+                int term;
+                try {
+                    face = Double.parseDouble(args[3]);
+                    coupon = Double.parseDouble(args[4]);
+                    term = Integer.parseInt(args[5]);
+                } catch (NumberFormatException e) {
+                    tell(sender, "&cFace, coupon and term must be numbers.");
+                    return;
+                }
+                String mode = args.length >= 7 ? args[6].toLowerCase() : "company";
+                java.util.UUID issuer;
+                if (mode.equals("faction")) {
+                    var f = manager().factions() == null ? null
+                            : manager().factions().factionOf(player.getUniqueId());
+                    if (f == null || f.rankLevelOfCaller() < 2) {
+                        tell(sender, "&cOnly faction leadership (Officer+) issue faction bonds.");
+                        return;
+                    }
+                    issuer = f.id();
+                } else {
+                    Company co = manager().companyOf(player.getUniqueId());
+                    if (co == null || co.roleOf(player.getUniqueId()) != Role.CEO) {
+                        tell(sender, "&cOnly the CEO issues company bonds.");
+                        return;
+                    }
+                    issuer = co.id();
+                }
+                err(sender, market().issueBondCore(issuer, face, coupon, term));
+            }
+            case "offer" -> {
+                // bond offer <issuer...> <face> <pricePerFace> [mode]
+                int end = args.length;
+                String mode = "self";
+                if (end > 5) {
+                    String last = args[end - 1].toLowerCase();
+                    if (last.equals("self") || last.equals("company") || last.equals("faction")) {
+                        mode = last;
+                        end--;
+                    }
+                }
+                if (end < 6) {
+                    tell(sender, "Usage: /company market bond offer <company|faction> <face> <pricePerFace> [mode]");
+                    return;
+                }
+                double face;
+                double price;
+                try {
+                    face = Double.parseDouble(args[end - 2]);
+                    price = Double.parseDouble(args[end - 1]);
+                } catch (NumberFormatException e) {
+                    tell(sender, "&cFace and price must be numbers.");
+                    return;
+                }
+                java.util.UUID issuer = issuerNamed(sender, joinRange(args, 3, end - 2));
+                if (issuer == null) {
+                    return;
+                }
+                MarketMath.Holder h = waveBHolder(sender, player, mode);
+                if (h == null) {
+                    return;
+                }
+                err(sender, market().offerBond(h, issuer, face, price));
+            }
+            case "accept" -> {
+                // bond accept <issuer...> <sellerPlayer> [mode]
+                int end = args.length;
+                String mode = "self";
+                if (end > 5) {
+                    String last = args[end - 1].toLowerCase();
+                    if (last.equals("self") || last.equals("company") || last.equals("faction")) {
+                        mode = last;
+                        end--;
+                    }
+                }
+                if (end < 5) {
+                    tell(sender, "Usage: /company market bond accept <company|faction> <sellerPlayer> [mode]");
+                    return;
+                }
+                Player seller = online(sender, args[end - 1]);
+                if (seller == null) {
+                    return;
+                }
+                java.util.UUID issuer = issuerNamed(sender, joinRange(args, 3, end - 1));
+                if (issuer == null) {
+                    return;
+                }
+                MarketMath.Holder h = waveBHolder(sender, player, mode);
+                if (h == null) {
+                    return;
+                }
+                String sellerKey = new MarketMath.Holder(MarketMath.HolderType.PLAYER,
+                        seller.getUniqueId()).key();
+                err(sender, market().acceptBondOffer(h, issuer, sellerKey));
+            }
+            case "cancel" -> {
+                int end = args.length;
+                String mode = "self";
+                if (end > 4) {
+                    String last = args[end - 1].toLowerCase();
+                    if (last.equals("self") || last.equals("company") || last.equals("faction")) {
+                        mode = last;
+                        end--;
+                    }
+                }
+                if (end < 4) {
+                    tell(sender, "Usage: /company market bond cancel <company|faction> [mode]");
+                    return;
+                }
+                java.util.UUID issuer = issuerNamed(sender, joinRange(args, 3, end));
+                if (issuer == null) {
+                    return;
+                }
+                MarketMath.Holder h = waveBHolder(sender, player, mode);
+                if (h == null) {
+                    return;
+                }
+                err(sender, market().cancelBondOffers(h, issuer));
+            }
+            default -> tell(sender, "Usage: /company market bond info|buy|issue|offer|accept|cancel|offers ...");
+        }
+    }
+
+    /** market index [mode] | index buy|sell <amount> [mode] [confirm] (SPEC 32). */
+    private void marketIndex(CommandSender sender, Player player, String[] args) {
+        if (args.length >= 3 && (args[2].equalsIgnoreCase("buy") || args[2].equalsIgnoreCase("sell"))) {
+            boolean buy = args[2].equalsIgnoreCase("buy");
+            if (args.length < 4) {
+                tell(sender, "Usage: /company market index " + (buy ? "buy" : "sell")
+                        + " <amount> [self|company|faction] [confirm]");
+                return;
+            }
+            double amount;
+            try {
+                amount = Double.parseDouble(args[3]);
+            } catch (NumberFormatException e) {
+                tell(sender, "&cAmount must be a number.");
+                return;
+            }
+            String mode = "self";
+            boolean confirm = false;
+            for (int i = 4; i < args.length; i++) {
+                String a = args[i].toLowerCase();
+                if (a.equals("confirm")) {
+                    confirm = true;
+                } else if (a.equals("self") || a.equals("company") || a.equals("faction")) {
+                    mode = a;
+                }
+            }
+            MarketMath.Holder h = waveBHolder(sender, player, mode);
+            if (h == null) {
+                return;
+            }
+            String key = "index" + (buy ? "buy" : "sell") + "|" + amount + "|" + mode;
+            if (!confirm) {
+                pendingTrades.put(player.getUniqueId(), key);
+                tell(sender, market().indexLine());
+                tell(sender, (buy ? "Buy " : "Redeem ") + CompanyManager.money(amount)
+                        + " of index units as " + market().holderName(h)
+                        + " (management fee applies; the fund holds actual constituent shares).");
+                tell(sender, "Run the same command with 'confirm' appended to execute.");
+                return;
+            }
+            if (!key.equals(pendingTrades.remove(player.getUniqueId()))) {
+                tell(sender, "&cNo matching quote - run it without 'confirm' first.");
+                return;
+            }
+            String error = buy ? market().buyIndex(h, amount) : market().sellIndex(h, amount);
+            err(sender, error);
+            if (error == null) {
+                tell(sender, market().indexPositionLine(h));
+            }
+            return;
+        }
+        String mode = args.length >= 3 ? args[2] : "self";
+        MarketMath.Holder h = market().resolveHolder(player, mode);
+        tell(sender, market().indexLine());
+        tell(sender, market().marketWaveBLine());
+        if (h != null) {
+            tell(sender, market().indexPositionLine(h));
+        }
     }
 
     private void marketAdmin(CommandSender sender, String[] args) {
@@ -2083,7 +2515,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         tell(sender, "spy intel|siphon <company> · spy mole <company>|end");
         tell(sender, "bank open|vault|book|applications|pending|apply|approve|counter|decline|confirmapp|loans|loan|prepay|cure|forgive|deposit|withdraw|sellloan|credit|execute|waivecapital|setrate|guarantee|microloans (SPEC 18)");
         tell(sender, "bank pending lists applications awaiting YOUR confirmation (yours, your company's, your faction's); bank apply borrows as you — add --company, --faction or --citizen to borrow as them instead");
-        tell(sender, "market list|info|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim [self|company|faction] (SPEC 19 - valuation-priced shares, spread to HQ faction/endowment (SPEC 26); buy/sell print the quote first - append confirm to execute)");
+        tell(sender, "market list|info|portfolio|buy|sell|short|cover|margin|bond|index|listcompany|delist|dividend|control|boardclaim [self|company|faction] (SPEC 19/31/32 - valuation-priced shares, market maker, shorts/margin, bonds, index fund; trades print the quote first - append confirm to execute)");
         tell(sender, "town found <name>|list|info|policy|treasury|rename|transfer|dissolve (SPEC 27 company towns - CEO administers, host faction law applies; needs ArgutusNPCs)");
         tell(sender, "charter <town> <oligarchy|technocracy|republic|junta> [secede] [dissolve] (SPEC 28 sovereign faction from a company town - CEO only, 25,000 endowment; run once for the quote, again to confirm; charter grant|revoke stays the state action)");
     }
@@ -2152,7 +2584,8 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                     }
                 }
                 case "market" -> {
-                    out.addAll(List.of("list", "info", "portfolio", "buy", "sell", "listcompany",
+                    out.addAll(List.of("list", "info", "portfolio", "buy", "sell", "short", "cover",
+                            "margin", "bond", "index", "listcompany",
                             "delist", "dividend", "control", "boardclaim"));
                     if (sender.hasPermission("argutuscompanies.admin")) {
                         out.add("admin");
@@ -2163,8 +2596,10 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
             }
         } else if (args.length == 3 && args[0].equalsIgnoreCase("market")) {
             switch (args[1].toLowerCase()) {
-                case "info", "buy", "sell", "control", "boardclaim" ->
+                case "info", "buy", "sell", "short", "cover", "margin", "control", "boardclaim" ->
                         market().listedCompanies().forEach(c -> out.add(c.name()));
+                case "bond" -> out.addAll(List.of("info", "buy", "issue", "offer", "accept", "cancel", "offers"));
+                case "index" -> out.addAll(List.of("buy", "sell", "self", "company", "faction"));
                 case "delist" -> out.add("confirm");
                 case "portfolio" -> out.addAll(List.of("self", "company", "faction"));
                 case "admin" -> {

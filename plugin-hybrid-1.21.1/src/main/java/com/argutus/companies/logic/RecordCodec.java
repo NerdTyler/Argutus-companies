@@ -428,6 +428,56 @@ public final class RecordCodec {
         l.citizenHome().forEach((id, server) -> ch.add(id + "=" + server));
         ch.sort(String::compareTo);
         m.put("citizen-home", String.join(";", ch));
+        // SPEC 32 (1.3.30) market-sim wave B fields ride the shared
+        // record like every other listing field (20.3.2): shorts on
+        // the shorted listing, bond issues/holdings/offers on the
+        // issuer's record, fund cash/units on the fund book record.
+        List<String> sh = new ArrayList<>();
+        l.shorts().forEach((k, v) -> {
+            if (v.shares() > 0) {
+                sh.add(enc(k) + "=" + v.shares() + ":" + v.lentFromMaker() + ":"
+                        + d(v.proceeds()) + ":" + d(v.collateral()) + ":"
+                        + d(v.feesPaid()) + ":" + v.openedAt());
+            }
+        });
+        sh.sort(String::compareTo);
+        m.put("shorts", String.join(";", sh));
+        List<String> bi = new ArrayList<>();
+        for (MarketListing.BondIssue b : l.bondIssues()) {
+            bi.add(b.id() + "=" + d(b.faceOutstanding()) + ":" + d(b.inventoryFace()) + ":"
+                    + d(b.couponPercent()) + ":" + b.termDays() + ":" + b.issuedAt() + ":"
+                    + b.closesElapsed() + ":" + b.closesSinceCoupon() + ":" + b.status() + ":"
+                    + b.missedCloses() + ":" + d(b.arrearsCoupon()) + ":"
+                    + d(b.arrearsPrincipal()) + ":" + d(b.recovered()));
+        }
+        bi.sort(String::compareTo);
+        m.put("bond-issues", String.join(";", bi));
+        List<String> bh = new ArrayList<>();
+        l.bondHoldings().forEach((issue, holders) -> holders.forEach((k, v) -> {
+            if (v > 0) {
+                bh.add(issue + "=" + enc(k) + ":" + d(v));
+            }
+        }));
+        bh.sort(String::compareTo);
+        m.put("bond-holdings", String.join(";", bh));
+        List<String> bo = new ArrayList<>();
+        for (MarketListing.BondOffer o : l.bondOffers()) {
+            if (o.face() > 0 && o.issueId() != null) {
+                bo.add(o.id() + "=" + o.issueId() + ":" + enc(o.sellerKey()) + ":"
+                        + d(o.face()) + ":" + d(o.pricePerFace()));
+            }
+        }
+        bo.sort(String::compareTo);
+        m.put("bond-offers", String.join(";", bo));
+        m.put("fund-cash", d(l.fundCash()));
+        List<String> fu = new ArrayList<>();
+        l.fundUnits().forEach((k, v) -> {
+            if (v > 0) {
+                fu.add(enc(k) + "=" + d(v));
+            }
+        });
+        fu.sort(String::compareTo);
+        m.put("fund-units", String.join(";", fu));
         stamps(m, l.revision(), l.writer());
         return m;
     }
@@ -517,6 +567,9 @@ public final class RecordCodec {
                 l.citizenHome().put(UUID.fromString(kv[0]), kv[1]);
             }
         }
+        // SPEC 32 fields: absent on pre-1.3.30 records (empty books),
+        // malformed entries degrade to skipped, never sink the record.
+        decodeWaveB(m, l);
         l.setRevision(pl(m, "revision"));
         l.setWriter(m.get("writer"));
         return l;
@@ -631,5 +684,106 @@ public final class RecordCodec {
         ct.setRevision(pl(m, "revision"));
         ct.setWriter(m.get("writer"));
         return ct;
+    }
+
+    /** SPEC 32 wave B decode: every entry is independently malformed-safe. */
+    private static void decodeWaveB(Map<String, String> m, MarketListing l) {
+        String sh = m.get("shorts");
+        if (sh != null && !sh.isEmpty()) {
+            for (String e : sh.split(";")) {
+                try {
+                    String[] kv = e.split("=", 2);
+                    String[] f = kv[1].split(":");
+                    MarketListing.ShortPosition pos = new MarketListing.ShortPosition();
+                    pos.setShares(Integer.parseInt(f[0]));
+                    pos.setLentFromMaker(Integer.parseInt(f[1]));
+                    pos.setProceeds(Double.parseDouble(f[2]));
+                    pos.setCollateral(Double.parseDouble(f[3]));
+                    pos.setFeesPaid(Double.parseDouble(f[4]));
+                    pos.setOpenedAt(Long.parseLong(f[5]));
+                    String key = dec(kv[0]);
+                    if (key != null && pos.shares() > 0) {
+                        l.shorts().put(key, pos);
+                    }
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        String bi = m.get("bond-issues");
+        if (bi != null && !bi.isEmpty()) {
+            for (String e : bi.split(";")) {
+                try {
+                    String[] kv = e.split("=", 2);
+                    String[] f = kv[1].split(":");
+                    MarketListing.BondIssue b = new MarketListing.BondIssue();
+                    b.setId(UUID.fromString(kv[0]));
+                    b.setFaceOutstanding(Double.parseDouble(f[0]));
+                    b.setInventoryFace(Double.parseDouble(f[1]));
+                    b.setCouponPercent(Double.parseDouble(f[2]));
+                    b.setTermDays(Integer.parseInt(f[3]));
+                    b.setIssuedAt(Long.parseLong(f[4]));
+                    b.setClosesElapsed(Integer.parseInt(f[5]));
+                    b.setClosesSinceCoupon(Integer.parseInt(f[6]));
+                    b.setStatus(f[7]);
+                    b.setMissedCloses(Integer.parseInt(f[8]));
+                    b.setArrearsCoupon(Double.parseDouble(f[9]));
+                    b.setArrearsPrincipal(Double.parseDouble(f[10]));
+                    b.setRecovered(Double.parseDouble(f[11]));
+                    l.bondIssues().add(b);
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        String bh = m.get("bond-holdings");
+        if (bh != null && !bh.isEmpty()) {
+            for (String e : bh.split(";")) {
+                try {
+                    String[] kv = e.split("=", 2);
+                    String[] f = kv[1].split(":", 2);
+                    String key = dec(f[0]);
+                    double face = Double.parseDouble(f[1]);
+                    if (key != null && face > 0) {
+                        l.bondHoldings().computeIfAbsent(UUID.fromString(kv[0]),
+                                k -> new java.util.HashMap<>()).put(key, face);
+                    }
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        String bo = m.get("bond-offers");
+        if (bo != null && !bo.isEmpty()) {
+            for (String e : bo.split(";")) {
+                try {
+                    String[] kv = e.split("=", 2);
+                    String[] f = kv[1].split(":");
+                    MarketListing.BondOffer o = new MarketListing.BondOffer();
+                    o.setId(UUID.fromString(kv[0]));
+                    o.setIssueId(UUID.fromString(f[0]));
+                    o.setSellerKey(decOrEmpty(f[1]));
+                    o.setFace(Double.parseDouble(f[2]));
+                    o.setPricePerFace(Double.parseDouble(f[3]));
+                    if (o.face() > 0 && !o.sellerKey().isEmpty()) {
+                        l.bondOffers().add(o);
+                    }
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        l.setFundCash(pdSafe(m, "fund-cash"));
+        String fu = m.get("fund-units");
+        if (fu != null && !fu.isEmpty()) {
+            for (String e : fu.split(";")) {
+                try {
+                    String[] kv = e.split("=", 2);
+                    String key = dec(kv[0]);
+                    double units = Double.parseDouble(kv[1]);
+                    if (key != null && units > 0 && !Double.isNaN(units)
+                            && !Double.isInfinite(units)) {
+                        l.fundUnits().put(key, units);
+                    }
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
     }
 }

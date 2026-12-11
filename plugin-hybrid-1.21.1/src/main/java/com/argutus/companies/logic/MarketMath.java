@@ -42,8 +42,12 @@ public final class MarketMath {
 
     /** Who can hold shares (section 19.2). Escrow is NOT a holder type:
      *  pledged shares leave the holder ledger entirely (19.8). CITIZEN
-     *  keys an ArgutusNPCs citizen by record id (19.15, Rulings Pass 2). */
-    public enum HolderType { PLAYER, COMPANY, FACTION, CITIZEN }
+     *  keys an ArgutusNPCs citizen by record id (19.15, Rulings Pass 2).
+     *  FUND is the SPEC 32 realm index fund: a pooled holder whose
+     *  money rail is its own cash-reserve ledger; it holds actual
+     *  shares through the core trade path but is never a controller,
+     *  board seat or directing mind (like a citizen majority). */
+    public enum HolderType { PLAYER, COMPANY, FACTION, CITIZEN, FUND }
 
     /** A registry holder: a money-rail identity in this plugin. */
     public record Holder(HolderType type, UUID id) {
@@ -585,6 +589,12 @@ public final class MarketMath {
         return h != null && h.type() == HolderType.CITIZEN;
     }
 
+    /** True when a holder key names the SPEC 32 index fund (FUND namespace). */
+    public static boolean isFundKey(String holderKey) {
+        Holder h = Holder.parse(holderKey);
+        return h != null && h.type() == HolderType.FUND;
+    }
+
     /**
      * The controller key SET for related-party purposes (audit C-5):
      * the CEO's player key is ALWAYS in the set, and a registry
@@ -599,7 +609,7 @@ public final class MarketMath {
             out.add(ceoKey);
         }
         String majority = majorityHolder(holdings);
-        if (majority != null && !isCitizenKey(majority)) {
+        if (majority != null && !isCitizenKey(majority) && !isFundKey(majority)) {
             out.add(majority);
         }
         return out;

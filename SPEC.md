@@ -3952,3 +3952,150 @@ Companies side: the seams, the maker, sentiment, reports, tax.
   published close only; a young listing with no spread history has
   an empty reserve and no bid until trades seed it; sentiment is
   applied by callers (NPCs news), Companies only bounds/decays it.
+
+## 32. Market-sim wave B: shorts/margin, bonds, index funds (Companies 1.3.30, 2026-12-11)
+
+Tyler's order: "add it" for wave B of the market-simulation list
+(wave A was SPEC 31; wave C - options, commodity futures, proxy
+fights, bank runs/panics + bailout - is NOT built in 1.3.30). All
+of it: money routed exact to the cent, uniform tax, NPC and player
+same rules, no mint, no leverage creation. NPC citizen/company
+policy lives in ArgutusNPCs; this section is the Companies side:
+the core, the books, the API. All numbers are DESIGN DEFAULTS
+under `stock-market.wave-b.*`, none Tyler-locked. State rides the
+listing record (shorts on the shorted listing, bond
+issues/holdings/offers on the issuer's record - a faction issuer's
+book is a record keyed by the faction id, the index fund's book by
+a fixed fund id) so local YAML and the shared codec carry it with
+the existing spine discipline; absent/malformed fields on old
+records degrade to empty books. Degraded mode refuses wave B
+writes like other book state.
+
+- **Public API on MarketManager** (NPCs reflective-optional,
+  exact signatures): `citizenShort(UUID,UUID,int) -> String`,
+  `citizenCover(UUID,UUID,int) -> String`,
+  `citizenShortShares(UUID,UUID) -> int`,
+  `companyShort(UUID,UUID,int) -> String`,
+  `companyCover(UUID,UUID,int) -> String`,
+  `bondLine(UUID) -> String` (best live bond, or "none"),
+  `citizenBuyBond(UUID,UUID,double) -> String`,
+  `citizenBondValue(UUID) -> double`,
+  `companyBuyBond(UUID,UUID,double) -> String`,
+  `indexUnitPrice() -> double`,
+  `citizenBuyIndex(UUID,double) -> String`,
+  `citizenSellIndex(UUID,double) -> String`,
+  `citizenIndexValue(UUID) -> double`,
+  `companyBuyIndex(UUID,double) -> String`,
+  `companySellIndex(UUID,double) -> String`,
+  `marketWaveBLine() -> String` (index level, total short
+  interest, bonds outstanding/defaulted). String returns are
+  null = success, house style. Bond/index amounts are money
+  budgets: the exact cost of what fills is drawn.
+- **Short selling + margin:** any holder (player/citizen/company/
+  faction, the existing holder model; a company cannot short
+  itself) borrows real shares - maker inventory first, then pool
+  shares issued against the collateral - and sells them into the
+  treasury redemption at the close price minus spread, exactly
+  like a sell: the redemption floor binds, so a short cannot drain
+  a treasury below it, and the spread splits reserve/HQ like every
+  trade. Sale proceeds plus initial margin
+  (`short-initial-margin-percent`, DESIGN DEFAULT 50; citizen
+  collateral drawn through the citizen purse seam like
+  `citizenBuy`) sit in an escrow ledger on the listing. Lent
+  shares count in outstanding and earn no dividend, board seat or
+  control. Caps: total short interest
+  (`short-interest-cap-percent`, DESIGN DEFAULT 20% of
+  outstanding), per-holder (`short-per-holder-cap-percent`,
+  DESIGN DEFAULT 10%), plus the daily trade cap. At every close a
+  borrow fee (`short-borrow-fee-percent-per-day`, DESIGN DEFAULT
+  0.10% of position value) is drawn from escrow: uniform
+  withholding at the HQ climate rate routes HQ/endowment like
+  dividends, the net fee lands in the maker/lending reserve.
+  Equity below the initial requirement at a close is a margin
+  call (announced; `margin add|withdraw` moves collateral);
+  equity below maintenance (`short-maintenance-margin-percent`,
+  DESIGN DEFAULT 25) force-liquidates at the close. Cover buys
+  the shares back from the treasury at close plus spread out of
+  escrow, returns them to their lender source (maker/pool),
+  withholds the uniform HQ climate tax on a realised gain
+  (proceeds - cover value - borrow fees paid), and lands the
+  remainder exact to the cent; a voluntary cover the escrow
+  cannot fund refuses, a forced cover underwater is capped at the
+  escrow - losses stop at collateral+proceeds, nothing is minted
+  to make the treasury whole. Delisting is blocked while shares
+  are lent out; disband force-covers and sweeps settlement money
+  to the CEO; a dead citizen's short force-covers for their heir
+  (else HQ/endowment) at the close estate settlement.
+- **Bond market:** companies AND factions issue bonds (face,
+  coupon per period, term in closes; issuer credit = book net
+  worth for a company, treasury for a faction). Explicit issuance
+  (CEO / faction Officer+, GUI tile at default terms, text with
+  custom terms) creates unsold inventory; buys draw inventory
+  first, then extend the best issue, and auto-issue at a
+  credit-priced coupon (base + leverage spread, clamped to the
+  configured band) when no live issue exists - so NPC
+  companies/factions issue on the same road with no separate
+  policy seam. Committed face is capped at
+  `bond-cap-percent-of-net-worth` (DESIGN DEFAULT 50) with a
+  minimum net worth; an issuer in a missed-payment grace sells no
+  new paper. Price per face is par adjusted by the coupon's edge
+  over base across periods remaining, less a missed penalty;
+  defaulted/redeemed paper prices at 0. Sale proceeds land in the
+  issuer treasury exact. Paper is tradable between holders:
+  escrowed offers at an asking price, accepted by a buyer who
+  pays the seller exact (offered face still earns its seller the
+  coupon). Coupons pay from the issuer treasury every
+  `bond-coupon-period-days` closes (DESIGN DEFAULT 7) pro-rata
+  exact to the cent with uniform withholding at the issuer's
+  climate rate (HQ government for a company, the faction's own
+  government for a faction); maturity redeems face plus final
+  coupon. A payment the treasury cannot fund is MISSED (announced,
+  bounded sentiment hit on a listed issuer via the SPEC 31 seam),
+  grace `bond-grace-days` closes (DESIGN DEFAULT 3) to cure, then
+  DEFAULT: the issuer treasury is swept pro-rata to holders
+  (withholding on the coupon fraction), the issue is marked
+  defaulted with its recovery recorded, the shortfall is written
+  down, and a larger sentiment hit lands. No leg mints. Disband
+  defaults a company's bonds with the sweep; a dead citizen's
+  face passes to their heir, else back to issuer inventory.
+- **Index funds:** a realm index over listed companies,
+  cap-weighted by reference (settled-book) value times shares
+  outstanding. The fund is a FUND holder whose money rail is its
+  cash-reserve ledger; it holds ACTUAL shares bought pro-rata
+  through the core trade path (close price, spread routed, daily
+  cap, maker inventory first, Collective cap binds it like a
+  private holder) - no synthetic mint. Unit price = NAV (cash
+  reserve + shares at close) over units outstanding, initial
+  `index-initial-unit-price` (DESIGN DEFAULT 100). Any holder
+  including citizens buys/redeems units for a money amount;
+  redemption sells constituent shares pro-rata through the core
+  path and pays only cash actually raised (partial redemption
+  burns only the units paid for). The management fee
+  (`index-management-fee-percent`, DESIGN DEFAULT 0.5) on
+  buy/redeem routes to the largest constituent's HQ
+  jurisdiction/endowment. Excess reserve above
+  `index-cash-reserve-percent` (DESIGN DEFAULT 5% of NAV) invests
+  at buys and at every close. Fund shares earn dividends into the
+  reserve (withheld like every holder) but the fund is never a
+  controller, board seat or directing mind; a squeeze-out pays
+  the fund like any minority. A dead citizen's units pass to
+  their heir, else escheat to the fund.
+- **Surfaces:** `/company market short|cover|margin|bond|index`
+  with quote-and-confirm on money-moving legs, GUI tiles on the
+  market page (index buy/redeem, wave B readout) and the company
+  page (short, cover, bond buy, shorts/margin/bonds readout, CEO
+  bond issue; bond desk also on unlisted issuers' pages), and
+  wave B lines in market list/info/portfolio. Announcements name
+  amounts and recipients.
+- **Limits (named):** wave B writes publish through the listing
+  merge like sentiment/poison-pill state, not the trade pair
+  journal - simultaneous wave B writes to the same book on both
+  servers resolve by merge, not by pair atomicity; a citizen
+  payout whose purse rail cannot land it (dead/departed, or homed
+  on the peer with no intent route for that leg) routes to the
+  jurisdiction/endowment rather than waiting in an intent; a CEO
+  may short their own company personally (the holder model treats
+  the person and the company as different holders everywhere);
+  faction bond offers are accepted by naming an online seller
+  player, so company/faction-held offers settle through the same
+  text leg only when the seller key is a player's.

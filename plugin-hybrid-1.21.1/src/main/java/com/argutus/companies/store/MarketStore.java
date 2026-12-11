@@ -142,6 +142,102 @@ public final class MarketStore {
                 for (double v : c.getDoubleList("price-history")) {
                     l.priceHistory().add(v);
                 }
+                // SPEC 32 (1.3.30) wave B books; absent = empty (old records degrade).
+                ConfigurationSection sho = c.getConfigurationSection("shorts");
+                if (sho != null) {
+                    for (String hk : sho.getKeys(false)) {
+                        ConfigurationSection sp = sho.getConfigurationSection(hk);
+                        if (sp == null || sp.getInt("shares", 0) <= 0) {
+                            continue;
+                        }
+                        MarketListing.ShortPosition pos = new MarketListing.ShortPosition();
+                        pos.setShares(sp.getInt("shares", 0));
+                        pos.setLentFromMaker(sp.getInt("lent-from-maker", 0));
+                        pos.setProceeds(sp.getDouble("proceeds", 0));
+                        pos.setCollateral(sp.getDouble("collateral", 0));
+                        pos.setFeesPaid(sp.getDouble("fees-paid", 0));
+                        pos.setOpenedAt(sp.getLong("opened-at", 0));
+                        l.shorts().put(hk, pos);
+                    }
+                }
+                ConfigurationSection bis = c.getConfigurationSection("bond-issues");
+                if (bis != null) {
+                    for (String ik : bis.getKeys(false)) {
+                        ConfigurationSection bs = bis.getConfigurationSection(ik);
+                        if (bs == null) {
+                            continue;
+                        }
+                        try {
+                            MarketListing.BondIssue b = new MarketListing.BondIssue();
+                            b.setId(UUID.fromString(ik));
+                            b.setFaceOutstanding(bs.getDouble("face-outstanding", 0));
+                            b.setInventoryFace(bs.getDouble("inventory-face", 0));
+                            b.setCouponPercent(bs.getDouble("coupon-percent", 0));
+                            b.setTermDays(bs.getInt("term-days", 0));
+                            b.setIssuedAt(bs.getLong("issued-at", 0));
+                            b.setClosesElapsed(bs.getInt("closes-elapsed", 0));
+                            b.setClosesSinceCoupon(bs.getInt("closes-since-coupon", 0));
+                            b.setStatus(bs.getString("status", MarketListing.BondIssue.ACTIVE));
+                            b.setMissedCloses(bs.getInt("missed-closes", 0));
+                            b.setArrearsCoupon(bs.getDouble("arrears-coupon", 0));
+                            b.setArrearsPrincipal(bs.getDouble("arrears-principal", 0));
+                            b.setRecovered(bs.getDouble("recovered", 0));
+                            l.bondIssues().add(b);
+                        } catch (IllegalArgumentException ignored) {
+                        }
+                    }
+                }
+                ConfigurationSection bh = c.getConfigurationSection("bond-holdings");
+                if (bh != null) {
+                    for (String ik : bh.getKeys(false)) {
+                        ConfigurationSection hs = bh.getConfigurationSection(ik);
+                        if (hs == null) {
+                            continue;
+                        }
+                        try {
+                            UUID issueId = UUID.fromString(ik);
+                            for (String hk : hs.getKeys(false)) {
+                                double face = hs.getDouble(hk, 0);
+                                if (face > 0) {
+                                    l.bondHoldings().computeIfAbsent(issueId,
+                                            k -> new HashMap<>()).put(hk, face);
+                                }
+                            }
+                        } catch (IllegalArgumentException ignored) {
+                        }
+                    }
+                }
+                ConfigurationSection bof = c.getConfigurationSection("bond-offers");
+                if (bof != null) {
+                    for (String ok : bof.getKeys(false)) {
+                        ConfigurationSection os = bof.getConfigurationSection(ok);
+                        if (os == null) {
+                            continue;
+                        }
+                        try {
+                            MarketListing.BondOffer o = new MarketListing.BondOffer();
+                            o.setId(UUID.fromString(ok));
+                            o.setIssueId(UUID.fromString(os.getString("issue", "")));
+                            o.setSellerKey(os.getString("seller", ""));
+                            o.setFace(os.getDouble("face", 0));
+                            o.setPricePerFace(os.getDouble("price-per-face", 0));
+                            if (o.face() > 0 && !o.sellerKey().isEmpty()) {
+                                l.bondOffers().add(o);
+                            }
+                        } catch (IllegalArgumentException ignored) {
+                        }
+                    }
+                }
+                l.setFundCash(c.getDouble("fund-cash", 0));
+                ConfigurationSection fu = c.getConfigurationSection("fund-units");
+                if (fu != null) {
+                    for (String hk : fu.getKeys(false)) {
+                        double units = fu.getDouble(hk, 0);
+                        if (units > 0) {
+                            l.fundUnits().put(hk, units);
+                        }
+                    }
+                }
                 ConfigurationSection cs = c.getConfigurationSection("control-since");
                 if (cs != null) {
                     for (String hk : cs.getKeys(false)) {
@@ -195,6 +291,47 @@ public final class MarketStore {
             yml.set(p + "price-history", new ArrayList<>(l.priceHistory()));
             for (Map.Entry<String, Long> e : l.controlSince().entrySet()) {
                 yml.set(p + "control-since." + e.getKey(), e.getValue());
+            }
+            // SPEC 32 wave B books.
+            for (Map.Entry<String, MarketListing.ShortPosition> e : l.shorts().entrySet()) {
+                String sp = p + "shorts." + e.getKey() + ".";
+                yml.set(sp + "shares", e.getValue().shares());
+                yml.set(sp + "lent-from-maker", e.getValue().lentFromMaker());
+                yml.set(sp + "proceeds", e.getValue().proceeds());
+                yml.set(sp + "collateral", e.getValue().collateral());
+                yml.set(sp + "fees-paid", e.getValue().feesPaid());
+                yml.set(sp + "opened-at", e.getValue().openedAt());
+            }
+            for (MarketListing.BondIssue b : l.bondIssues()) {
+                String bp = p + "bond-issues." + b.id() + ".";
+                yml.set(bp + "face-outstanding", b.faceOutstanding());
+                yml.set(bp + "inventory-face", b.inventoryFace());
+                yml.set(bp + "coupon-percent", b.couponPercent());
+                yml.set(bp + "term-days", b.termDays());
+                yml.set(bp + "issued-at", b.issuedAt());
+                yml.set(bp + "closes-elapsed", b.closesElapsed());
+                yml.set(bp + "closes-since-coupon", b.closesSinceCoupon());
+                yml.set(bp + "status", b.status());
+                yml.set(bp + "missed-closes", b.missedCloses());
+                yml.set(bp + "arrears-coupon", b.arrearsCoupon());
+                yml.set(bp + "arrears-principal", b.arrearsPrincipal());
+                yml.set(bp + "recovered", b.recovered());
+            }
+            for (Map.Entry<UUID, Map<String, Double>> e : l.bondHoldings().entrySet()) {
+                for (Map.Entry<String, Double> h : e.getValue().entrySet()) {
+                    yml.set(p + "bond-holdings." + e.getKey() + "." + h.getKey(), h.getValue());
+                }
+            }
+            for (MarketListing.BondOffer o : l.bondOffers()) {
+                String op = p + "bond-offers." + o.id() + ".";
+                yml.set(op + "issue", o.issueId() == null ? "" : o.issueId().toString());
+                yml.set(op + "seller", o.sellerKey());
+                yml.set(op + "face", o.face());
+                yml.set(op + "price-per-face", o.pricePerFace());
+            }
+            yml.set(p + "fund-cash", l.fundCash());
+            for (Map.Entry<String, Double> e : l.fundUnits().entrySet()) {
+                yml.set(p + "fund-units." + e.getKey(), e.getValue());
             }
         }
         try {

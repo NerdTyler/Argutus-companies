@@ -75,6 +75,156 @@ public final class MarketListing {
     /** Closes since the last published earnings report (SPEC 31). */
     private int closesSinceReport;
 
+    // SPEC 32 (1.3.30) market-sim wave B state. Shorts live on the
+    // listing they short; bond issues/holdings/offers live on the
+    // ISSUER's record (a company listing, listed or not, or a
+    // faction book record keyed by the faction id); the index
+    // fund's cash/units live on the fund book record. All three
+    // ride this record so local YAML + the shared codec carry them
+    // with the existing spine discipline - no second book.
+    /** holder key -> open short position on THIS listing. */
+    private final Map<String, ShortPosition> shorts = new HashMap<>();
+    /** Bonds this record's issuer has issued (company or faction). */
+    private final List<BondIssue> bondIssues = new ArrayList<>();
+    /** issue id -> (holder key -> face held). Offered face sits in bondOffers. */
+    private final Map<UUID, Map<String, Double>> bondHoldings = new HashMap<>();
+    /** Open secondary-market bond offers against this issuer's paper. */
+    private final List<BondOffer> bondOffers = new ArrayList<>();
+    /** Index fund only: cash reserve leg (real money, ledger-held). */
+    private double fundCash;
+    /** Index fund only: holder key -> units held. */
+    private final Map<String, Double> fundUnits = new HashMap<>();
+
+    /** One holder's short: borrowed shares sold, proceeds + margin in escrow. */
+    public static final class ShortPosition {
+        private int shares;
+        private int lentFromMaker;
+        private double proceeds;
+        private double collateral;
+        private double feesPaid;
+        private long openedAt;
+
+        public int shares() { return Math.max(0, shares); }
+        public void setShares(int v) { this.shares = Math.max(0, v); }
+        public int lentFromMaker() { return Math.max(0, Math.min(shares(), lentFromMaker)); }
+        public void setLentFromMaker(int v) { this.lentFromMaker = Math.max(0, v); }
+        public double proceeds() { return clean(proceeds); }
+        public void setProceeds(double v) { this.proceeds = clean(v); }
+        public double collateral() { return clean(collateral); }
+        public void setCollateral(double v) { this.collateral = clean(v); }
+        public double feesPaid() { return clean(feesPaid); }
+        public void setFeesPaid(double v) { this.feesPaid = clean(v); }
+        public long openedAt() { return openedAt; }
+        public void setOpenedAt(long v) { this.openedAt = Math.max(0, v); }
+        public double escrow() { return proceeds() + collateral(); }
+        private static double clean(double v) {
+            return Double.isNaN(v) || Double.isInfinite(v) ? 0 : Math.max(0, v);
+        }
+        public ShortPosition copy() {
+            ShortPosition c = new ShortPosition();
+            c.shares = shares; c.lentFromMaker = lentFromMaker;
+            c.proceeds = proceeds; c.collateral = collateral;
+            c.feesPaid = feesPaid; c.openedAt = openedAt;
+            return c;
+        }
+    }
+
+    /** One bond issue by this record's issuer. */
+    public static final class BondIssue {
+        public static final String ACTIVE = "ACTIVE";
+        public static final String MISSED = "MISSED";
+        public static final String DEFAULTED = "DEFAULTED";
+        public static final String REDEEMED = "REDEEMED";
+        private UUID id = UUID.randomUUID();
+        private double faceOutstanding;
+        private double inventoryFace;
+        private double couponPercent;
+        private int termDays;
+        private long issuedAt;
+        private int closesElapsed;
+        private int closesSinceCoupon;
+        private String status = ACTIVE;
+        private int missedCloses;
+        private double arrearsCoupon;
+        private double arrearsPrincipal;
+        private double recovered;
+
+        public UUID id() { return id; }
+        public void setId(UUID v) { if (v != null) this.id = v; }
+        public double faceOutstanding() { return clean(faceOutstanding); }
+        public void setFaceOutstanding(double v) { this.faceOutstanding = clean(v); }
+        public double inventoryFace() { return clean(inventoryFace); }
+        public void setInventoryFace(double v) { this.inventoryFace = clean(v); }
+        /** Sold + unsold committed face: what the issuance cap judges. */
+        public double committedFace() { return faceOutstanding() + inventoryFace(); }
+        public double couponPercent() { return clean(couponPercent); }
+        public void setCouponPercent(double v) { this.couponPercent = clean(v); }
+        public int termDays() { return Math.max(0, termDays); }
+        public void setTermDays(int v) { this.termDays = Math.max(0, v); }
+        public long issuedAt() { return issuedAt; }
+        public void setIssuedAt(long v) { this.issuedAt = Math.max(0, v); }
+        public int closesElapsed() { return Math.max(0, closesElapsed); }
+        public void setClosesElapsed(int v) { this.closesElapsed = Math.max(0, v); }
+        public int closesSinceCoupon() { return Math.max(0, closesSinceCoupon); }
+        public void setClosesSinceCoupon(int v) { this.closesSinceCoupon = Math.max(0, v); }
+        public String status() { return status == null ? ACTIVE : status; }
+        public void setStatus(String v) {
+            this.status = (ACTIVE.equals(v) || MISSED.equals(v)
+                    || DEFAULTED.equals(v) || REDEEMED.equals(v)) ? v : ACTIVE;
+        }
+        public boolean live() { return ACTIVE.equals(status()) || MISSED.equals(status()); }
+        public int missedCloses() { return Math.max(0, missedCloses); }
+        public void setMissedCloses(int v) { this.missedCloses = Math.max(0, v); }
+        public double arrearsCoupon() { return clean(arrearsCoupon); }
+        public void setArrearsCoupon(double v) { this.arrearsCoupon = clean(v); }
+        public double arrearsPrincipal() { return clean(arrearsPrincipal); }
+        public void setArrearsPrincipal(double v) { this.arrearsPrincipal = clean(v); }
+        public double recovered() { return clean(recovered); }
+        public void setRecovered(double v) { this.recovered = clean(v); }
+        private static double clean(double v) {
+            return Double.isNaN(v) || Double.isInfinite(v) ? 0 : Math.max(0, v);
+        }
+        public BondIssue copy() {
+            BondIssue c = new BondIssue();
+            c.id = id; c.faceOutstanding = faceOutstanding; c.inventoryFace = inventoryFace;
+            c.couponPercent = couponPercent; c.termDays = termDays; c.issuedAt = issuedAt;
+            c.closesElapsed = closesElapsed; c.closesSinceCoupon = closesSinceCoupon;
+            c.status = status; c.missedCloses = missedCloses;
+            c.arrearsCoupon = arrearsCoupon; c.arrearsPrincipal = arrearsPrincipal;
+            c.recovered = recovered;
+            return c;
+        }
+    }
+
+    /** A secondary-market offer: seller's face escrowed at an asking price per face. */
+    public static final class BondOffer {
+        private UUID id = UUID.randomUUID();
+        private UUID issueId;
+        private String sellerKey = "";
+        private double face;
+        private double pricePerFace;
+
+        public UUID id() { return id; }
+        public void setId(UUID v) { if (v != null) this.id = v; }
+        public UUID issueId() { return issueId; }
+        public void setIssueId(UUID v) { this.issueId = v; }
+        public String sellerKey() { return sellerKey == null ? "" : sellerKey; }
+        public void setSellerKey(String v) { this.sellerKey = v == null ? "" : v; }
+        public double face() { return clean(face); }
+        public void setFace(double v) { this.face = clean(v); }
+        public double pricePerFace() { return clean(pricePerFace); }
+        public void setPricePerFace(double v) { this.pricePerFace = clean(v); }
+        private static double clean(double v) {
+            return Double.isNaN(v) || Double.isInfinite(v) ? 0 : Math.max(0, v);
+        }
+        public BondOffer copy() {
+            BondOffer c = new BondOffer();
+            c.id = id; c.issueId = issueId; c.sellerKey = sellerKey;
+            c.face = face; c.pricePerFace = pricePerFace;
+            return c;
+        }
+    }
+
     // Cross-server spine (SPEC section 20.3.2): stamps carried by the
     // SHARED listing record only; inert when cross-server is disabled.
     private long revision;
@@ -215,9 +365,25 @@ public final class MarketListing {
         return total;
     }
 
-    /** Outstanding = every share that exists: free holdings + pledge escrows + maker inventory. */
+    /** Borrowed shares currently lent out against open shorts (SPEC 32). */
+    public int lentShares() {
+        int total = 0;
+        for (ShortPosition p : shorts.values()) {
+            total += p.shares();
+        }
+        return total;
+    }
+
+    /**
+     * Outstanding = every share that exists: free holdings + pledge
+     * escrows + maker inventory + lent shares. A short borrowed from
+     * maker inventory moves maker -> lent (outstanding unchanged);
+     * a short borrowed from the pool issues lent shares against
+     * collateral (outstanding up until cover returns them). Lent
+     * shares earn no dividend, board seat or control.
+     */
     public int outstanding() {
-        int total = escrowedShares() + Math.max(0, makerShares);
+        int total = escrowedShares() + Math.max(0, makerShares) + lentShares();
         for (int n : holdings.values()) {
             total += Math.max(0, n);
         }
@@ -417,11 +583,83 @@ public final class MarketListing {
         this.sentiment = src.sentiment;
         this.sentimentHeadline = src.sentimentHeadline;
         this.closesSinceReport = src.closesSinceReport;
+        this.shorts.clear();
+        src.shorts.forEach((k, v) -> this.shorts.put(k, v.copy()));
+        this.bondIssues.clear();
+        src.bondIssues.forEach(b -> this.bondIssues.add(b.copy()));
+        this.bondHoldings.clear();
+        src.bondHoldings.forEach((k, v) -> this.bondHoldings.put(k, new HashMap<>(v)));
+        this.bondOffers.clear();
+        src.bondOffers.forEach(o -> this.bondOffers.add(o.copy()));
+        this.fundCash = src.fundCash;
+        this.fundUnits.clear();
+        this.fundUnits.putAll(src.fundUnits);
         this.revision = src.revision;
         this.writer = src.writer;
         this.citizenHome.clear();
         this.citizenHome.putAll(src.citizenHome);
         this.lastCloseDate = src.lastCloseDate;
+    }
+
+    // ---------- SPEC 32 market-sim wave B ----------
+
+    public Map<String, ShortPosition> shorts() { return shorts; }
+    public List<BondIssue> bondIssues() { return bondIssues; }
+    public Map<UUID, Map<String, Double>> bondHoldings() { return bondHoldings; }
+    public List<BondOffer> bondOffers() { return bondOffers; }
+
+    public BondIssue bondIssue(UUID issueId) {
+        if (issueId == null) {
+            return null;
+        }
+        for (BondIssue b : bondIssues) {
+            if (issueId.equals(b.id())) {
+                return b;
+            }
+        }
+        return null;
+    }
+
+    /** Face a holder holds in one issue (offered face excluded - it sits in bondOffers). */
+    public double bondFaceOf(UUID issueId, String holderKey) {
+        Map<String, Double> m = bondHoldings.get(issueId);
+        if (m == null) {
+            return 0;
+        }
+        double v = m.getOrDefault(holderKey, 0.0);
+        return Double.isNaN(v) || Double.isInfinite(v) ? 0 : Math.max(0, v);
+    }
+
+    public void addBondFace(UUID issueId, String holderKey, double delta) {
+        Map<String, Double> m = bondHoldings.computeIfAbsent(issueId, k -> new HashMap<>());
+        double next = bondFaceOf(issueId, holderKey) + delta;
+        if (next <= 0.004) {
+            m.remove(holderKey);
+            if (m.isEmpty()) {
+                bondHoldings.remove(issueId);
+            }
+        } else {
+            m.put(holderKey, Math.round(next * 100.0) / 100.0);
+        }
+    }
+
+    public double fundCash() {
+        return Double.isNaN(fundCash) || Double.isInfinite(fundCash) ? 0 : Math.max(0, fundCash);
+    }
+    public void setFundCash(double v) {
+        this.fundCash = Double.isNaN(v) || Double.isInfinite(v) ? 0 : Math.max(0, v);
+    }
+    public Map<String, Double> fundUnits() { return fundUnits; }
+    public double fundUnitsOf(String holderKey) {
+        double v = fundUnits.getOrDefault(holderKey, 0.0);
+        return Double.isNaN(v) || Double.isInfinite(v) ? 0 : Math.max(0, v);
+    }
+    public double fundUnitsOutstanding() {
+        double total = 0;
+        for (String k : fundUnits.keySet()) {
+            total += fundUnitsOf(k);
+        }
+        return total;
     }
 
     // ---------- cross-server spine stamps (section 20.3.2) ----------

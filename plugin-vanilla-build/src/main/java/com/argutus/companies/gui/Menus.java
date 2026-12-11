@@ -354,6 +354,15 @@ public final class Menus implements Listener {
                     List.of("Open its market page (listing desk for the CEO)"), "mk-open:" + ownCo.id()));
         }
         inv.setItem(50, item(Material.CHEST, "&eMy portfolio", List.of("Holdings for the selected actor"), "open:market-portfolio"));
+        // SPEC 32 tiles: realm index fund + wave B readout, the GUI
+        // twin of /company market index.
+        inv.setItem(45, item(Material.GOLD_BLOCK, "&eBuy index units",
+                List.of(market().indexLine(), "Cap-weighted over listed companies; the fund holds actual shares"), "mk-indexbuy"));
+        inv.setItem(46, item(Material.IRON_BLOCK, "&eRedeem index units",
+                List.of(market().indexPositionLine(marketHolder(player, holder))), "mk-indexsell"));
+        inv.setItem(47, item(Material.PAPER, "&eMarket wave B",
+                List.of(market().marketWaveBLine(),
+                        "Text: /company market short|cover|margin|bond|index"), null));
         footer(holder, inv, "open:hub");
         player.openInventory(inv);
     }
@@ -486,9 +495,39 @@ public final class Menus implements Listener {
                     List.of(market().earningsReportLine(co.id()),
                             market().marketMakerLine(co.id()),
                             "Text: /company market earnings " + manager().displayNameOf(co)), null));
+            // SPEC 32 tiles: shorts/margin + bonds, GUI twins of
+            // /company market short|cover|margin|bond.
+            inv.setItem(36, item(Material.ARROW, "&cShort shares",
+                    List.of("Borrow and sell; proceeds + margin held in escrow",
+                            "Daily borrow fee; below maintenance at a close = liquidation"), "mk-short"));
+            inv.setItem(37, item(Material.SHIELD, "&aCover short",
+                    List.of(market().marginLine(mh, co)), "mk-cover"));
+            inv.setItem(38, item(Material.PAPER, "&eBuy bonds",
+                    List.of(market().bondLine(co.id()).equals("none")
+                                    ? "No live issue - buying auto-issues at the credit-priced coupon"
+                                    : market().bondLine(co.id()),
+                            "Proceeds go to the issuer treasury"), "mk-bondbuy"));
+            inv.setItem(39, item(Material.ENDER_EYE, "&eShorts, margin & bonds",
+                    List.of(market().shortInterestLine(co),
+                            market().marginLine(mh, co),
+                            market().bondOffersLine(co.id()),
+                            "Text: /company market margin|bond " + manager().displayNameOf(co)), null));
+        } else {
+            // Bonds do not need a listing: an unlisted issuer's page
+            // still carries the bond desk.
+            inv.setItem(20, item(Material.PAPER, "&eBuy bonds",
+                    List.of(market().bondLine(co.id()).equals("none")
+                                    ? "No live issue - buying auto-issues at the credit-priced coupon"
+                                    : market().bondLine(co.id())), "mk-bondbuy"));
+            inv.setItem(22, item(Material.ENDER_EYE, "&eBonds",
+                    List.of(market().bondOffersLine(co.id()),
+                            "Text: /company market bond info " + manager().displayNameOf(co)), null));
         }
         Company ownCo = own(player);
         if (ownCo != null && ownCo.id().equals(co.id()) && co.roleOf(player.getUniqueId()) == Role.CEO) {
+            inv.setItem(44, item(Material.WRITABLE_BOOK, "&eIssue bonds",
+                    List.of("New issue at the credit-priced coupon (CEO)",
+                            "Custom terms: /company market bond issue <face> <coupon%> <term>"), "mk-bondissue"));
             if (!listed) {
                 inv.setItem(40, item(Material.WRITABLE_BOOK, "&aList this company",
                         List.of("Founder allocation + pledge conversion (SPEC 19.3)"), "mk-list"));
@@ -2672,6 +2711,93 @@ public final class Menus implements Listener {
                             open(player, backTo);
                         }
                     }, backTo);
+                });
+            }
+            case "mk-short", "mk-cover" -> {
+                boolean shorting = cmd.equals("mk-short");
+                if (co == null) {
+                    return;
+                }
+                MarketMath.Holder mh = marketHolder(player, holder);
+                MenuHolder backTo = new MenuHolder("market-company");
+                backTo.companyId = co.id();
+                backTo.purpose = holder.purpose;
+                promptShares(player, "How many shares of " + manager().displayNameOf(co) + " to "
+                        + (shorting ? "short" : "cover") + " (as " + market().holderName(mh)
+                        + ")? Type a whole number.", backTo, shares -> {
+                    MarketListing l = market().listing(co);
+                    double price = l == null ? 0 : l.lastPrice();
+                    List<String> lines = new ArrayList<>();
+                    lines.add((shorting ? "Short " : "Cover ") + shares + " shares of "
+                            + manager().displayNameOf(co) + " at " + CompanyManager.money(price) + "/share");
+                    lines.add(shorting
+                            ? "Proceeds + initial margin sit in escrow; daily borrow fee; below maintenance at a close is liquidated."
+                            : market().marginLine(mh, co));
+                    lines.add("Acting as: " + market().holderName(mh));
+                    confirm(player, shorting ? "Confirm short" : "Confirm cover", lines, () -> {
+                        String auth = market().authorizeHolder(player, mh);
+                        String error = auth != null ? auth
+                                : shorting ? market().openShort(mh, co, shares)
+                                : market().coverShort(mh, co, shares, false);
+                        result(player, error, backTo);
+                    }, backTo);
+                });
+            }
+            case "mk-bondbuy", "mk-bondissue" -> {
+                boolean issue = cmd.equals("mk-bondissue");
+                if (co == null) {
+                    return;
+                }
+                MarketMath.Holder mh = marketHolder(player, holder);
+                MenuHolder backTo = new MenuHolder("market-company");
+                backTo.companyId = co.id();
+                backTo.purpose = holder.purpose;
+                promptAmount(player, issue
+                        ? "Face amount of bonds for " + manager().displayNameOf(co)
+                                + " to issue at the credit-priced coupon?"
+                        : "How much money of " + manager().displayNameOf(co) + " bonds to buy (as "
+                                + market().holderName(mh) + ")?", backTo, amount -> {
+                    List<String> lines = new ArrayList<>();
+                    String bond = market().bondLine(co.id());
+                    lines.add(bond.equals("none") ? "No live issue yet." : bond);
+                    lines.add(issue
+                            ? "Issue " + CompanyManager.money(amount) + " face; proceeds land as paper sells."
+                            : "Buy up to " + CompanyManager.money(amount)
+                                    + " of bonds; proceeds go to the issuer treasury.");
+                    confirm(player, issue ? "Confirm bond issue" : "Confirm bond purchase", lines, () -> {
+                        String error;
+                        if (issue) {
+                            error = co.roleOf(player.getUniqueId()) == Role.CEO
+                                    ? market().issueBondDefaultTerms(co.id(), amount)
+                                    : "Only the CEO issues company bonds.";
+                        } else {
+                            String auth = market().authorizeHolder(player, mh);
+                            error = auth != null ? auth : market().buyBond(mh, co.id(), amount);
+                        }
+                        result(player, error, backTo);
+                    }, backTo);
+                });
+            }
+            case "mk-indexbuy", "mk-indexsell" -> {
+                boolean buy = cmd.equals("mk-indexbuy");
+                MarketMath.Holder mh = marketHolder(player, holder);
+                MenuHolder backTo = new MenuHolder("market");
+                backTo.purpose = holder.purpose;
+                promptAmount(player, "How much money of index units to " + (buy ? "buy" : "redeem")
+                        + " (as " + market().holderName(mh) + ")?", backTo, amount -> {
+                    List<String> lines = new ArrayList<>();
+                    lines.add(market().indexLine());
+                    lines.add((buy ? "Buy " : "Redeem ") + CompanyManager.money(amount)
+                            + " of index units (management fee applies).");
+                    lines.add(market().indexPositionLine(mh));
+                    confirm(player, buy ? "Confirm index purchase" : "Confirm index redemption",
+                            lines, () -> {
+                                String auth = market().authorizeHolder(player, mh);
+                                String error = auth != null ? auth
+                                        : buy ? market().buyIndex(mh, amount)
+                                        : market().sellIndex(mh, amount);
+                                result(player, error, backTo);
+                            }, backTo);
                 });
             }
             case "mk-list" -> {

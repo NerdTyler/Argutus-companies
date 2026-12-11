@@ -6,6 +6,7 @@ import com.argutus.companies.hook.NpcsHook;
 import com.argutus.companies.logic.GovernanceMath;
 import com.argutus.companies.logic.MarketMath;
 import com.argutus.companies.logic.MarketSimMath;
+import com.argutus.companies.logic.MarketWaveBMath;
 import com.argutus.companies.model.Company;
 import com.argutus.companies.model.Loan;
 import com.argutus.companies.model.MarketListing;
@@ -429,7 +430,7 @@ public final class MarketManager {
         MarketListing l = listings.get(co.id());
         if (l != null && l.listed()) {
             String majority = MarketMath.majorityHolder(l.holdings());
-            if (majority != null && !MarketMath.isCitizenKey(majority)) {
+            if (majority != null && !MarketMath.isCitizenKey(majority) && !MarketMath.isFundKey(majority)) {
                 return majority;
             }
         }
@@ -541,6 +542,9 @@ public final class MarketManager {
             // Citizens act only through ArgutusNPCs (19.15): no player
             // may trade, claim or exercise for a citizen, ever.
             case CITIZEN -> "Citizens trade only through ArgutusNPCs - no player can act for a citizen.";
+            // SPEC 32: the index fund trades only through its own
+            // unit buy/redeem path - no player acts for the fund.
+            case FUND -> "The index fund trades only through index unit buys and redemptions.";
         };
     }
 
@@ -555,6 +559,10 @@ public final class MarketManager {
             }
             case FACTION -> manager.factions() == null ? 0 : manager.factions().treasuryBalance(h.id());
             case CITIZEN -> npcs == null ? 0 : npcs.citizenPurseBalance(h.id());
+            case FUND -> {
+                MarketListing book = indexBook(false);
+                yield book == null ? 0 : book.fundCash();
+            }
         };
     }
 
@@ -575,6 +583,14 @@ public final class MarketManager {
             }
             case FACTION -> manager.factions() != null && manager.factions().treasuryWithdraw(h.id(), amount);
             case CITIZEN -> npcs != null && npcs.citizenPurseWithdraw(h.id(), amount);
+            case FUND -> {
+                MarketListing book = indexBook(true);
+                if (book.fundCash() < amount - 1e-9) {
+                    yield false;
+                }
+                book.setFundCash(MarketWaveBMath.round2(book.fundCash() - amount));
+                yield true;
+            }
         };
     }
 
@@ -604,6 +620,10 @@ public final class MarketManager {
                     npcs.citizenPurseDeposit(h.id(), amount);
                 }
             }
+            case FUND -> {
+                MarketListing book = indexBook(true);
+                book.setFundCash(MarketWaveBMath.round2(book.fundCash() + amount));
+            }
         }
     }
 
@@ -622,6 +642,7 @@ public final class MarketManager {
                 String n = npcs == null ? null : npcs.citizenName(h.id());
                 yield n == null ? "Citizen " + h.id().toString().substring(0, 8) : n;
             }
+            case FUND -> "Argutus Index Fund";
         };
     }
 
@@ -739,6 +760,10 @@ public final class MarketManager {
         }
         if (l == null || !l.listed()) {
             return co.name() + " is not listed.";
+        }
+        if (l.lentShares() > 0) {
+            return co.name() + " cannot delist with " + l.lentShares()
+                    + " shares lent out against open short positions - they must cover first.";
         }
         String ceoKey = new MarketMath.Holder(MarketMath.HolderType.PLAYER, co.ceo()).key();
         MarketMath.SqueezeQuote q = squeezeQuote(co);
@@ -2188,7 +2213,76 @@ public final class MarketManager {
     /** A disbanded company's registry entry dies with it (the company, its treasury and its shares are gone). */
     public void handleDisband(Company co) {
         MarketListing gone = listings.get(co.id());
-        if (gone != null && gone.makerReserve() > 0) {
+        // Cross-server ghost: the owner server already settled this
+        // book and deleted the shared records - settling the stale
+        // local copy again would pay escrow/bond money twice. Drop
+        // the ghost unsettled; the owner's settlement stands.
+        boolean peerSettledGhost = manager.shared() != null && manager.shared().available()
+                && manager.shared().readFresh(
+                        com.argutus.companies.store.SharedRecordStore.Kind.LISTING, co.id()) == null
+                && manager.byId(co.id()) == null;
+        double treasuryBefore = co.treasury();
+        double endowmentBefore = co.endowmentFund();
+        if (gone != null && !peerSettledGhost) {
+            // SPEC 32: wave B books settle before the registry entry
+            // dies - shorts force-cover out of escrow (payouts land
+            // or route, never burn), the company's own bonds default
+            // with a treasury sweep, and paper the company held as an
+            // investor (bonds, index units, shorts elsewhere) passes
+            // to its CEO rather than stranding under a dead key.
+            if (gone.listed()) {
+                for (String key : new ArrayList<>(gone.shorts().keySet())) {
+                    MarketMath.Holder holder = MarketMath.Holder.parse(key);
+                    MarketListing.ShortPosition pos = gone.shorts().get(key);
+                    if (holder != null && pos != null) {
+                        coverShort(holder, co, pos.shares(), true);
+                    }
+                }
+            }
+            Issuer self = new Issuer(co.id(), co, null, gone, co.name());
+            for (MarketListing.BondIssue issue : new ArrayList<>(gone.bondIssues())) {
+                if (issue.live()) {
+                    if (issue.arrearsPrincipal() <= 0) {
+                        issue.setArrearsPrincipal(issue.faceOutstanding());
+                    }
+                    defaultBond(self, issue);
+                }
+            }
+            String companyKey = new MarketMath.Holder(MarketMath.HolderType.COMPANY, co.id()).key();
+            String ceoKey = new MarketMath.Holder(MarketMath.HolderType.PLAYER, co.ceo()).key();
+            for (MarketListing book : listings.values()) {
+                if (book.companyId().equals(co.id())) {
+                    continue;
+                }
+                MarketListing.ShortPosition pos = book.shorts().remove(companyKey);
+                if (pos != null) {
+                    book.shorts().merge(ceoKey, pos, (a, b) -> {
+                        a.setShares(a.shares() + b.shares());
+                        a.setLentFromMaker(a.lentFromMaker() + b.lentFromMaker());
+                        a.setProceeds(r2(a.proceeds() + b.proceeds()));
+                        a.setCollateral(r2(a.collateral() + b.collateral()));
+                        a.setFeesPaid(r2(a.feesPaid() + b.feesPaid()));
+                        return a;
+                    });
+                }
+                for (Map<String, Double> holders : book.bondHoldings().values()) {
+                    Double face = holders.remove(companyKey);
+                    if (face != null && face > 0) {
+                        holders.merge(ceoKey, face, Double::sum);
+                    }
+                }
+                for (MarketListing.BondOffer o : book.bondOffers()) {
+                    if (o.sellerKey().equals(companyKey)) {
+                        o.setSellerKey(ceoKey);
+                    }
+                }
+                Double units = book.fundUnits().remove(companyKey);
+                if (units != null && units > 0) {
+                    book.fundUnits().merge(ceoKey, units, Double::sum);
+                }
+            }
+        }
+        if (gone != null && !peerSettledGhost && gone.makerReserve() > 0) {
             // SPEC 31/26: the reserve routes out before the registry
             // entry dies - disbanding burns no maker money.
             String recipient = manager.creditJurisdictionOrEndowment(co, gone.makerReserve(),
@@ -2197,6 +2291,21 @@ public final class MarketManager {
                     + CompanyManager.money(gone.makerReserve()) + " of disbanded " + co.name()
                     + " routed to " + recipient + ".");
             gone.setMakerReserve(0);
+        }
+        if (!peerSettledGhost) {
+            // Settlement legs that landed in the dying company's own
+            // treasury/endowment (cover value, routed reserves) sweep
+            // to the CEO like the endowment always has (SPEC 26) -
+            // the record is about to die and must strand nothing.
+            double stranded = Math.max(0, co.treasury() - treasuryBefore)
+                    + Math.max(0, co.endowmentFund() - endowmentBefore);
+            if (stranded > 0) {
+                co.setTreasury(treasuryBefore);
+                co.setEndowmentFund(endowmentBefore);
+                manager.deposit(co.ceo(), r2(stranded));
+                plugin.getLogger().info("SPEC 32: " + money2(stranded)
+                        + " of wave B settlement money swept to the CEO of disbanded " + co.name() + ".");
+            }
         }
         if (listings.remove(co.id()) != null) {
             if (listingSync() != null) {
@@ -2361,6 +2470,16 @@ public final class MarketManager {
                 }
             }
         }
+        // (0b) SPEC 32 estate settlement: a dead/departed citizen's
+        // wave B positions settle on the same inheritance-before-
+        // escheat rule - shorts force-cover with the payout to the
+        // heir (else HQ/endowment), bond face passes to the heir
+        // (else back to issuer inventory), index units pass to the
+        // heir (else escheat to the fund, accruing to the remaining
+        // unit holders - no money burns either way).
+        if (citizenRailAvailable()) {
+            settleWaveBEstate();
+        }
         // (1) Sample closes + operating results. Audit C-1: alongside
         // the gross close, sample the NET close (treasury - debt at
         // the same instant) - principal and debt cancel in the same
@@ -2422,7 +2541,7 @@ public final class MarketManager {
             for (String key : new ArrayList<>(l.holdings().keySet())) {
                 // The self-holding and citizen holdings never accrue
                 // control standing (audit C-5/C-6).
-                if (key.equals(selfKey(co)) || MarketMath.isCitizenKey(key)) {
+                if (key.equals(selfKey(co)) || MarketMath.isCitizenKey(key) || MarketMath.isFundKey(key)) {
                     l.controlSince().remove(key);
                     continue;
                 }
@@ -2454,6 +2573,18 @@ public final class MarketManager {
                 l.setSentiment(0);
                 l.setSentimentHeadline("");
             }
+        }
+        // (3c) SPEC 32 wave B close: borrow fees + margin judgment
+        // at the new close, bond coupons/maturity/defaults over
+        // every issuer book, index reserve investment. Runs on the
+        // one close runner like every other close step.
+        for (Company co : listed) {
+            waveBShortClose(co, listings.get(co.id()));
+        }
+        waveBBondClose();
+        MarketListing indexBook = indexBook(false);
+        if (indexBook != null && indexBook.fundUnitsOutstanding() > 0) {
+            investIndexCash(indexBook);
         }
         // (4) The machine step (19.9).
         if (cfg.npcEnabled()) {
@@ -2601,6 +2732,1672 @@ public final class MarketManager {
             manager.announce(co, "Dividend paid: " + CompanyManager.money(paidNet) + " net across "
                     + split.size() + " holder(s) from measured profits" + taxNote + ".");
         }
+    }
+
+    // ---------- SPEC 32 market-sim wave B (1.3.30) ----------
+    //
+    // Short selling + margin, the bond market, and the realm index
+    // fund. Tyler's order 2026-12-11 "add it". Money discipline is
+    // the wave A discipline carried through: no mint, no burned
+    // money, no leverage creation - a short's escrow is proceeds the
+    // treasury really paid plus margin the holder really drew, a
+    // bond is a claim on a real issuer treasury (default sweeps
+    // distribute only what the sweep took), and the index fund
+    // holds actual shares bought through the core trade path as a
+    // FUND holder whose money rail is its cash-reserve ledger.
+    // State rides the listing record (shorts on the shorted listing,
+    // bonds on the issuer's record - a faction issuer's book is a
+    // record keyed by the faction id, the fund's book by
+    // INDEX_FUND_ID) so local YAML and the shared codec carry it
+    // with the existing spine discipline. NPC policy lives in
+    // ArgutusNPCs and codes against the public API at the end of
+    // this section; players reach the same core through
+    // /company market short|cover|margin|bond|index and the GUI.
+
+    /** The index fund's book record id (a listing-shaped record, never listed). */
+    public static final UUID INDEX_FUND_ID =
+            UUID.nameUUIDFromBytes("argutus-index-fund".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+    private double waveBCfg(String key, double dflt) {
+        return plugin.getConfig().getDouble("stock-market.wave-b." + key, dflt);
+    }
+
+    private int waveBCfgInt(String key, int dflt) {
+        return plugin.getConfig().getInt("stock-market.wave-b." + key, dflt);
+    }
+
+    // DESIGN DEFAULTS (stock-market.wave-b.*) - none is Tyler-locked.
+    private double shortInitialMarginPercent() { return waveBCfg("short-initial-margin-percent", 50); }
+    private double shortMaintenancePercent() { return waveBCfg("short-maintenance-margin-percent", 25); }
+    private double shortBorrowFeePercent() { return waveBCfg("short-borrow-fee-percent-per-day", 0.10); }
+    private double shortInterestCapPercent() { return waveBCfg("short-interest-cap-percent", 20); }
+    private double shortPerHolderCapPercent() { return waveBCfg("short-per-holder-cap-percent", 10); }
+    private double bondBaseCouponPercent() { return waveBCfg("bond-base-coupon-percent", 2); }
+    private double bondMinCouponPercent() { return waveBCfg("bond-min-coupon-percent", 0.5); }
+    private double bondMaxCouponPercent() { return waveBCfg("bond-max-coupon-percent", 10); }
+    private double bondCreditSpreadFactor() { return waveBCfg("bond-credit-spread-factor-percent", 4); }
+    private int bondTermDays() { return Math.max(1, waveBCfgInt("bond-term-days", 30)); }
+    private int bondCouponPeriodDays() { return Math.max(1, waveBCfgInt("bond-coupon-period-days", 7)); }
+    private double bondCapPercent() { return waveBCfg("bond-cap-percent-of-net-worth", 50); }
+    private double bondMinNetWorth() { return waveBCfg("bond-min-net-worth", 1000); }
+    private int bondGraceDays() { return Math.max(0, waveBCfgInt("bond-grace-days", 3)); }
+    private double bondMissedSentimentHit() { return waveBCfg("bond-missed-sentiment-hit", 0.03); }
+    private double bondDefaultSentimentHit() { return waveBCfg("bond-default-sentiment-hit", 0.10); }
+    private double indexInitialUnitPrice() { return waveBCfg("index-initial-unit-price", 100); }
+    private double indexFeePercent() { return waveBCfg("index-management-fee-percent", 0.5); }
+    private double indexReservePercent() { return waveBCfg("index-cash-reserve-percent", 5); }
+
+    private static double r2(double v) {
+        return MarketWaveBMath.round2(v);
+    }
+
+    private static String money2(double v) {
+        return MarketWaveBMath.money(v);
+    }
+
+    private String degradedRefusal() {
+        return manager.crossServerDegraded()
+                ? com.argutus.companies.logic.CrossServerMath.DEGRADED_REFUSAL : null;
+    }
+
+    /** Uniform withholding rate: the HQ-government climate rate, like dividends (SPEC 31/32). */
+    private double taxRateFor(Company co) {
+        return manager.climateOf(manager.hqGovernment(co)).taxRate();
+    }
+
+    /** Company treasury balance on the fresh record when the spine is on. */
+    private double companyTreasuryBalance(Company co) {
+        Company fresh = manager.shared() != null ? manager.freshCompany(co.id()) : co;
+        return fresh == null ? 0 : fresh.treasury();
+    }
+
+    private boolean withdrawCompanyTreasury(Company co, double amount) {
+        if (amount <= 0) {
+            return true;
+        }
+        return manager.shared() != null
+                ? manager.companyTreasuryWithdraw(co.id(), amount)
+                : co.treasuryWithdraw(amount);
+    }
+
+    private boolean depositCompanyTreasury(Company co, double amount) {
+        if (amount <= 0) {
+            return true;
+        }
+        return manager.shared() != null
+                ? manager.companyTreasuryDeposit(co.id(), amount)
+                : co.treasuryDeposit(amount);
+    }
+
+    /**
+     * Pay a holder and report whether it landed (the wave B legs
+     * must never burn a refused payout - callers route it to the
+     * jurisdiction/endowment instead, SPEC 26).
+     */
+    private boolean payChecked(MarketMath.Holder h, double amount) {
+        if (amount <= 0) {
+            return true;
+        }
+        return switch (h.type()) {
+            case PLAYER -> manager.deposit(h.id(), amount);
+            case COMPANY -> manager.byId(h.id()) != null
+                    && depositCompanyTreasury(manager.byId(h.id()), amount);
+            case FACTION -> manager.factions() != null
+                    && manager.factions().treasuryDeposit(h.id(), amount);
+            case CITIZEN -> npcs != null && npcs.citizenPurseDeposit(h.id(), amount);
+            case FUND -> {
+                MarketListing book = indexBook(true);
+                book.setFundCash(r2(book.fundCash() + amount));
+                yield true;
+            }
+        };
+    }
+
+    // ----- short selling + margin -----
+
+    /**
+     * Open (or add to) a short: borrow real shares - maker inventory
+     * first, then pool shares issued against the collateral - and
+     * sell them into the treasury redemption at the close price
+     * minus spread, exactly like a sell (the redemption floor binds:
+     * a short cannot drain a treasury below it). Proceeds plus
+     * initial margin sit in the escrow ledger on the listing; the
+     * spread splits reserve/HQ like every trade spread.
+     */
+    public String openShort(MarketMath.Holder holder, Company target, int shares) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        if (holder.type() == MarketMath.HolderType.FUND) {
+            return "The index fund does not short.";
+        }
+        if (holder.type() == MarketMath.HolderType.COMPANY && holder.id().equals(target.id())) {
+            return "A company cannot short itself.";
+        }
+        MarketListing l = listings.get(target.id());
+        if (l != null) {
+            refreshListing(l);
+        }
+        if (l == null || !l.listed()) {
+            return target.name() + " is not listed.";
+        }
+        if (shares <= 0) {
+            return "Share count must be positive.";
+        }
+        double price = l.lastPrice();
+        if (price <= 0) {
+            return target.name() + " has no close price yet.";
+        }
+        int interestCap = MarketWaveBMath.shortCapShares(l.outstanding(), shortInterestCapPercent());
+        if (l.lentShares() + shares > interestCap) {
+            return "Short-interest cap reached in " + target.name() + " (" + interestCap
+                    + " shares, " + shortInterestCapPercent() + "% of outstanding).";
+        }
+        MarketListing.ShortPosition existing = l.shorts().get(holder.key());
+        int heldShort = existing == null ? 0 : existing.shares();
+        int holderCap = MarketWaveBMath.shortCapShares(l.outstanding(), shortPerHolderCapPercent());
+        if (heldShort + shares > holderCap) {
+            return "Per-holder short cap reached in " + target.name() + " (" + holderCap + " shares).";
+        }
+        MarketMath.Config cfg = cfg();
+        int dailyCap = MarketMath.dailyTradeCapShares(l.outstanding(), cfg);
+        if (l.tradedToday().getOrDefault(holder.key(), 0) + shares > dailyCap) {
+            return "Daily trade cap reached for this holder (" + dailyCap
+                    + " shares/day in " + target.name() + ").";
+        }
+        int fromMaker = Math.min(shares, l.makerShares());
+        int fromPool = shares - fromMaker;
+        if (fromPool > l.poolShares()) {
+            return "Only " + (l.poolShares() + l.makerShares())
+                    + " shares can be borrowed (pool + market-maker inventory).";
+        }
+        MarketMath.SellQuote q = MarketMath.sellQuote(price, shares, cfg);
+        double treasury = companyTreasuryBalance(target);
+        if (q.value() > treasury - cfg.redemptionFloor() + 1e-9) {
+            return target.name() + "'s treasury cannot fund the short sale above its redemption floor ("
+                    + money2(cfg.redemptionFloor()) + ") - the sale value is " + money2(q.value())
+                    + " against a treasury of " + money2(treasury) + ".";
+        }
+        double collateral = MarketWaveBMath.initialMargin(q.value(), shortInitialMarginPercent());
+        if (balanceOf(holder) < collateral - 1e-9) {
+            return holderName(holder) + " cannot post the " + money2(collateral)
+                    + " initial margin (" + shortInitialMarginPercent() + "% of " + money2(q.value()) + ").";
+        }
+        if (!draw(holder, collateral)) {
+            return "The margin collateral could not be drawn.";
+        }
+        if (!withdrawCompanyTreasury(target, q.value())) {
+            payChecked(holder, collateral);
+            return target.name() + "'s treasury could not fund the short sale - margin refunded.";
+        }
+        MarketSimMath.SpreadSplit split = MarketSimMath.spreadSplit(q.spread(), makerReserveSharePercent());
+        l.setMakerShares(l.makerShares() - fromMaker);
+        MarketListing.ShortPosition pos = l.shorts().computeIfAbsent(holder.key(),
+                k -> new MarketListing.ShortPosition());
+        if (pos.shares() == 0) {
+            pos.setOpenedAt(System.currentTimeMillis());
+        }
+        pos.setShares(pos.shares() + shares);
+        pos.setLentFromMaker(pos.lentFromMaker() + fromMaker);
+        pos.setProceeds(r2(pos.proceeds() + q.sellerReceives()));
+        pos.setCollateral(r2(pos.collateral() + collateral));
+        l.addMakerReserve(split.toReserve());
+        String spreadRecipient = spreadLabel(
+                manager.creditJurisdictionOrEndowment(target, split.routed(), "short-sale spread"),
+                split.toReserve());
+        l.tradedToday().merge(holder.key(), shares, Integer::sum);
+        noteCapitalFlow(target.id(), -q.value());
+        if (holder.type() == MarketMath.HolderType.COMPANY) {
+            noteCapitalFlow(holder.id(), -collateral);
+        }
+        manager.announce(target, "SHORT: " + holderName(holder) + " shorted " + shares + " shares of "
+                + target.name() + " at " + money2(price) + " - proceeds " + money2(q.sellerReceives())
+                + " + margin " + money2(collateral) + " held in escrow, spread "
+                + money2(q.spread()) + " to " + spreadRecipient + ".");
+        save();
+        manager.save();
+        syncSharedListing(l, true);
+        return null;
+    }
+
+    /**
+     * Cover a short (voluntary, or forced at the close when equity
+     * falls below maintenance): buy the shares back from the
+     * treasury at the close price plus spread out of the escrow,
+     * return them to their lender source (maker inventory / pool),
+     * withhold the uniform HQ climate tax on a realised gain, and
+     * land the remainder on the holder. A forced cover underwater
+     * is capped at the escrow - the loss stops at the collateral.
+     * {@code payoutTo} overrides the payout holder (estate
+     * settlement pays the heir); null pays the holder, and an
+     * unpayable payout routes to the jurisdiction/endowment.
+     */
+    public String coverShort(MarketMath.Holder holder, Company target, int shares, boolean forced) {
+        return coverShort(holder, target, shares, forced, null);
+    }
+
+    private String coverShort(MarketMath.Holder holder, Company target, int shares,
+                              boolean forced, MarketMath.Holder payoutTo) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        MarketListing l = listings.get(target.id());
+        if (l != null) {
+            refreshListing(l);
+        }
+        if (l == null || !l.listed()) {
+            return target.name() + " is not listed.";
+        }
+        MarketListing.ShortPosition pos = l.shorts().get(holder.key());
+        if (pos == null || pos.shares() <= 0) {
+            return holderName(holder) + " has no short position in " + target.name() + ".";
+        }
+        if (shares <= 0) {
+            return "Share count must be positive.";
+        }
+        int cover = Math.min(shares, pos.shares());
+        double price = l.lastPrice();
+        MarketMath.Config cfg = cfg();
+        double taxRate = taxRateFor(target);
+        MarketWaveBMath.CoverSettlement s = MarketWaveBMath.coverSettlement(
+                pos.proceeds(), pos.collateral(), pos.feesPaid(), pos.shares(), cover,
+                price, cfg.spreadPercent(), taxRate);
+        if (!forced && s.cappedAtEscrow()) {
+            return "The escrow (" + money2(pos.escrow()) + ") cannot fund covering " + cover
+                    + " shares at " + money2(price) + " - add margin first, or the close will "
+                    + "liquidate the position at the escrow cap.";
+        }
+        int posShares = pos.shares();
+        int lentReturned = cover == posShares ? pos.lentFromMaker()
+                : (int) Math.floor((double) pos.lentFromMaker() * cover / posShares);
+        double feesReleased = cover == posShares ? pos.feesPaid()
+                : r2(pos.feesPaid() * cover / posShares);
+        pos.setShares(posShares - cover);
+        pos.setLentFromMaker(pos.lentFromMaker() - lentReturned);
+        pos.setProceeds(r2(pos.proceeds() - s.releasedProceeds()));
+        pos.setCollateral(r2(pos.collateral() - s.releasedCollateral()));
+        pos.setFeesPaid(r2(pos.feesPaid() - feesReleased));
+        if (pos.shares() <= 0) {
+            l.shorts().remove(holder.key());
+        }
+        l.setMakerShares(l.makerShares() + lentReturned);
+        // Money legs, exact: cover value to the treasury (or routed
+        // if the treasury is gone), spread split reserve/HQ, gain
+        // tax to the HQ jurisdiction/endowment, payout to the holder.
+        String valueRecipient = target.name() + " treasury";
+        if (s.coverValue() > 0 && !depositCompanyTreasury(target, s.coverValue())) {
+            valueRecipient = manager.creditJurisdictionOrEndowment(target, s.coverValue(),
+                    "short cover value (treasury unavailable)");
+        }
+        MarketSimMath.SpreadSplit split = MarketSimMath.spreadSplit(s.coverSpread(),
+                makerReserveSharePercent());
+        l.addMakerReserve(split.toReserve());
+        String spreadRecipient = spreadLabel(
+                manager.creditJurisdictionOrEndowment(target, split.routed(), "short-cover spread"),
+                split.toReserve());
+        String taxRecipient = s.tax() > 0
+                ? manager.creditJurisdictionOrEndowment(target, s.tax(), "short-gain withholding tax")
+                : "no tax (no realised gain)";
+        MarketMath.Holder payee = payoutTo != null ? payoutTo : holder;
+        String payoutNote = "";
+        if (s.payout() > 0 && !payChecked(payee, s.payout())) {
+            String routed = manager.creditJurisdictionOrEndowment(target, s.payout(),
+                    "unpayable short payout");
+            payoutNote = " Payout could not land on " + holderName(payee) + " - routed to " + routed + ".";
+        }
+        l.tradedToday().merge(holder.key(), cover, Integer::sum);
+        noteCapitalFlow(target.id(), s.coverValue());
+        if (holder.type() == MarketMath.HolderType.COMPANY) {
+            noteCapitalFlow(holder.id(), s.releasedCollateral());
+        }
+        manager.announce(target, (forced ? "FORCED COVER (margin liquidation): " : "COVER: ")
+                + holderName(holder) + " covered " + cover + " shares of " + target.name()
+                + " at " + money2(price) + " - cover cost " + money2(s.coverCost())
+                + " (" + money2(s.coverValue()) + " to " + valueRecipient + ", spread "
+                + money2(s.coverSpread()) + " to " + spreadRecipient + "), realised "
+                + (s.realisedGain() >= 0 ? "gain " : "loss ") + money2(Math.abs(s.realisedGain()))
+                + ", tax " + money2(s.tax()) + " to " + taxRecipient
+                + ", payout " + money2(s.payout()) + " to " + holderName(payee)
+                + (s.cappedAtEscrow() ? " (loss capped at the escrow)" : "") + "." + payoutNote);
+        save();
+        manager.save();
+        syncSharedListing(l, true);
+        return null;
+    }
+
+    /** Add margin collateral, or withdraw excess above the initial requirement. */
+    public String adjustMargin(MarketMath.Holder holder, Company target, double amount, boolean withdraw) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        MarketListing l = listings.get(target.id());
+        if (l != null) {
+            refreshListing(l);
+        }
+        if (l == null || !l.listed()) {
+            return target.name() + " is not listed.";
+        }
+        MarketListing.ShortPosition pos = l.shorts().get(holder.key());
+        if (pos == null || pos.shares() <= 0) {
+            return holderName(holder) + " has no short position in " + target.name() + ".";
+        }
+        amount = r2(amount);
+        if (amount <= 0) {
+            return "Amount must be positive.";
+        }
+        if (!withdraw) {
+            if (balanceOf(holder) < amount - 1e-9 || !draw(holder, amount)) {
+                return holderName(holder) + " cannot post " + money2(amount) + " of margin.";
+            }
+            pos.setCollateral(r2(pos.collateral() + amount));
+            manager.announce(target, "MARGIN: " + holderName(holder) + " posted " + money2(amount)
+                    + " more margin on their " + target.name() + " short (escrow now "
+                    + money2(pos.escrow()) + ").");
+        } else {
+            double value = pos.shares() * l.lastPrice();
+            double excess = MarketWaveBMath.shortEquity(pos.escrow(), pos.shares(), l.lastPrice())
+                    - MarketWaveBMath.maintenanceRequirement(value, shortInitialMarginPercent());
+            double maxOut = Math.min(pos.collateral(), Math.max(0, excess));
+            if (amount > maxOut + 1e-9) {
+                return "Only " + money2(maxOut) + " of margin is excess above the initial requirement.";
+            }
+            pos.setCollateral(r2(pos.collateral() - amount));
+            if (!payChecked(holder, amount)) {
+                pos.setCollateral(r2(pos.collateral() + amount));
+                return "The margin withdrawal could not land on " + holderName(holder) + " - nothing moved.";
+            }
+            manager.announce(target, "MARGIN: " + holderName(holder) + " withdrew " + money2(amount)
+                    + " of excess margin from their " + target.name() + " short (escrow now "
+                    + money2(pos.escrow()) + ").");
+        }
+        save();
+        manager.save();
+        syncSharedListing(l, true);
+        return null;
+    }
+
+    /** One-line margin readout for a holder's short in a target. */
+    public String marginLine(MarketMath.Holder holder, Company target) {
+        MarketListing l = freshListing(target.id());
+        MarketListing.ShortPosition pos = l == null ? null : l.shorts().get(holder.key());
+        if (pos == null || pos.shares() <= 0) {
+            return holderName(holder) + " has no short position in " + target.name() + ".";
+        }
+        double price = l.lastPrice();
+        double value = pos.shares() * price;
+        double equity = MarketWaveBMath.shortEquity(pos.escrow(), pos.shares(), price);
+        return "Short: " + holderName(holder) + " is short " + pos.shares() + " shares of "
+                + target.name() + " at " + money2(price) + " (value " + money2(value)
+                + ") - escrow " + money2(pos.escrow()) + " (proceeds " + money2(pos.proceeds())
+                + " + collateral " + money2(pos.collateral()) + "), equity " + money2(equity)
+                + ", maintenance " + money2(MarketWaveBMath.maintenanceRequirement(
+                        value, shortMaintenancePercent()))
+                + ", borrow fees paid " + money2(pos.feesPaid()) + ".";
+    }
+
+    /** Short-interest readout for a listing. */
+    public String shortInterestLine(Company target) {
+        MarketListing l = freshListing(target.id());
+        if (l == null || !l.listed()) {
+            return target.name() + " is not listed.";
+        }
+        return "Short interest in " + target.name() + ": " + l.lentShares() + " shares across "
+                + l.shorts().size() + " position(s), cap "
+                + MarketWaveBMath.shortCapShares(l.outstanding(), shortInterestCapPercent())
+                + " shares (" + shortInterestCapPercent() + "% of outstanding).";
+    }
+
+    /** Estate settlement for dead/departed citizens' wave B positions (close step 0b). */
+    private void settleWaveBEstate() {
+        Set<String> deadKeys = new HashSet<>();
+        for (MarketListing book : listings.values()) {
+            Set<String> keys = new HashSet<>();
+            keys.addAll(book.shorts().keySet());
+            book.bondHoldings().values().forEach(m -> keys.addAll(m.keySet()));
+            book.bondOffers().forEach(o -> keys.add(o.sellerKey()));
+            keys.addAll(book.fundUnits().keySet());
+            for (String key : keys) {
+                MarketMath.Holder h = MarketMath.Holder.parse(key);
+                if (h != null && h.type() == MarketMath.HolderType.CITIZEN
+                        && !npcs.citizenReceivable(h.id())) {
+                    deadKeys.add(key);
+                }
+            }
+        }
+        for (String key : deadKeys) {
+            MarketMath.Holder dead = MarketMath.Holder.parse(key);
+            UUID heir = npcs.citizenHeir(dead.id());
+            String heirKey = heir == null ? null
+                    : new MarketMath.Holder(MarketMath.HolderType.CITIZEN, heir).key();
+            MarketMath.Holder heirHolder = heir == null ? null
+                    : new MarketMath.Holder(MarketMath.HolderType.CITIZEN, heir);
+            for (Company co : listedCompanies()) {
+                MarketListing l = listings.get(co.id());
+                MarketListing.ShortPosition pos = l.shorts().get(key);
+                if (pos != null && pos.shares() > 0) {
+                    manager.announce(co, "Estate settlement: closing a departed citizen's short in "
+                            + co.name() + (heirHolder != null ? " for their heir." : " (no heir)."));
+                    coverShort(dead, co, pos.shares(), true, heirHolder);
+                }
+            }
+            for (MarketListing book : new ArrayList<>(listings.values())) {
+                for (Map.Entry<UUID, Map<String, Double>> e
+                        : new ArrayList<>(book.bondHoldings().entrySet())) {
+                    Double face = e.getValue().remove(key);
+                    if (face != null && face > 0) {
+                        if (heirKey != null) {
+                            book.addBondFace(e.getKey(), heirKey, face);
+                        } else {
+                            MarketListing.BondIssue issue = book.bondIssue(e.getKey());
+                            if (issue != null && issue.live()) {
+                                issue.setFaceOutstanding(r2(issue.faceOutstanding() - face));
+                                issue.setInventoryFace(r2(issue.inventoryFace() + face));
+                            }
+                        }
+                    }
+                }
+                for (MarketListing.BondOffer o : new ArrayList<>(book.bondOffers())) {
+                    if (o.sellerKey().equals(key)) {
+                        if (heirKey != null) {
+                            o.setSellerKey(heirKey);
+                        } else {
+                            MarketListing.BondIssue issue = book.bondIssue(o.issueId());
+                            if (issue != null && issue.live()) {
+                                issue.setFaceOutstanding(r2(issue.faceOutstanding() - o.face()));
+                                issue.setInventoryFace(r2(issue.inventoryFace() + o.face()));
+                            }
+                            book.bondOffers().remove(o);
+                        }
+                    }
+                }
+                Double units = book.fundUnits().remove(key);
+                if (units != null && units > 0 && heirKey != null) {
+                    book.fundUnits().merge(heirKey, units, Double::sum);
+                }
+                // No heir: units escheat to the fund (burned; the
+                // reserve and shares accrue to remaining holders).
+            }
+        }
+    }
+
+    /**
+     * The close's short step: daily borrow fee out of each escrow
+     * (uniform withholding at the HQ climate rate; the net fee is
+     * the lender's and lands in the maker/lending reserve), then
+     * margin judgment at the new close - below maintenance forces
+     * liquidation, below initial is a margin call.
+     */
+    private void waveBShortClose(Company co, MarketListing l) {
+        if (l.shorts().isEmpty()) {
+            return;
+        }
+        double price = l.lastPrice();
+        double taxRate = taxRateFor(co);
+        double feesTotal = 0;
+        double withheldTotal = 0;
+        for (Map.Entry<String, MarketListing.ShortPosition> e
+                : new ArrayList<>(l.shorts().entrySet())) {
+            MarketListing.ShortPosition pos = e.getValue();
+            double fee = Math.min(MarketWaveBMath.borrowFee(pos.shares(), price, shortBorrowFeePercent()),
+                    pos.escrow());
+            if (fee > 0) {
+                double fromCollateral = Math.min(pos.collateral(), fee);
+                pos.setCollateral(r2(pos.collateral() - fromCollateral));
+                pos.setProceeds(r2(pos.proceeds() - (fee - fromCollateral)));
+                pos.setFeesPaid(r2(pos.feesPaid() + fee));
+                double withheld = MarketWaveBMath.floor2(fee * taxRate);
+                l.addMakerReserve(r2(fee - withheld));
+                if (withheld > 0) {
+                    manager.creditJurisdictionOrEndowment(co, withheld, "borrow-fee withholding tax");
+                }
+                feesTotal += fee;
+                withheldTotal += withheld;
+            }
+        }
+        if (feesTotal > 0) {
+            manager.announce(co, "Borrow fees on " + co.name() + " shorts: " + money2(r2(feesTotal))
+                    + " drawn from escrow (" + money2(r2(feesTotal - withheldTotal))
+                    + " to the lending reserve, " + money2(r2(withheldTotal))
+                    + " withheld at " + String.format(java.util.Locale.ROOT, "%.0f%%", taxRate * 100.0)
+                    + " for the HQ jurisdiction/endowment).");
+        }
+        for (String key : new ArrayList<>(l.shorts().keySet())) {
+            MarketListing.ShortPosition pos = l.shorts().get(key);
+            if (pos == null) {
+                continue;
+            }
+            MarketMath.Holder holder = MarketMath.Holder.parse(key);
+            if (holder == null) {
+                continue;
+            }
+            if (MarketWaveBMath.belowMaintenance(pos.escrow(), pos.shares(), price,
+                    shortMaintenancePercent())) {
+                manager.announce(co, "MARGIN CALL FAILED: " + holderName(holder) + "'s short in "
+                        + co.name() + " is below maintenance margin - liquidating at the close.");
+                coverShort(holder, co, pos.shares(), true);
+            } else if (MarketWaveBMath.marginCall(pos.escrow(), pos.shares(), price,
+                    shortInitialMarginPercent(), shortMaintenancePercent())) {
+                manager.announce(co, "MARGIN CALL: " + holderName(holder) + "'s short in " + co.name()
+                        + " has equity " + money2(MarketWaveBMath.shortEquity(
+                                pos.escrow(), pos.shares(), price))
+                        + " against an initial requirement of "
+                        + money2(MarketWaveBMath.maintenanceRequirement(
+                                pos.shares() * price, shortInitialMarginPercent()))
+                        + " - add margin or cover before it breaches maintenance ("
+                        + money2(MarketWaveBMath.maintenanceRequirement(
+                                pos.shares() * price, shortMaintenancePercent())) + ").");
+            }
+        }
+    }
+
+    // ----- bond market -----
+
+    /** A bond issuer: a company or a faction, with its book record. */
+    private record Issuer(UUID id, Company company, FactionsHook.FactionInfo faction,
+                          MarketListing book, String name) {
+        boolean isCompany() { return company != null; }
+    }
+
+    private Issuer resolveIssuer(UUID issuerId, boolean createBook) {
+        if (issuerId == null) {
+            return null;
+        }
+        Company co = manager.byId(issuerId);
+        if (co != null) {
+            MarketListing book = listings.get(issuerId);
+            if (book == null && createBook) {
+                book = record(co);
+            }
+            return book == null ? null : new Issuer(issuerId, co, null, book, co.name());
+        }
+        if (manager.factions() != null) {
+            FactionsHook.FactionInfo f = manager.factions().byId(issuerId, null);
+            if (f != null) {
+                MarketListing book = listings.get(issuerId);
+                if (book == null && createBook) {
+                    book = new MarketListing(issuerId);
+                    listings.put(issuerId, book);
+                }
+                return book == null ? null : new Issuer(issuerId, null, f, book, f.name());
+            }
+        }
+        return null;
+    }
+
+    private double issuerTreasuryBalance(Issuer issuer) {
+        return issuer.isCompany() ? companyTreasuryBalance(issuer.company())
+                : manager.factions().treasuryBalance(issuer.id());
+    }
+
+    private boolean issuerWithdraw(Issuer issuer, double amount) {
+        if (amount <= 0) {
+            return true;
+        }
+        return issuer.isCompany() ? withdrawCompanyTreasury(issuer.company(), amount)
+                : manager.factions().treasuryWithdraw(issuer.id(), amount);
+    }
+
+    private boolean issuerDeposit(Issuer issuer, double amount) {
+        if (amount <= 0) {
+            return true;
+        }
+        return issuer.isCompany() ? depositCompanyTreasury(issuer.company(), amount)
+                : manager.factions().treasuryDeposit(issuer.id(), amount);
+    }
+
+    /** Issuer credit: book net worth for a company, treasury for a faction. */
+    private double issuerNetWorth(Issuer issuer) {
+        if (!issuer.isCompany()) {
+            return manager.factions().treasuryBalance(issuer.id());
+        }
+        Company co = manager.shared() != null ? manager.freshCompany(issuer.id()) : issuer.company();
+        if (co == null) {
+            co = issuer.company();
+        }
+        return MarketMath.bookCap(co.treasury() - debtOf(co), co.hqKey() != null,
+                co.claims().size(), manager.tierOf(co), cfg());
+    }
+
+    private double issuerTaxRate(Issuer issuer) {
+        return issuer.isCompany() ? taxRateFor(issuer.company())
+                : manager.climateOf(issuer.faction().governmentId()).taxRate();
+    }
+
+    private void announceIssuer(Issuer issuer, String text) {
+        if (issuer.isCompany()) {
+            manager.announce(issuer.company(), text);
+        } else {
+            plugin.getLogger().info("[Bond " + issuer.name() + "] " + text);
+            Player leader = issuer.faction().leader() == null ? null
+                    : Bukkit.getPlayer(issuer.faction().leader());
+            if (leader != null) {
+                manager.msg(leader, text);
+            }
+        }
+    }
+
+    /** Route a sum that could not land where it was owed (SPEC 26: never burned). */
+    private String routeUnpayable(Issuer issuer, double amount, String what) {
+        if (amount <= 0) {
+            return "no recipient (zero)";
+        }
+        if (issuer.isCompany()) {
+            return manager.creditJurisdictionOrEndowment(issuer.company(), amount, what);
+        }
+        if (issuerDeposit(issuer, amount)) {
+            return issuer.name() + " treasury (held for the payee)";
+        }
+        plugin.getLogger().warning("SPEC 32: " + what + " of " + money2(amount)
+                + " could not land anywhere for faction issuer " + issuer.name() + ".");
+        return issuer.name() + " treasury";
+    }
+
+    private double committedBondFace(MarketListing book) {
+        double total = 0;
+        for (MarketListing.BondIssue b : book.bondIssues()) {
+            if (b.live()) {
+                total += b.committedFace();
+            }
+        }
+        return r2(total);
+    }
+
+    private double bondCapRoom(Issuer issuer) {
+        return r2(MarketWaveBMath.bondCapFace(issuerNetWorth(issuer), bondCapPercent())
+                - committedBondFace(issuer.book()));
+    }
+
+    private int bondPeriodsRemaining(MarketListing.BondIssue b) {
+        int daysLeft = Math.max(0, b.termDays() - b.closesElapsed());
+        return (int) Math.ceil((double) daysLeft / bondCouponPeriodDays());
+    }
+
+    private double bondPrice(MarketListing.BondIssue b) {
+        return MarketWaveBMath.bondPricePerFace(b.couponPercent(), bondBaseCouponPercent(),
+                bondPeriodsRemaining(b), MarketListing.BondIssue.MISSED.equals(b.status()),
+                !b.live());
+    }
+
+    /** The best live issue to buy/read: highest coupon ACTIVE, else a MISSED one. */
+    private MarketListing.BondIssue bestBondIssue(MarketListing book, boolean activeOnly) {
+        MarketListing.BondIssue best = null;
+        for (MarketListing.BondIssue b : book.bondIssues()) {
+            if (!b.live()) {
+                continue;
+            }
+            if (activeOnly && !MarketListing.BondIssue.ACTIVE.equals(b.status())) {
+                continue;
+            }
+            if (best == null
+                    || b.couponPercent() > best.couponPercent()
+                    || (b.couponPercent() == best.couponPercent()
+                            && MarketListing.BondIssue.ACTIVE.equals(b.status())
+                            && !MarketListing.BondIssue.ACTIVE.equals(best.status()))) {
+                best = b;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Explicit issuance (CEO / faction leadership, or system): a new
+     * issue with unsold inventory face. No money moves at issuance -
+     * proceeds land in the issuer treasury exact as paper sells.
+     * Committed face is capped by issuer net worth.
+     */
+    public String issueBondCore(UUID issuerId, double face, double couponPercent, int termDays) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        Issuer issuer = resolveIssuer(issuerId, true);
+        if (issuer == null) {
+            return "No such bond issuer (company or faction).";
+        }
+        face = r2(face);
+        if (face <= 0) {
+            return "Face amount must be positive.";
+        }
+        if (couponPercent < bondMinCouponPercent() || couponPercent > bondMaxCouponPercent()) {
+            return "Coupon must be between " + bondMinCouponPercent() + "% and "
+                    + bondMaxCouponPercent() + "% per coupon period.";
+        }
+        if (termDays < bondCouponPeriodDays() || termDays > 365) {
+            return "Term must be between " + bondCouponPeriodDays() + " and 365 closes.";
+        }
+        double netWorth = issuerNetWorth(issuer);
+        if (netWorth < bondMinNetWorth()) {
+            return issuer.name() + "'s net worth (" + money2(netWorth)
+                    + ") is below the bond-issuance minimum (" + money2(bondMinNetWorth()) + ").";
+        }
+        double room = bondCapRoom(issuer);
+        if (face > room + 1e-9) {
+            return "Issuance cap: " + issuer.name() + " may commit at most "
+                    + money2(MarketWaveBMath.bondCapFace(netWorth, bondCapPercent()))
+                    + " face (" + bondCapPercent() + "% of net worth " + money2(netWorth)
+                    + "); room left is " + money2(Math.max(0, room)) + ".";
+        }
+        MarketListing.BondIssue b = new MarketListing.BondIssue();
+        b.setInventoryFace(face);
+        b.setCouponPercent(r2(couponPercent));
+        b.setTermDays(termDays);
+        b.setIssuedAt(System.currentTimeMillis());
+        issuer.book().bondIssues().add(b);
+        announceIssuer(issuer, "BOND ISSUED: " + issuer.name() + " issued " + money2(face)
+                + " face of bonds at " + String.format(java.util.Locale.ROOT, "%.2f%%", couponPercent)
+                + " coupon per " + bondCouponPeriodDays() + " closes, maturing in " + termDays
+                + " closes (net worth " + money2(netWorth) + ").");
+        save();
+        manager.save();
+        syncSharedListing(issuer.book(), true);
+        return null;
+    }
+
+    /** Explicit issuance at the credit-priced default terms (the GUI issue tile). */
+    public String issueBondDefaultTerms(UUID issuerId, double face) {
+        Issuer issuer = resolveIssuer(issuerId, true);
+        if (issuer == null) {
+            return "No such bond issuer (company or faction).";
+        }
+        double coupon = MarketWaveBMath.autoCouponPercent(bondBaseCouponPercent(),
+                committedBondFace(issuer.book()), issuerNetWorth(issuer), bondCreditSpreadFactor(),
+                bondMinCouponPercent(), bondMaxCouponPercent());
+        return issueBondCore(issuerId, face, coupon, bondTermDays());
+    }
+
+    /**
+     * Buy bonds of an issuer for a money amount (the amount is a
+     * budget; the exact cost of the face bought is drawn). Paper
+     * comes from issue inventory first, then by extending the best
+     * issue - or auto-issuing at the credit-priced coupon when no
+     * live issue exists, so NPC companies/factions issue on the
+     * same road with no separate policy seam. Proceeds land in the
+     * issuer treasury exact; committed face never crosses the
+     * net-worth cap.
+     */
+    public String buyBond(MarketMath.Holder holder, UUID issuerId, double amount) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        if (holder.type() == MarketMath.HolderType.FUND) {
+            return "The index fund holds shares, not bonds.";
+        }
+        if (holder.id().equals(issuerId)
+                && (holder.type() == MarketMath.HolderType.COMPANY
+                        || holder.type() == MarketMath.HolderType.FACTION)) {
+            return "An issuer cannot buy its own bonds.";
+        }
+        amount = r2(amount);
+        if (amount <= 0) {
+            return "Amount must be positive.";
+        }
+        Issuer issuer = resolveIssuer(issuerId, true);
+        if (issuer == null) {
+            return "No such bond issuer (company or faction).";
+        }
+        refreshListing(issuer.book());
+        double netWorth = issuerNetWorth(issuer);
+        if (netWorth < bondMinNetWorth()) {
+            return issuer.name() + "'s net worth (" + money2(netWorth)
+                    + ") is below the bond-issuance minimum (" + money2(bondMinNetWorth()) + ").";
+        }
+        for (MarketListing.BondIssue b : issuer.book().bondIssues()) {
+            if (MarketListing.BondIssue.MISSED.equals(b.status())) {
+                return issuer.name() + " has a missed bond payment in its grace period - "
+                        + "no new paper sells until it cures or defaults.";
+            }
+        }
+        MarketListing.BondIssue issue = bestBondIssue(issuer.book(), true);
+        boolean autoIssued = false;
+        if (issue == null) {
+            issue = new MarketListing.BondIssue();
+            issue.setCouponPercent(MarketWaveBMath.autoCouponPercent(bondBaseCouponPercent(),
+                    committedBondFace(issuer.book()), netWorth, bondCreditSpreadFactor(),
+                    bondMinCouponPercent(), bondMaxCouponPercent()));
+            issue.setTermDays(bondTermDays());
+            issue.setIssuedAt(System.currentTimeMillis());
+            issuer.book().bondIssues().add(issue);
+            autoIssued = true;
+        }
+        double price = bondPrice(issue);
+        if (price <= 0) {
+            if (autoIssued) {
+                issuer.book().bondIssues().remove(issue);
+            }
+            return issuer.name() + "'s bonds are not trading.";
+        }
+        double room = Math.max(0, bondCapRoom(issuer));
+        double face = Math.min(MarketWaveBMath.floor2(amount / price),
+                r2(issue.inventoryFace() + room));
+        double cost = r2(face * price);
+        if (face < 0.01 || cost <= 0) {
+            if (autoIssued) {
+                issuer.book().bondIssues().remove(issue);
+            }
+            return room <= 0 && issue.inventoryFace() <= 0
+                    ? issuer.name() + " has no bond issuance room left (cap "
+                            + bondCapPercent() + "% of net worth " + money2(netWorth) + ")."
+                    : "Amount too small to buy bond face at " + price + " per face.";
+        }
+        if (balanceOf(holder) < cost - 1e-9) {
+            if (autoIssued) {
+                issuer.book().bondIssues().remove(issue);
+            }
+            return holderName(holder) + " cannot afford " + money2(cost) + " of bonds.";
+        }
+        if (!draw(holder, cost)) {
+            if (autoIssued) {
+                issuer.book().bondIssues().remove(issue);
+            }
+            return "The bond payment could not be drawn.";
+        }
+        if (!issuerDeposit(issuer, cost)) {
+            payChecked(holder, cost);
+            if (autoIssued) {
+                issuer.book().bondIssues().remove(issue);
+            }
+            return "The proceeds could not land in " + issuer.name() + "'s treasury - refunded.";
+        }
+        double fromInventory = Math.min(face, issue.inventoryFace());
+        issue.setInventoryFace(r2(issue.inventoryFace() - fromInventory));
+        issue.setFaceOutstanding(r2(issue.faceOutstanding() + face));
+        issuer.book().addBondFace(issue.id(), holder.key(), face);
+        if (issuer.isCompany()) {
+            noteCapitalFlow(issuer.id(), cost);
+        }
+        announceIssuer(issuer, "BOND SALE: " + holderName(holder) + " bought " + money2(face)
+                + " face of " + issuer.name() + " bonds for " + money2(cost) + " at " + price
+                + " per face (coupon " + String.format(java.util.Locale.ROOT, "%.2f%%",
+                        issue.couponPercent())
+                + " per period, matures in " + Math.max(0, issue.termDays() - issue.closesElapsed())
+                + " closes) - proceeds to " + issuer.name() + " treasury."
+                + (autoIssued ? " (auto-issued at the credit-priced coupon)" : ""));
+        save();
+        manager.save();
+        syncSharedListing(issuer.book(), true);
+        return null;
+    }
+
+    /** Market value of a holder's bond paper across every issuer. */
+    public double bondValueOf(MarketMath.Holder holder) {
+        double total = 0;
+        for (MarketListing book : listings.values()) {
+            for (MarketListing.BondIssue b : book.bondIssues()) {
+                if (!b.live()) {
+                    continue;
+                }
+                double face = book.bondFaceOf(b.id(), holder.key());
+                for (MarketListing.BondOffer o : book.bondOffers()) {
+                    if (o.issueId() != null && o.issueId().equals(b.id())
+                            && o.sellerKey().equals(holder.key())) {
+                        face += o.face();
+                    }
+                }
+                total += face * bondPrice(b);
+            }
+        }
+        return r2(total);
+    }
+
+    /** Offer held bond face on the secondary market at an asking price per face. */
+    public String offerBond(MarketMath.Holder holder, UUID issuerId, double face, double pricePerFace) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        Issuer issuer = resolveIssuer(issuerId, false);
+        if (issuer == null) {
+            return "No such bond issuer (company or faction).";
+        }
+        refreshListing(issuer.book());
+        face = r2(face);
+        pricePerFace = r2(pricePerFace);
+        if (face <= 0 || pricePerFace < 0.01 || pricePerFace > 2.0) {
+            return "Face must be positive and price per face between 0.01 and 2.00.";
+        }
+        MarketListing.BondIssue best = null;
+        double bestFace = 0;
+        for (MarketListing.BondIssue b : issuer.book().bondIssues()) {
+            if (!b.live()) {
+                continue;
+            }
+            double held = issuer.book().bondFaceOf(b.id(), holder.key());
+            if (held > bestFace) {
+                bestFace = held;
+                best = b;
+            }
+        }
+        if (best == null || bestFace < face - 1e-9) {
+            return holderName(holder) + " holds only " + money2(bestFace)
+                    + " face of " + issuer.name() + " bonds.";
+        }
+        issuer.book().addBondFace(best.id(), holder.key(), -face);
+        MarketListing.BondOffer offer = new MarketListing.BondOffer();
+        offer.setIssueId(best.id());
+        offer.setSellerKey(holder.key());
+        offer.setFace(face);
+        offer.setPricePerFace(pricePerFace);
+        issuer.book().bondOffers().add(offer);
+        announceIssuer(issuer, "BOND OFFER: " + holderName(holder) + " offers " + money2(face)
+                + " face of " + issuer.name() + " bonds at " + pricePerFace + " per face.");
+        save();
+        syncSharedListing(issuer.book(), true);
+        return null;
+    }
+
+    /** Accept a secondary-market bond offer: buyer pays seller exact, face moves. */
+    public String acceptBondOffer(MarketMath.Holder buyer, UUID issuerId, String sellerKey) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        Issuer issuer = resolveIssuer(issuerId, false);
+        if (issuer == null) {
+            return "No such bond issuer (company or faction).";
+        }
+        refreshListing(issuer.book());
+        MarketListing.BondOffer offer = null;
+        for (MarketListing.BondOffer o : issuer.book().bondOffers()) {
+            if (o.sellerKey().equals(sellerKey)) {
+                offer = o;
+                break;
+            }
+        }
+        if (offer == null) {
+            return "No open bond offer from that seller on " + issuer.name() + ".";
+        }
+        if (offer.sellerKey().equals(buyer.key())) {
+            return "You cannot accept your own bond offer.";
+        }
+        MarketListing.BondIssue issue = issuer.book().bondIssue(offer.issueId());
+        if (issue == null || !issue.live()) {
+            return "That bond issue is no longer live.";
+        }
+        double cost = r2(offer.face() * offer.pricePerFace());
+        MarketMath.Holder seller = MarketMath.Holder.parse(offer.sellerKey());
+        if (seller == null) {
+            return "That bond offer is malformed.";
+        }
+        if (balanceOf(buyer) < cost - 1e-9 || !draw(buyer, cost)) {
+            return holderName(buyer) + " cannot pay " + money2(cost) + " for that bond offer.";
+        }
+        if (!payChecked(seller, cost)) {
+            payChecked(buyer, cost);
+            return "The seller could not be paid - the trade is refunded.";
+        }
+        issuer.book().bondOffers().remove(offer);
+        issuer.book().addBondFace(issue.id(), buyer.key(), offer.face());
+        announceIssuer(issuer, "BOND TRADE: " + holderName(buyer) + " bought " + money2(offer.face())
+                + " face of " + issuer.name() + " bonds from " + holderName(seller)
+                + " for " + money2(cost) + " at " + offer.pricePerFace() + " per face.");
+        save();
+        manager.save();
+        syncSharedListing(issuer.book(), true);
+        return null;
+    }
+
+    /** Cancel the holder's open offers on an issuer; escrowed face returns. */
+    public String cancelBondOffers(MarketMath.Holder holder, UUID issuerId) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        Issuer issuer = resolveIssuer(issuerId, false);
+        if (issuer == null) {
+            return "No such bond issuer (company or faction).";
+        }
+        refreshListing(issuer.book());
+        double returned = 0;
+        for (MarketListing.BondOffer o : new ArrayList<>(issuer.book().bondOffers())) {
+            if (o.sellerKey().equals(holder.key())) {
+                issuer.book().addBondFace(o.issueId(), holder.key(), o.face());
+                returned += o.face();
+                issuer.book().bondOffers().remove(o);
+            }
+        }
+        if (returned <= 0) {
+            return holderName(holder) + " has no open bond offers on " + issuer.name() + ".";
+        }
+        save();
+        syncSharedListing(issuer.book(), true);
+        return null;
+    }
+
+    public String bondOffersLine(UUID issuerId) {
+        Issuer issuer = resolveIssuer(issuerId, false);
+        if (issuer == null) {
+            return "No such bond issuer (company or faction).";
+        }
+        if (issuer.book().bondOffers().isEmpty()) {
+            return "No open bond offers on " + issuer.name() + ".";
+        }
+        List<String> parts = new ArrayList<>();
+        for (MarketListing.BondOffer o : issuer.book().bondOffers()) {
+            MarketMath.Holder seller = MarketMath.Holder.parse(o.sellerKey());
+            parts.add((seller == null ? o.sellerKey() : holderName(seller)) + ": "
+                    + money2(o.face()) + " face @ " + o.pricePerFace());
+        }
+        return "Bond offers on " + issuer.name() + ": " + String.join("; ", parts) + ".";
+    }
+
+    /** Face base for a distribution: holdings plus offered face (the seller still owns it). */
+    private Map<String, Double> bondDistributionBase(MarketListing book, MarketListing.BondIssue issue) {
+        Map<String, Double> base = new HashMap<>();
+        Map<String, Double> held = book.bondHoldings().get(issue.id());
+        if (held != null) {
+            held.forEach((k, v) -> {
+                if (v > 0) {
+                    base.merge(k, v, Double::sum);
+                }
+            });
+        }
+        for (MarketListing.BondOffer o : book.bondOffers()) {
+            if (o.issueId() != null && o.issueId().equals(issue.id()) && o.face() > 0) {
+                base.merge(o.sellerKey(), o.face(), Double::sum);
+            }
+        }
+        return base;
+    }
+
+    /**
+     * Distribute a real sum to bond holders pro-rata exact to the
+     * cent, withholding the uniform rate on the coupon fraction.
+     * Returns {paidNet, withheld}; unpayable legs route per SPEC 26.
+     */
+    private double[] distributeBondMoney(Issuer issuer, MarketListing.BondIssue issue,
+                                         double total, double couponFraction, String what) {
+        Map<String, Double> base = bondDistributionBase(issuer.book(), issue);
+        Map<String, Double> shares = MarketWaveBMath.proRataExact(total, base);
+        double taxRate = issuerTaxRate(issuer);
+        double paidNet = 0;
+        double withheld = 0;
+        for (Map.Entry<String, Double> e : shares.entrySet()) {
+            if (e.getValue() <= 0) {
+                continue;
+            }
+            double tax = MarketWaveBMath.floor2(e.getValue() * couponFraction * taxRate);
+            double net = r2(e.getValue() - tax);
+            MarketMath.Holder h = MarketMath.Holder.parse(e.getKey());
+            if (h == null || !payChecked(h, net)) {
+                routeUnpayable(issuer, net, what + " (unpayable holder)");
+            } else {
+                garnishPlayerLanding(h, net);
+            }
+            paidNet += net;
+            withheld += tax;
+        }
+        if (withheld > 0) {
+            if (issuer.isCompany()) {
+                manager.creditJurisdictionOrEndowment(issuer.company(), r2(withheld),
+                        what + " withholding tax");
+            } else {
+                issuerDeposit(issuer, r2(withheld));
+            }
+        }
+        return new double[]{r2(paidNet), r2(withheld)};
+    }
+
+    /** Default: sweep the issuer treasury pro-rata to holders, mark the issue defaulted. */
+    private void defaultBond(Issuer issuer, MarketListing.BondIssue issue) {
+        double claimCoupon = issue.arrearsCoupon();
+        double claimPrincipal = issue.arrearsPrincipal() > 0
+                ? issue.arrearsPrincipal() : issue.faceOutstanding();
+        double totalClaim = r2(claimCoupon + claimPrincipal);
+        double sweep = Math.min(issuerTreasuryBalance(issuer), totalClaim);
+        sweep = r2(Math.max(0, sweep));
+        if (sweep > 0 && !issuerWithdraw(issuer, sweep)) {
+            sweep = 0;
+        }
+        double couponFraction = totalClaim > 0 ? claimCoupon / totalClaim : 0;
+        double[] paid = sweep > 0
+                ? distributeBondMoney(issuer, issue, sweep, couponFraction, "bond default recovery")
+                : new double[]{0, 0};
+        issue.setStatus(MarketListing.BondIssue.DEFAULTED);
+        issue.setRecovered(sweep);
+        issue.setFaceOutstanding(0);
+        issue.setInventoryFace(0);
+        issue.setArrearsCoupon(0);
+        issue.setArrearsPrincipal(0);
+        issuer.book().bondHoldings().remove(issue.id());
+        issuer.book().bondOffers().removeIf(o -> issue.id().equals(o.issueId()));
+        if (issuer.isCompany()) {
+            noteCapitalFlow(issuer.id(), -sweep);
+        }
+        announceIssuer(issuer, "BOND DEFAULT: " + issuer.name() + " has DEFAULTED on its bonds - claim "
+                + money2(totalClaim) + ", treasury sweep " + money2(sweep) + " distributed pro-rata ("
+                + money2(paid[0]) + " net to holders, " + money2(paid[1])
+                + " withheld); the paper is marked defaulted and the shortfall is written down.");
+        if (issuer.isCompany()) {
+            MarketListing l = listings.get(issuer.id());
+            if (l != null && l.listed() && bondDefaultSentimentHit() > 0) {
+                applyMarketSentiment(issuer.id(), -bondDefaultSentimentHit(),
+                        issuer.name() + " defaults on its bonds");
+            }
+        }
+    }
+
+    /**
+     * The close's bond step over every issuer book: coupons from the
+     * issuer treasury (uniform withholding), maturity redemption,
+     * missed coupon -> grace -> default sweep. No leg mints: a
+     * payment the treasury cannot fund is missed, never invented.
+     */
+    private void waveBBondClose() {
+        for (MarketListing book : new ArrayList<>(listings.values())) {
+            if (book.bondIssues().isEmpty()) {
+                continue;
+            }
+            Issuer issuer = resolveIssuer(book.companyId(), false);
+            for (MarketListing.BondIssue issue : new ArrayList<>(book.bondIssues())) {
+                if (!issue.live()) {
+                    continue;
+                }
+                if (issuer == null) {
+                    if (manager.factions() == null) {
+                        continue; // faction rail down: the book waits, nothing defaults on a guess
+                    }
+                    // Issuer gone (faction dissolved): default with no sweep.
+                    plugin.getLogger().warning("SPEC 32: bond issuer " + book.companyId()
+                            + " no longer exists - marking its bonds defaulted with no recovery.");
+                    issue.setStatus(MarketListing.BondIssue.DEFAULTED);
+                    issue.setFaceOutstanding(0);
+                    issue.setInventoryFace(0);
+                    book.bondHoldings().remove(issue.id());
+                    book.bondOffers().removeIf(o -> issue.id().equals(o.issueId()));
+                    continue;
+                }
+                issue.setClosesElapsed(issue.closesElapsed() + 1);
+                issue.setClosesSinceCoupon(issue.closesSinceCoupon() + 1);
+                boolean maturity = issue.closesElapsed() >= issue.termDays();
+                boolean couponPeriod = issue.closesSinceCoupon() >= bondCouponPeriodDays();
+                double dueCoupon = (couponPeriod || maturity) && issue.faceOutstanding() > 0
+                        ? MarketWaveBMath.couponDue(issue.faceOutstanding(), issue.couponPercent()) : 0;
+                double principalDue = issue.arrearsPrincipal() > 0 ? issue.arrearsPrincipal()
+                        : (maturity ? issue.faceOutstanding() : 0);
+                double totalDue = r2(issue.arrearsCoupon() + dueCoupon + principalDue);
+                if (totalDue <= 0) {
+                    if (maturity) {
+                        issue.setStatus(MarketListing.BondIssue.REDEEMED);
+                        issue.setInventoryFace(0);
+                    }
+                    continue;
+                }
+                if (issuerTreasuryBalance(issuer) >= totalDue - 1e-9
+                        && issuerWithdraw(issuer, totalDue)) {
+                    double couponPart = r2(issue.arrearsCoupon() + dueCoupon);
+                    double couponFraction = totalDue > 0 ? couponPart / totalDue : 0;
+                    double[] paid = distributeBondMoney(issuer, issue, totalDue, couponFraction,
+                            maturity ? "bond redemption" : "bond coupon");
+                    if (issuer.isCompany()) {
+                        noteCapitalFlow(issuer.id(), -totalDue);
+                    }
+                    boolean cured = MarketListing.BondIssue.MISSED.equals(issue.status());
+                    issue.setArrearsCoupon(0);
+                    issue.setArrearsPrincipal(0);
+                    issue.setMissedCloses(0);
+                    if (couponPeriod || maturity) {
+                        issue.setClosesSinceCoupon(0);
+                    }
+                    if (maturity) {
+                        issue.setStatus(MarketListing.BondIssue.REDEEMED);
+                        issue.setFaceOutstanding(0);
+                        issue.setInventoryFace(0);
+                        book.bondHoldings().remove(issue.id());
+                        book.bondOffers().removeIf(o -> issue.id().equals(o.issueId()));
+                        announceIssuer(issuer, "BOND MATURED: " + issuer.name() + " redeemed its bonds - "
+                                + money2(totalDue) + " paid from the treasury (" + money2(paid[0])
+                                + " net to holders, " + money2(paid[1]) + " withheld).");
+                    } else {
+                        issue.setStatus(MarketListing.BondIssue.ACTIVE);
+                        announceIssuer(issuer, "Bond coupon: " + issuer.name() + " paid " + money2(totalDue)
+                                + " from its treasury (" + money2(paid[0]) + " net to holders, "
+                                + money2(paid[1]) + " withheld at the uniform rate)"
+                                + (cured ? " - the missed coupon is cured." : "."));
+                    }
+                } else if (MarketListing.BondIssue.ACTIVE.equals(issue.status())) {
+                    issue.setStatus(MarketListing.BondIssue.MISSED);
+                    issue.setArrearsCoupon(r2(issue.arrearsCoupon() + dueCoupon));
+                    if (maturity) {
+                        issue.setArrearsPrincipal(principalDue);
+                    }
+                    issue.setMissedCloses(0);
+                    if (couponPeriod || maturity) {
+                        issue.setClosesSinceCoupon(0);
+                    }
+                    announceIssuer(issuer, "MISSED BOND PAYMENT: " + issuer.name() + " could not pay "
+                            + money2(totalDue) + " due on its bonds (treasury "
+                            + money2(issuerTreasuryBalance(issuer)) + ") - grace of " + bondGraceDays()
+                            + " close(s) before default is declared.");
+                    if (issuer.isCompany()) {
+                        MarketListing l = listings.get(issuer.id());
+                        if (l != null && l.listed() && bondMissedSentimentHit() > 0) {
+                            applyMarketSentiment(issuer.id(), -bondMissedSentimentHit(),
+                                    issuer.name() + " misses a bond payment");
+                        }
+                    }
+                } else {
+                    issue.setArrearsCoupon(r2(issue.arrearsCoupon() + dueCoupon));
+                    if (couponPeriod || maturity) {
+                        issue.setClosesSinceCoupon(0);
+                    }
+                    issue.setMissedCloses(issue.missedCloses() + 1);
+                    if (issue.missedCloses() > bondGraceDays()) {
+                        defaultBond(issuer, issue);
+                    } else {
+                        announceIssuer(issuer, "Bond grace: " + issuer.name() + " still owes "
+                                + money2(r2(issue.arrearsCoupon() + issue.arrearsPrincipal()))
+                                + " on its bonds (" + issue.missedCloses() + "/" + bondGraceDays()
+                                + " grace closes used).");
+                    }
+                }
+            }
+        }
+    }
+
+    // ----- realm index fund -----
+
+    private MarketListing indexBook(boolean create) {
+        MarketListing book = listings.get(INDEX_FUND_ID);
+        if (book == null && create) {
+            book = new MarketListing(INDEX_FUND_ID);
+            listings.put(INDEX_FUND_ID, book);
+        }
+        return book;
+    }
+
+    private MarketMath.Holder fundHolder() {
+        return new MarketMath.Holder(MarketMath.HolderType.FUND, INDEX_FUND_ID);
+    }
+
+    /** Constituent capitalisation: reference value x outstanding (settled-book cap). */
+    private Map<UUID, Double> indexConstituentCaps() {
+        Map<UUID, Double> caps = new HashMap<>();
+        for (Company co : listedCompanies()) {
+            MarketListing l = listings.get(co.id());
+            double ref = referenceValue(co.id());
+            double cap = (ref > 0 ? ref : l.lastPrice()) * l.outstanding();
+            if (cap > 0) {
+                caps.put(co.id(), cap);
+            }
+        }
+        return caps;
+    }
+
+    /** Fund NAV: cash reserve + actual shares held at close prices. */
+    private double indexNav(MarketListing book) {
+        double nav = book.fundCash();
+        String fundKey = fundHolder().key();
+        for (MarketListing l : listings.values()) {
+            if (l.companyId().equals(INDEX_FUND_ID)) {
+                continue;
+            }
+            int shares = l.sharesOf(fundKey);
+            if (shares > 0) {
+                nav += shares * l.lastPrice();
+            }
+        }
+        return r2(nav);
+    }
+
+    /** Route the management fee to the largest constituent's HQ jurisdiction/endowment. */
+    private String routeIndexFee(double fee) {
+        if (fee <= 0) {
+            return "no fee";
+        }
+        Map<UUID, Double> caps = indexConstituentCaps();
+        UUID largest = null;
+        double best = -1;
+        for (Map.Entry<UUID, Double> e : caps.entrySet()) {
+            if (e.getValue() > best) {
+                best = e.getValue();
+                largest = e.getKey();
+            }
+        }
+        Company co = largest == null ? null : manager.byId(largest);
+        if (co == null) {
+            MarketListing book = indexBook(true);
+            book.setFundCash(r2(book.fundCash() + fee));
+            return "the index fund reserve (no constituent to route to)";
+        }
+        return manager.creditJurisdictionOrEndowment(co, fee, "index fund management fee");
+    }
+
+    /**
+     * Invest reserve cash above the target reserve leg pro-rata by
+     * cap weight, through the core trade path (close price, spread
+     * routed, daily cap, maker inventory first). Unfilled cash
+     * stays in the reserve for the next close - never synthetic.
+     */
+    private void investIndexCash(MarketListing book) {
+        Map<UUID, Double> caps = indexConstituentCaps();
+        if (caps.isEmpty()) {
+            return;
+        }
+        double nav = indexNav(book);
+        double reserveTarget = nav * Math.max(0, Math.min(100, indexReservePercent())) / 100.0;
+        double excess = r2(book.fundCash() - reserveTarget);
+        if (excess <= 0) {
+            return;
+        }
+        Map<UUID, Double> weights = MarketWaveBMath.indexWeights(caps);
+        MarketMath.Config cfg = cfg();
+        for (Map.Entry<UUID, Double> e : weights.entrySet()) {
+            Company co = manager.byId(e.getKey());
+            MarketListing l = listings.get(e.getKey());
+            if (co == null || l == null || !l.listed() || l.lastPrice() <= 0) {
+                continue;
+            }
+            double spend = excess * e.getValue();
+            double perShare = l.lastPrice() * (1 + cfg.spreadPercent() / 100.0);
+            int shares = perShare > 0 ? (int) Math.floor(spend / perShare + 1e-9) : 0;
+            if (shares > 0) {
+                coreBuy(fundHolder(), co, shares, false);
+            }
+        }
+    }
+
+    /**
+     * Buy index units for a money amount: management fee routed to
+     * the largest constituent's HQ jurisdiction/endowment, the net
+     * enters the cash reserve, units issue at the pre-trade unit
+     * price, and excess reserve buys actual constituent shares
+     * pro-rata through the core trade path.
+     */
+    public String buyIndex(MarketMath.Holder holder, double amount) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        if (holder.type() == MarketMath.HolderType.FUND) {
+            return "The index fund cannot buy itself.";
+        }
+        amount = r2(amount);
+        if (amount <= 0) {
+            return "Amount must be positive.";
+        }
+        if (indexConstituentCaps().isEmpty()) {
+            return "The index has no listed constituents yet.";
+        }
+        MarketListing book = indexBook(true);
+        refreshListing(book);
+        double unitPrice = MarketWaveBMath.unitPrice(indexNav(book),
+                book.fundUnitsOutstanding(), indexInitialUnitPrice());
+        double fee = MarketWaveBMath.managementFee(amount, indexFeePercent());
+        double net = r2(amount - fee);
+        if (net <= 0) {
+            return "Amount too small after the management fee.";
+        }
+        if (balanceOf(holder) < amount - 1e-9 || !draw(holder, amount)) {
+            return holderName(holder) + " cannot afford " + money2(amount) + " of index units.";
+        }
+        double units = Math.round(net / unitPrice * 1_000_000.0) / 1_000_000.0;
+        book.setFundCash(r2(book.fundCash() + net));
+        book.fundUnits().merge(holder.key(), units, (a, b) -> Math.round((a + b) * 1_000_000.0) / 1_000_000.0);
+        String feeRecipient = routeIndexFee(fee);
+        plugin.getLogger().info("[Index fund] " + holderName(holder) + " bought " + units
+                + " units for " + money2(amount) + " at " + money2(unitPrice)
+                + "/unit (management fee " + money2(fee) + " to " + feeRecipient + ").");
+        investIndexCash(book);
+        save();
+        manager.save();
+        syncSharedListing(book, true);
+        return null;
+    }
+
+    /**
+     * Redeem index units for a money amount (capped at the holder's
+     * unit value): constituent shares sell pro-rata through the
+     * core trade path to raise the cash, the management fee routes
+     * like the buy leg, and the payout is capped at cash actually
+     * raised - a partial redemption burns only the units paid for.
+     */
+    public String sellIndex(MarketMath.Holder holder, double amount) {
+        String degraded = degradedRefusal();
+        if (degraded != null) {
+            return degraded;
+        }
+        amount = r2(amount);
+        if (amount <= 0) {
+            return "Amount must be positive.";
+        }
+        MarketListing book = indexBook(false);
+        if (book == null) {
+            return holderName(holder) + " holds no index units.";
+        }
+        refreshListing(book);
+        double unitsHeld = book.fundUnitsOf(holder.key());
+        if (unitsHeld <= 0) {
+            return holderName(holder) + " holds no index units.";
+        }
+        double nav = indexNav(book);
+        double unitPrice = MarketWaveBMath.unitPrice(nav, book.fundUnitsOutstanding(),
+                indexInitialUnitPrice());
+        double gross = Math.min(amount, r2(unitsHeld * unitPrice));
+        if (gross <= 0 || nav <= 0) {
+            return "The index fund has no redeemable value right now.";
+        }
+        double fraction = gross / nav;
+        String fundKey = fundHolder().key();
+        for (Company co : listedCompanies()) {
+            MarketListing l = listings.get(co.id());
+            int held = l.sharesOf(fundKey);
+            int sell = (int) Math.floor(held * fraction);
+            if (sell > 0) {
+                coreSell(fundHolder(), co, sell);
+            }
+        }
+        double payoutGross = Math.min(gross, book.fundCash());
+        payoutGross = r2(payoutGross);
+        if (payoutGross <= 0) {
+            return "The index fund could not raise cash for a redemption right now "
+                    + "(constituent treasuries at their redemption floors) - units unchanged.";
+        }
+        double fee = MarketWaveBMath.managementFee(payoutGross, indexFeePercent());
+        double payout = r2(payoutGross - fee);
+        if (!payChecked(holder, payout)) {
+            return "The redemption payout could not land on " + holderName(holder)
+                    + " - units unchanged, cash held in the fund reserve.";
+        }
+        garnishPlayerLanding(holder, payout);
+        double unitsBurned = payoutGross >= r2(unitsHeld * unitPrice) - 1e-9
+                ? unitsHeld
+                : Math.min(unitsHeld, Math.round(payoutGross / unitPrice * 1_000_000.0) / 1_000_000.0);
+        book.setFundCash(r2(book.fundCash() - payoutGross));
+        double remaining = Math.round((unitsHeld - unitsBurned) * 1_000_000.0) / 1_000_000.0;
+        if (remaining <= 0.0000005) {
+            book.fundUnits().remove(holder.key());
+        } else {
+            book.fundUnits().put(holder.key(), remaining);
+        }
+        String feeRecipient = routeIndexFee(fee);
+        plugin.getLogger().info("[Index fund] " + holderName(holder) + " redeemed " + unitsBurned
+                + " units for " + money2(payout) + " net at " + money2(unitPrice)
+                + "/unit (management fee " + money2(fee) + " to " + feeRecipient + ").");
+        save();
+        manager.save();
+        syncSharedListing(book, true);
+        return null;
+    }
+
+    /** Index readout: unit price, NAV legs, constituents. */
+    public String indexLine() {
+        MarketListing book = indexBook(false);
+        int constituents = indexConstituentCaps().size();
+        if (book == null) {
+            return "Index fund: unit " + money2(indexInitialUnitPrice()) + " (initial), "
+                    + constituents + " listed constituent(s), no units issued yet.";
+        }
+        double nav = indexNav(book);
+        double unitPrice = MarketWaveBMath.unitPrice(nav, book.fundUnitsOutstanding(),
+                indexInitialUnitPrice());
+        return "Index fund: unit " + money2(unitPrice) + ", NAV " + money2(nav)
+                + " (cash reserve " + money2(book.fundCash()) + " + constituent shares "
+                + money2(r2(nav - book.fundCash())) + "), "
+                + String.format(java.util.Locale.ROOT, "%.4f", book.fundUnitsOutstanding())
+                + " units over " + constituents + " listed constituent(s), management fee "
+                + indexFeePercent() + "%.";
+    }
+
+    /** A holder's index position readout. */
+    public String indexPositionLine(MarketMath.Holder holder) {
+        MarketListing book = indexBook(false);
+        double units = book == null ? 0 : book.fundUnitsOf(holder.key());
+        return holderName(holder) + " holds " + String.format(java.util.Locale.ROOT, "%.4f", units)
+                + " index units worth " + money2(r2(units * indexUnitPrice())) + ".";
+    }
+
+    // ----- SPEC 32 public API (NPCs reflective-optional, exact signatures) -----
+
+    public String citizenShort(UUID citizenId, UUID companyId, int shares) {
+        Company co = manager.byId(companyId);
+        if (co == null) {
+            return "No such company.";
+        }
+        return openShort(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizenId), co, shares);
+    }
+
+    public String citizenCover(UUID citizenId, UUID companyId, int shares) {
+        Company co = manager.byId(companyId);
+        if (co == null) {
+            return "No such company.";
+        }
+        return coverShort(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizenId),
+                co, shares, false);
+    }
+
+    public int citizenShortShares(UUID citizenId, UUID companyId) {
+        MarketListing l = freshListing(companyId);
+        if (l == null || citizenId == null) {
+            return 0;
+        }
+        MarketListing.ShortPosition pos = l.shorts().get(
+                new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizenId).key());
+        return pos == null ? 0 : pos.shares();
+    }
+
+    public String companyShort(UUID companyId, UUID targetId, int shares) {
+        Company target = manager.byId(targetId);
+        if (target == null) {
+            return "No such company.";
+        }
+        if (manager.byId(companyId) == null) {
+            return "No such shorting company.";
+        }
+        if (companyId.equals(targetId)) {
+            return "A company cannot short itself.";
+        }
+        return openShort(new MarketMath.Holder(MarketMath.HolderType.COMPANY, companyId),
+                target, shares);
+    }
+
+    public String companyCover(UUID companyId, UUID targetId, int shares) {
+        Company target = manager.byId(targetId);
+        if (target == null) {
+            return "No such company.";
+        }
+        if (manager.byId(companyId) == null) {
+            return "No such covering company.";
+        }
+        return coverShort(new MarketMath.Holder(MarketMath.HolderType.COMPANY, companyId),
+                target, shares, false);
+    }
+
+    /** Best live bond of an issuer as a readout line, or "none". */
+    public String bondLine(UUID issuerId) {
+        Issuer issuer = resolveIssuer(issuerId, false);
+        if (issuer == null) {
+            return "none";
+        }
+        MarketListing.BondIssue best = bestBondIssue(issuer.book(), false);
+        if (best == null) {
+            return "none";
+        }
+        return MarketWaveBMath.bondLine(issuer.name(), best.faceOutstanding(), best.couponPercent(),
+                Math.max(0, best.termDays() - best.closesElapsed()), bondPrice(best),
+                best.status().toLowerCase(java.util.Locale.ROOT))
+                + " Issuance room " + money2(Math.max(0, bondCapRoom(issuer)))
+                + " face; inventory " + money2(best.inventoryFace()) + " face.";
+    }
+
+    public String citizenBuyBond(UUID citizenId, UUID issuerId, double amount) {
+        return buyBond(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizenId),
+                issuerId, amount);
+    }
+
+    public double citizenBondValue(UUID citizenId) {
+        return bondValueOf(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizenId));
+    }
+
+    public String companyBuyBond(UUID companyId, UUID issuerId, double amount) {
+        if (manager.byId(companyId) == null) {
+            return "No such buying company.";
+        }
+        return buyBond(new MarketMath.Holder(MarketMath.HolderType.COMPANY, companyId),
+                issuerId, amount);
+    }
+
+    public double indexUnitPrice() {
+        MarketListing book = indexBook(false);
+        if (book == null) {
+            return MarketWaveBMath.unitPrice(0, 0, indexInitialUnitPrice());
+        }
+        return MarketWaveBMath.unitPrice(indexNav(book), book.fundUnitsOutstanding(),
+                indexInitialUnitPrice());
+    }
+
+    public String citizenBuyIndex(UUID citizenId, double amount) {
+        return buyIndex(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizenId), amount);
+    }
+
+    public String citizenSellIndex(UUID citizenId, double amount) {
+        return sellIndex(new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizenId), amount);
+    }
+
+    public double citizenIndexValue(UUID citizenId) {
+        MarketListing book = indexBook(false);
+        if (book == null || citizenId == null) {
+            return 0;
+        }
+        return r2(book.fundUnitsOf(
+                new MarketMath.Holder(MarketMath.HolderType.CITIZEN, citizenId).key())
+                * indexUnitPrice());
+    }
+
+    public String companyBuyIndex(UUID companyId, double amount) {
+        if (manager.byId(companyId) == null) {
+            return "No such buying company.";
+        }
+        return buyIndex(new MarketMath.Holder(MarketMath.HolderType.COMPANY, companyId), amount);
+    }
+
+    public String companySellIndex(UUID companyId, double amount) {
+        if (manager.byId(companyId) == null) {
+            return "No such selling company.";
+        }
+        return sellIndex(new MarketMath.Holder(MarketMath.HolderType.COMPANY, companyId), amount);
+    }
+
+    /** Realm wave B readout: index level, total short interest, bonds outstanding/defaulted. */
+    public String marketWaveBLine() {
+        int shortShares = 0;
+        double bondsFace = 0;
+        int defaulted = 0;
+        for (MarketListing book : listings.values()) {
+            shortShares += book.lentShares();
+            for (MarketListing.BondIssue b : book.bondIssues()) {
+                if (b.live()) {
+                    bondsFace += b.faceOutstanding();
+                } else if (MarketListing.BondIssue.DEFAULTED.equals(b.status())) {
+                    defaulted++;
+                }
+            }
+        }
+        return MarketWaveBMath.waveBLine(indexUnitPrice(), indexConstituentCaps().size(),
+                shortShares, r2(bondsFace), defaulted);
     }
 
     // ---------- the machine step (19.9) ----------
