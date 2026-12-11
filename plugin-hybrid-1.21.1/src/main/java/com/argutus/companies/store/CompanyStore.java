@@ -143,6 +143,8 @@ public final class CompanyStore {
                 co.setDebt(c.getDouble("debt", 0));
                 co.setDebtSince(c.getLong("debt-since", 0));
                 co.setEndowmentFund(c.getDouble("endowment-fund", 0)); // SPEC 26, absent = 0
+                co.setCharteredFaction(c.getString("chartered-faction")); // SPEC 28, absent = null
+                co.setDissolvedIntoFaction(c.getBoolean("dissolved-into-faction", false)); // SPEC 28
                 ConfigurationSection dcs = c.getConfigurationSection("debt-creditors");
                 if (dcs != null) {
                     for (String k : dcs.getKeys(false)) {
@@ -252,6 +254,8 @@ public final class CompanyStore {
             yml.set(p + "debt", co.debt());
             yml.set(p + "debt-since", co.debtSince());
             yml.set(p + "endowment-fund", co.endowmentFund()); // SPEC 26
+            yml.set(p + "chartered-faction", co.charteredFaction()); // SPEC 28
+            yml.set(p + "dissolved-into-faction", co.dissolvedIntoFaction()); // SPEC 28
             for (Map.Entry<String, Double> e : co.debtCreditors().entrySet()) {
                 // ':' is not YAML-path safe inside a key segment here; store '|'.
                 yml.set(p + "debt-creditors." + e.getKey().replace(':', '|'), e.getValue());

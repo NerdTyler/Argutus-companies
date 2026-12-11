@@ -482,11 +482,13 @@ public final class CompanyManager {
      * faction uuids), charters(List<String>), claims(List<String>
      * chunk keys), npcCeo(Boolean).
      *
-     * hqFactionId is jurisdictionOf — the HQ claim's faction, else
-     * the home-faction anchor (cross-server: the HQ claim may sit on
-     * the peer while the anchor travels with the record) — the same
-     * jurisdiction routed charges pay (SPEC 26), and the host a
-     * wilderness founding falls back to. claims are THIS server's
+     * hqFactionId is the faction owning the HQ LOCATION (Tyler's
+     * ruling 2026-12-11 15:20, SPEC 28, superseding the SPEC 27
+     * jurisdictionOf reading): that faction inherits the company
+     * town automatically if the company disbands; "" when the HQ
+     * sits in the wilderness or the company has no HQ — NPCs then
+     * falls back to the town's host / independence. The home-faction
+     * anchor deliberately does NOT count: where the HQ is decides. claims are THIS server's
      * physical slice (the peer's claims live in its slice; the
      * shared holdings index carries only counts). npcCeo follows
      * CompanyTownMath.npcCeo's documented heuristic.
@@ -510,17 +512,128 @@ public final class CompanyManager {
         if (co == null) {
             return null;
         }
-        FactionsHook.FactionInfo jurisdiction = jurisdictionOf(co);
         boolean ceoIsCitizen = npcs != null && co.ceo() != null
                 && npcs.citizenName(co.ceo()) != null;
         boolean ceoHasPlayed = co.ceo() != null
                 && Bukkit.getOfflinePlayer(co.ceo()).hasPlayedBefore();
         return com.argutus.companies.logic.CompanyTownMath.facts(
                 co.name(), co.ceo(), co.treasury(),
-                jurisdiction == null ? "" : jurisdiction.id().toString(),
+                hqFactionId(co),
                 co.tenancyGrants(), co.charters(), co.claims(),
                 com.argutus.companies.logic.CompanyTownMath.npcCeo(
                         co.npcBank(), ceoHasPlayed, ceoIsCitizen));
+    }
+
+    // ---------- SPEC 28 company-founded factions: Companies-side seams (1.3.26) ----------
+
+    /**
+     * The faction owning the company's HQ location, as an id string
+     * ("" when the HQ is in the wilderness, the company has no HQ,
+     * or Factions is absent). Tyler's ruling 2026-12-11 15:20: that
+     * faction gets the company town automatically if the company
+     * disbands — carried in companyTownFacts and in the dissolution
+     * notice, so NPCs transfers the town to the HQ jurisdiction
+     * (fallback: the town's host, else independent).
+     */
+    public String hqFactionId(Company co) {
+        if (co == null) {
+            return "";
+        }
+        FactionsHook.FactionInfo hq = hqFaction(co);
+        return hq == null ? "" : hq.id().toString();
+    }
+
+    /** company-charter.enabled toggle (DESIGN DEFAULT on, SPEC 28). */
+    public boolean companyCharterEnabled() {
+        return plugin.getConfig().getBoolean("company-charter.enabled", true);
+    }
+
+    /**
+     * Governments a CEO may charter under right now: the local
+     * company-friendly list (config company-charter.governments,
+     * default CompanyCharterMath.DEFAULT_GOVERNMENTS) intersected
+     * with NPCs' charterableGovernments("company") when NPCs
+     * answers. Never wider than the local list (SPEC 28).
+     */
+    public List<String> charterGovernments() {
+        List<String> local = com.argutus.companies.logic.CompanyCharterMath
+                .normalizeGovernments(plugin.getConfig().getStringList("company-charter.governments"));
+        List<String> offered = npcs == null ? null : npcs.charterableGovernments("company");
+        return com.argutus.companies.logic.CompanyCharterMath.effectiveGovernments(local, offered);
+    }
+
+    /**
+     * Execute a confirmed sovereign charter (SPEC 28): CEO gate
+     * re-judged fresh at the act, government validated against the
+     * effective company-friendly list, then forwarded reflectively
+     * to NPCs' charterTownFaction. Returns the lines to print.
+     *
+     * Dissolve handling is defensive by design: the company is
+     * marked chartered/dissolved-into-faction ONLY when NPCs'
+     * message reads as success (CompanyCharterMath.succeeded);
+     * any refusal, absence or ambiguous answer leaves the company
+     * exactly as it stood. On a dissolve success the mark is saved
+     * first (so a cross-server filed disband carries it to the
+     * owner), then the ordinary CEO disband runs — with the SPEC 27
+     * town notice suppressed, because the town is a capital now.
+     * NPCs' purse routing stands: Companies moves no charter money.
+     */
+    public List<String> charterFaction(Player actor, Company co,
+                                       com.argutus.companies.logic.CompanyCharterMath.Parse p) {
+        if (!companyCharterEnabled()) {
+            return List.of("&c" + com.argutus.companies.logic.CompanyCharterMath.DISABLED_REFUSAL);
+        }
+        if (actor == null || co == null || p == null) {
+            return List.of("&c" + com.argutus.companies.logic.CompanyCharterMath.usage());
+        }
+        refreshCompany(co);
+        if (co.roleOf(actor.getUniqueId()) != Role.CEO) {
+            return List.of("&cOnly the CEO can charter a sovereign faction for the company.");
+        }
+        List<String> governments = charterGovernments();
+        if (!governments.contains(p.government())) {
+            return List.of("&c" + p.government() + " is not a company-friendly government."
+                    + " A company may charter only: "
+                    + (governments.isEmpty() ? "(none - the local list and ArgutusNPCs disagree)"
+                            : String.join(", ", governments)) + ".");
+        }
+        if (npcs == null || !npcs.companyChartersAvailable()) {
+            return List.of("&c" + com.argutus.companies.logic.CompanyCharterMath.ABSENT_REFUSAL);
+        }
+        String message = npcs.charterTownFaction(actor.getUniqueId(), p.town(),
+                p.government(), p.secede(), p.dissolve());
+        if (message == null || message.isBlank()) {
+            return List.of("&c" + com.argutus.companies.logic.CompanyCharterMath.ABSENT_REFUSAL
+                    + " The company is untouched.");
+        }
+        List<String> lines = new ArrayList<>();
+        lines.add(message);
+        if (!com.argutus.companies.logic.CompanyCharterMath.succeeded(message)) {
+            if (p.dissolve()) {
+                lines.add("The company was NOT dissolved - it stands exactly as it did.");
+            }
+            return lines;
+        }
+        // Success: mark additively, save, then dissolve if chosen.
+        co.setCharteredFaction(p.town());
+        if (p.dissolve()) {
+            co.setDissolvedIntoFaction(true);
+        }
+        save();
+        plugin.getLogger().info("SPEC 28: " + co.name() + " chartered " + p.town()
+                + " as a sovereign " + p.government() + " faction"
+                + (p.secede() ? " (secession)" : "")
+                + (p.dissolve() ? " - dissolving into it" : " - company stands state-linked") + ".");
+        if (!p.dissolve()) {
+            lines.add(co.name() + " stands state-linked to the new faction.");
+            return lines;
+        }
+        String gate = disbandByCeo(actor, co);
+        lines.add(gate == null
+                ? co.name() + " has dissolved into its chartered faction."
+                : gate + " The company is marked dissolved-into-faction; the dissolution"
+                        + " completes on the owner server.");
+        return lines;
     }
 
     /**
@@ -1980,17 +2093,25 @@ public final class CompanyManager {
 
     public void disbandCompany(Company co, String how, String actorName) {
         // SPEC 27 dissolution notice FIRST, before any mutation or
-        // removal: NPCs converts the company's town(s) into
-        // independent host-faction towns (purse to the town pool,
-        // never destroyed) and may still read companyTownFacts while
-        // the record stands. Absent/pre-SPEC-27 NPCs logs once in the
-        // hook and returns false — it never blocks dissolution and
-        // never moves money on this side.
-        if (npcs != null) {
+        // removal: NPCs converts the company's town(s) (purse to the
+        // town pool, never destroyed) and may still read
+        // companyTownFacts while the record stands. SPEC 28 (Tyler
+        // 2026-12-11 15:20): the notice carries hqFactionId — the
+        // faction owning the HQ location inherits the town
+        // automatically; "" (HQ in the wilderness) falls back to the
+        // town's host / independence NPCs-side. The one exception is
+        // a company dissolving INTO its own chartered faction: its
+        // town is a capital, so no notice is sent at all. Absent or
+        // pre-SPEC-27 NPCs logs once in the hook and returns false —
+        // it never blocks dissolution and never moves money here.
+        if (npcs != null && !co.dissolvedIntoFaction()) {
             try {
-                if (npcs.companyDissolved(co.id(), co.name())) {
-                    plugin.getLogger().info("SPEC 27: dissolution notice for " + co.name()
-                            + " delivered to ArgutusNPCs - its company town(s) go independent.");
+                String hqFactionId = hqFactionId(co);
+                if (npcs.companyDissolved(co.id(), co.name(), hqFactionId)) {
+                    plugin.getLogger().info("SPEC 27/28: dissolution notice for " + co.name()
+                            + " delivered to ArgutusNPCs - its company town(s) pass to "
+                            + (hqFactionId.isEmpty() ? "their host / independence (HQ in the wilderness)."
+                                    : "the HQ jurisdiction faction " + hqFactionId + "."));
                 }
             } catch (RuntimeException e) {
                 plugin.getLogger().warning("SPEC 27: dissolution notice for " + co.name()

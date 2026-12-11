@@ -11,12 +11,16 @@ class IndustriesTest {
 
     @Test
     void sixIndustriesMappedToSkills() {
-        // Six Core-job industries plus banking (SPEC section 18.1), which is a
-        // chartered company industry with no skill bucket.
-        assertEquals(7, Industries.ALL.size());
+        // Six Core-job industries plus banking (SPEC section 18.1) and
+        // builder (SPEC 28, build competition), chartered company
+        // industries with no skill bucket.
+        assertEquals(8, Industries.ALL.size());
         assertTrue(Industries.valid("banking"));
         assertNull(Industries.byId("banking").skillName());
         assertFalse(Industries.isWorkBlock("banking", "GOLD_ORE"));
+        assertTrue(Industries.valid("builder"));
+        assertNull(Industries.byId("builder").skillName());
+        assertFalse(Industries.isWorkBlock("builder", "STONE"));
         assertEquals("MINING", Industries.byId("miner").skillName());
         assertEquals("WOODCUTTING", Industries.byId("woodcutter").skillName());
         assertEquals("EXCAVATION", Industries.byId("digger").skillName());

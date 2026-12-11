@@ -35,6 +35,7 @@ class IndustryIconTest {
         assertEquals(Material.FISHING_ROD, Menus.industryIcon("fisher"));
         assertEquals(Material.IRON_SWORD, Menus.industryIcon("hunter"));
         assertEquals(Material.GOLD_INGOT, Menus.industryIcon("banking"));
+        assertEquals(Material.BRICKS, Menus.industryIcon("builder"));
     }
 
     @Test

@@ -53,7 +53,7 @@ class CompanyTownMathTest {
         assertEquals("", facts.get("name"));
         assertEquals("", facts.get("ceo"));
         assertEquals(0.0, facts.get("treasury"));
-        assertEquals("", facts.get("hqFactionId")); // no jurisdiction
+        assertEquals("", facts.get("hqFactionId")); // HQ in the wilderness (SPEC 28)
         assertEquals(List.of(), facts.get("tenancyGrants"));
         assertEquals(List.of(), facts.get("charters"));
         assertEquals(List.of(), facts.get("claims"));
@@ -89,8 +89,12 @@ class CompanyTownMathTest {
         var facts = CompanyManager.class.getMethod("companyTownFacts", UUID.class);
         assertEquals(Map.class, facts.getReturnType());
         // Dissolution notice + command forward live on the hook.
+        // SPEC 28: the notice carries the HQ jurisdiction faction id
+        // ("" = HQ in the wilderness) so NPCs transfers the town to
+        // the faction owning the HQ location on disband.
         assertEquals(boolean.class, NpcsHook.class
-                .getMethod("companyDissolved", UUID.class, String.class).getReturnType());
+                .getMethod("companyDissolved", UUID.class, String.class, String.class)
+                .getReturnType());
         assertEquals(List.class, NpcsHook.class
                 .getMethod("companyTownCommand", UUID.class, String[].class).getReturnType());
     }

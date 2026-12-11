@@ -166,6 +166,9 @@ public final class RecordCodec {
         co.rejoinCooldowns().forEach((id, until) -> rc.add(id + "=" + until));
         rc.sort(String::compareTo);
         m.put("rejoin-cooldowns", String.join(";", rc));
+        // SPEC 28 additive: absent on old records = never chartered.
+        m.put("chartered-faction", enc(co.charteredFaction()));
+        m.put("dissolved-into-faction", Boolean.toString(co.dissolvedIntoFaction()));
         m.put("parent-company", co.parentCompany() == null ? "" : co.parentCompany().toString());
         m.put("owner-faction", co.ownerFaction() == null ? "" : co.ownerFaction().toString());
         m.put("bank.deposit-rate", d(co.bankDepositRate()));
@@ -250,6 +253,8 @@ public final class RecordCodec {
                 co.rejoinCooldowns().put(UUID.fromString(kv[0]), Long.parseLong(kv[1]));
             }
         }
+        co.setCharteredFaction(dec(m.get("chartered-faction")));
+        co.setDissolvedIntoFaction(pb(m, "dissolved-into-faction"));
         co.setParentCompany(pu(m, "parent-company"));
         co.setOwnerFaction(pu(m, "owner-faction"));
         co.setBankDepositRate(pd(m, "bank.deposit-rate"));

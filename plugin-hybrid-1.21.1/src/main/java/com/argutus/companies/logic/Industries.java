@@ -25,7 +25,13 @@ public final class Industries {
             // Banking (SPEC section 18.1): a chartered company industry, not a
             // Core job - it earns no skill XP, so its skill bucket is null and
             // work detection never matches it.
-            new Industry("banking", "Banking & Loans", null));
+            new Industry("banking", "Banking & Loans", null),
+            // Builder (SPEC 28, Tyler 2026-12-11 15:23): construction
+            // companies for build competition, NPC-founded included.
+            // Like banking it is a company capability, not a Core job:
+            // no skill bucket, and building is placement work judged
+            // NPCs-side, never a break-block work event here.
+            new Industry("builder", "Construction & Building", null));
 
     private static final Set<String> DIGGER_BLOCKS = Set.of(
             "DIRT", "GRASS_BLOCK", "GRAVEL", "SAND", "RED_SAND", "CLAY",

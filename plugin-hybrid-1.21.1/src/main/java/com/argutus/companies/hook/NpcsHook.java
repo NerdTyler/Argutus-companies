@@ -58,8 +58,11 @@ public final class NpcsHook {
     private boolean giftResolved;
     private Method giftM;
     private boolean townResolved;
-    private Method townDissolvedM, townCommandM;
+    private Method townDissolvedM, townDissolvedHqM, townCommandM;
     private boolean townAbsentWarned;
+    private boolean charterResolved;
+    private Method charterM, charterableM;
+    private boolean charterAbsentWarned;
 
     public NpcsHook(Logger logger) {
         this.logger = logger;
@@ -326,7 +329,8 @@ public final class NpcsHook {
      */
     private boolean resolveTown() {
         if (townResolved) {
-            return townDissolvedM != null && townCommandM != null;
+            return townCommandM != null
+                    && (townDissolvedM != null || townDissolvedHqM != null);
         }
         if (!resolve()) {
             if (!townAbsentWarned) {
@@ -336,21 +340,39 @@ public final class NpcsHook {
             return false; // transient: base seam not up yet, retry next call
         }
         try {
-            townDissolvedM = manager.getClass().getMethod("onCompanyDissolved",
-                    String.class, String.class);
             townCommandM = manager.getClass().getMethod("companyTownCommand",
                     UUID.class, String[].class);
-            townResolved = true;
-            logger.info("ArgutusNPCs company-town surface hooked (SPEC 27).");
-            return true;
         } catch (ReflectiveOperationException | RuntimeException e) {
             townResolved = true;
             townDissolvedM = null;
+            townDissolvedHqM = null;
             townCommandM = null;
-            logger.info("ArgutusNPCs predates company towns (no onCompanyDissolved/companyTownCommand)"
+            logger.info("ArgutusNPCs predates company towns (no companyTownCommand)"
                     + " - company towns off, dissolution proceeds without town conversion (SPEC 27).");
             return false;
         }
+        // SPEC 28: the dissolution notice carries the HQ jurisdiction
+        // (onCompanyDissolved(id, name, hqFactionId)) so the faction
+        // owning the HQ location inherits the town. A SPEC 27 NPCs
+        // jar only has the 2-arg form - fall back to it rather than
+        // losing the town surface; NPCs then judges by host/
+        // independence as before.
+        try {
+            townDissolvedHqM = manager.getClass().getMethod("onCompanyDissolved",
+                    String.class, String.class, String.class);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            townDissolvedHqM = null;
+        }
+        try {
+            townDissolvedM = manager.getClass().getMethod("onCompanyDissolved",
+                    String.class, String.class);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            townDissolvedM = null;
+        }
+        townResolved = true;
+        logger.info("ArgutusNPCs company-town surface hooked (SPEC 27"
+                + (townDissolvedHqM != null ? ", HQ-jurisdiction dissolution notice SPEC 28" : "") + ").");
+        return true;
     }
 
     /** True when the NPCs company-town surface is reachable. */
@@ -359,22 +381,34 @@ public final class NpcsHook {
     }
 
     /**
-     * Dissolution notice (SPEC 27): NpcManager.onCompanyDissolved(
-     * companyId, companyName) — NPCs converts any company town of
-     * the dissolving company into an independent host-faction town
-     * (purse to the town pool, never destroyed). Called BEFORE the
-     * company record is removed, so NPCs can still read
-     * companyTownFacts. Returns true only when the notice landed;
-     * false (NPCs absent / pre-SPEC-27 / reflective failure) never
-     * blocks dissolution and never moves money here.
+     * Dissolution notice (SPEC 27, HQ jurisdiction SPEC 28):
+     * NpcManager.onCompanyDissolved(companyId, companyName,
+     * hqFactionId) — NPCs transfers any company town of the
+     * dissolving company to the faction owning the company's HQ
+     * location (Tyler's ruling 2026-12-11 15:20; hqFactionId ""
+     * when the HQ is in the wilderness, falling back to the town's
+     * host / independence), purse to the town pool, never
+     * destroyed. Called BEFORE the company record is removed, so
+     * NPCs can still read companyTownFacts. A pre-SPEC-28 NPCs jar
+     * gets the 2-arg form. Returns true only when the notice
+     * landed; false never blocks dissolution and never moves money
+     * here.
      */
-    public boolean companyDissolved(UUID companyId, String companyName) {
+    public boolean companyDissolved(UUID companyId, String companyName, String hqFactionId) {
         if (companyId == null || !resolveTown()) {
             return false;
         }
         try {
-            townDissolvedM.invoke(manager, companyId.toString(),
-                    companyName == null ? "" : companyName);
+            if (townDissolvedHqM != null) {
+                townDissolvedHqM.invoke(manager, companyId.toString(),
+                        companyName == null ? "" : companyName,
+                        hqFactionId == null ? "" : hqFactionId);
+            } else if (townDissolvedM != null) {
+                townDissolvedM.invoke(manager, companyId.toString(),
+                        companyName == null ? "" : companyName);
+            } else {
+                return false;
+            }
             return true;
         } catch (ReflectiveOperationException | RuntimeException e) {
             logger.warning("ArgutusNPCs onCompanyDissolved failed for " + companyName
@@ -411,6 +445,108 @@ public final class NpcsHook {
         } catch (ReflectiveOperationException | RuntimeException e) {
             logger.warning("ArgutusNPCs companyTownCommand failed (" + e.getMessage()
                     + ") - refusing cleanly (SPEC 27).");
+            return null;
+        }
+    }
+
+    // ---------- SPEC 28 company-charter seams (1.3.26) ----------
+
+    /**
+     * Resolve the SPEC 28 charter surface on its own latch (the
+     * resolveTown pattern): a pre-SPEC-28 NPCs jar still serves
+     * company towns, and only the charter refuses. Transient
+     * absence never latches; a signature failure against the
+     * resolved manager hard-caches, logged once.
+     *   charterTownFaction(UUID actor, String townIdOrName,
+     *       String govId, boolean secede, boolean dissolveCompany)
+     *       -> String (human result message)
+     *   charterableGovernments(String kind) -> List<String>
+     */
+    private boolean resolveCharter() {
+        if (charterResolved) {
+            return charterM != null && charterableM != null;
+        }
+        if (!resolve()) {
+            if (!charterAbsentWarned) {
+                charterAbsentWarned = true;
+                logger.info("ArgutusNPCs absent - company charters unavailable, will retry (SPEC 28).");
+            }
+            return false; // transient: base seam not up yet, retry next call
+        }
+        try {
+            charterM = manager.getClass().getMethod("charterTownFaction",
+                    UUID.class, String.class, String.class, boolean.class, boolean.class);
+            charterableM = manager.getClass().getMethod("charterableGovernments",
+                    String.class);
+            charterResolved = true;
+            logger.info("ArgutusNPCs company-charter surface hooked (SPEC 28).");
+            return true;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            charterResolved = true;
+            charterM = null;
+            charterableM = null;
+            logger.info("ArgutusNPCs predates company charters (no charterTownFaction/"
+                    + "charterableGovernments) - sovereign charters off, company towns"
+                    + " unaffected (SPEC 28).");
+            return false;
+        }
+    }
+
+    /** True when the NPCs company-charter surface is reachable. */
+    public boolean companyChartersAvailable() {
+        return resolveCharter();
+    }
+
+    /**
+     * Governments NPCs can charter for {@code kind} ("company"), or
+     * null when NPCs / the charter surface is absent or the call
+     * fails. The caller intersects with the local company-friendly
+     * list; NPCs' list alone never widens it (SPEC 28).
+     */
+    public List<String> charterableGovernments(String kind) {
+        if (!resolveCharter()) {
+            return null;
+        }
+        try {
+            Object r = charterableM.invoke(manager, kind);
+            if (!(r instanceof Iterable<?> ids)) {
+                return null;
+            }
+            List<String> out = new ArrayList<>();
+            for (Object id : ids) {
+                if (id != null) {
+                    out.add(id.toString());
+                }
+            }
+            return out;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            logger.warning("ArgutusNPCs charterableGovernments failed (" + e.getMessage()
+                    + ") - treating charters as unavailable (SPEC 28).");
+            return null;
+        }
+    }
+
+    /**
+     * Forward a sovereign charter to NpcManager.charterTownFaction(
+     * actor, townIdOrName, govId, secede, dissolveCompany) -> the
+     * human result message. Returns null when NPCs / the charter
+     * surface is absent or the call fails (caller prints the clean
+     * refusal and dissolves nothing); a non-null message is NPCs'
+     * verdict, read defensively by CompanyCharterMath.succeeded.
+     */
+    public String charterTownFaction(UUID actor, String townIdOrName, String govId,
+                                     boolean secede, boolean dissolveCompany) {
+        if (actor == null || !resolveCharter()) {
+            return null;
+        }
+        try {
+            Object r = charterM.invoke(manager, actor,
+                    townIdOrName == null ? "" : townIdOrName,
+                    govId == null ? "" : govId, secede, dissolveCompany);
+            return r == null ? null : r.toString();
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            logger.warning("ArgutusNPCs charterTownFaction failed (" + e.getMessage()
+                    + ") - refusing cleanly, company untouched (SPEC 28).");
             return null;
         }
     }

@@ -86,6 +86,14 @@ public final class Company {
     /** uuid -> epoch ms until which they may not rejoin (fired strikers). */
     private final Map<UUID, Long> rejoinCooldowns = new HashMap<>();
 
+    // SPEC 28 (company-founded factions): additive charter state.
+    /** Town label of the sovereign faction this company chartered, or null. */
+    private String charteredFaction;
+    /** True only when the company dissolved INTO its chartered faction:
+     *  the SPEC 27 town-dissolution notice is then suppressed (the town
+     *  is a capital now, not a company town going independent). */
+    private boolean dissolvedIntoFaction;
+
     // Takeover bookkeeping.
     private UUID parentCompany;
     private UUID ownerFaction;
@@ -287,6 +295,11 @@ public final class Company {
 
     public Map<UUID, Long> rejoinCooldowns() { return rejoinCooldowns; }
 
+    public String charteredFaction() { return charteredFaction; }
+    public void setCharteredFaction(String v) { this.charteredFaction = v; }
+    public boolean dissolvedIntoFaction() { return dissolvedIntoFaction; }
+    public void setDissolvedIntoFaction(boolean v) { this.dissolvedIntoFaction = v; }
+
     public UUID parentCompany() { return parentCompany; }
     public void setParentCompany(UUID c) { this.parentCompany = c; }
     public UUID ownerFaction() { return ownerFaction; }
@@ -363,6 +376,8 @@ public final class Company {
         this.strikeEndsAt = src.strikeEndsAt;
         this.rejoinCooldowns.clear();
         this.rejoinCooldowns.putAll(src.rejoinCooldowns);
+        this.charteredFaction = src.charteredFaction;
+        this.dissolvedIntoFaction = src.dissolvedIntoFaction;
         this.parentCompany = src.parentCompany;
         this.ownerFaction = src.ownerFaction;
         this.bankDepositRate = src.bankDepositRate;

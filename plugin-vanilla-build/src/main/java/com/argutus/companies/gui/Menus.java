@@ -58,6 +58,15 @@ public final class Menus implements Listener {
     private final Map<UUID, Runnable> pendingConfirms = new ConcurrentHashMap<>();
     private final Map<UUID, ContractWizard> wizards = new ConcurrentHashMap<>();
     private final Map<UUID, BankWizard> bankWizards = new ConcurrentHashMap<>();
+    private final Map<UUID, CharterWizard> charterWizards = new ConcurrentHashMap<>();
+
+    /** Sovereign-charter wizard state (SPEC 28 GUI flow). */
+    static final class CharterWizard {
+        String town;
+        String government;
+        boolean secede;
+        boolean dissolve;
+    }
 
     /** Loan-application wizard state (SPEC section 18.12 apply flow). */
     static final class BankWizard {
@@ -263,6 +272,7 @@ public final class Menus implements Listener {
             case "bank-loan" -> screenBankLoan(player, holder);
             case "bank-credit" -> screenBankCredit(player, holder);
             case "confirm" -> screenConfirm(player, holder);
+            case "charter" -> screenCharter(player, holder);
             default -> screenHub(player, holder);
         }
     }
@@ -990,6 +1000,9 @@ public final class Menus implements Listener {
                 slots.put("leave", 33);
             }
             slots.put("openbank", 34);
+            // SPEC 28: sovereign charter rides the member hub next
+            // to company towns; only the CEO's tile is enabled.
+            slots.put("charter-faction", 35);
         }
         return slots;
     }
@@ -1065,6 +1078,25 @@ public final class Menus implements Listener {
                                     "treasury into the town purse - never burned",
                                     "Ask your CEO to found or run the town"),
                     "company-towns"));
+            // SPEC 28 sovereign charter: CEO-enabled tile, others
+            // see why it is CEO-only (the company-towns pattern).
+            boolean charterOn = manager().companyCharterEnabled();
+            inv.setItem(slots.get("charter-faction"), item(Material.NETHER_STAR,
+                    (role == Role.CEO && charterOn ? "&e" : "&7") + "Charter sovereign faction",
+                    !charterOn
+                            ? List.of("Company charters are disabled on this server",
+                                    "(company-charter.enabled)")
+                            : role == Role.CEO
+                            ? List.of("Charter a company town into a sovereign faction (SPEC 28)",
+                                    "Company-friendly governments only: "
+                                            + String.join(", ", manager().charterGovernments()),
+                                    "25,000 from the treasury endows the new faction",
+                                    "State-linked, or dissolve the company into it",
+                                    "Click to begin the charter")
+                            : List.of("Only the CEO can charter a sovereign faction",
+                                    "25,000 from the treasury endows the new faction",
+                                    "Ask your CEO to charter the town"),
+                    "charter-faction"));
             inv.setItem(slots.get("storage"), item(Material.CHEST, "&eCompany storage", null, "storage"));
             inv.setItem(slots.get("sell"), item(Material.EMERALD, "&eSell industry goods", List.of("The company exchange (market rate)"), "sell"));
             inv.setItem(slots.get("home"), item(Material.ENDER_PEARL, "&eCompany home", null, "home"));
@@ -1074,6 +1106,74 @@ public final class Menus implements Listener {
                 inv.setItem(slots.get("leave"), item(Material.OAK_DOOR, "&cLeave company", null, "leave"));
             }
         }
+        player.openInventory(inv);
+    }
+
+    // ---------- SPEC 28 sovereign charter screen ----------
+
+    /**
+     * The charter flow mirrors the command: pick the town (chat
+     * prompt), pick a company-friendly government, toggle secede /
+     * dissolve, then the shared confirm screen quotes the 25,000
+     * endowment, the secession note and the state-linked vs
+     * dissolve choice before anything executes.
+     */
+    private void screenCharter(Player player, MenuHolder holder) {
+        Company co = subject(holder, player);
+        Inventory inv = build(player, holder, "&6Charter sovereign faction", 54);
+        CharterWizard w = charterWizards.computeIfAbsent(player.getUniqueId(),
+                k -> new CharterWizard());
+        List<String> governments = manager().charterGovernments();
+        if (w.government == null && !governments.isEmpty()) {
+            w.government = governments.get(0);
+        }
+        inv.setItem(4, item(Material.NETHER_STAR, "&fCharter a sovereign faction",
+                List.of("Town: " + (w.town == null ? "(not chosen)" : w.town),
+                        "Government: " + (w.government == null ? "(none available)" : w.government),
+                        "Secede: " + (w.secede ? "YES - carve the land from its host at a cost"
+                                : "no - host consent / lawful land only"),
+                        "Company: " + (w.dissolve ? "DISSOLVE into the faction on success"
+                                : "state-linked (survives)"),
+                        "Cost: 25,000 endows the new faction's treasury",
+                        co == null ? "" : "Treasury now: " + CompanyManager.money(co.treasury())),
+                null));
+        inv.setItem(19, item(Material.BELL, "&eTown: " + (w.town == null ? "choose" : w.town),
+                List.of("Click and type the company town's name in chat"), "charter-town"));
+        int slot = 20;
+        for (String gov : governments) {
+            if (slot > 28) {
+                break; // picker shows the first nine; the command takes any listed government
+            }
+            String reason = com.argutus.companies.logic.CompanyCharterMath
+                    .GOVERNMENT_REASONS.get(gov);
+            inv.setItem(slot++, item(gov.equals(w.government) ? Material.EMERALD : Material.PAPER,
+                    (gov.equals(w.government) ? "&a" : "&e") + gov,
+                    List.of(reason == null ? "Company-friendly by server config" : reason,
+                            gov.equals(w.government) ? "Selected" : "Click to select"),
+                    "charter-gov:" + gov));
+        }
+        if (governments.isEmpty()) {
+            inv.setItem(20, item(Material.BARRIER, "&cNo charterable government",
+                    List.of("The local company-friendly list and ArgutusNPCs disagree",
+                            "or ArgutusNPCs is absent / predates charters"), null));
+        }
+        inv.setItem(30, item(w.secede ? Material.TNT : Material.SHIELD,
+                "&eSecede from host: " + (w.secede ? "YES" : "no"),
+                List.of("YES carves the town's land out of its host faction",
+                        "at a secession cost routed to the host",
+                        "No needs host consent / lawful land (judged by ArgutusNPCs)",
+                        "Click to toggle"), "charter-secede"));
+        inv.setItem(31, item(w.dissolve ? Material.WITHER_ROSE : Material.OAK_SAPLING,
+                "&eDissolve company into faction: " + (w.dissolve ? "YES" : "no"),
+                List.of("YES: on success the company dissolves into the faction",
+                        "(a failed charter leaves it untouched)",
+                        "No: the company survives state-linked",
+                        "Click to toggle"), "charter-dissolve"));
+        inv.setItem(32, item(Material.NETHER_STAR, "&aReview the charter",
+                List.of("Shows the full quote and asks for confirmation",
+                        "Nothing executes from this screen"), "charter-proceed"));
+        noteList(holder, 0, PAGE_SIZE);
+        footer(holder, inv, "open:hub");
         player.openInventory(inv);
     }
 
@@ -1671,7 +1771,8 @@ public final class Menus implements Listener {
             "farmer", Material.WHEAT,
             "fisher", Material.FISHING_ROD,
             "hunter", Material.IRON_SWORD,
-            "banking", Material.GOLD_INGOT);
+            "banking", Material.GOLD_INGOT,
+            "builder", Material.BRICKS);
 
     /**
      * The industry screen's icon for a job id (1.3.18): banking had no
@@ -1708,7 +1809,9 @@ public final class Menus implements Listener {
                             "Bonus XP for this work on company land",
                             current ? "Current industry"
                                     : canSet ? "Click to set (CEO)" : "Only the CEO sets the industry")
-                    : List.of("Company loans and accounts",
+                    : List.of(ind.jobId().equals("builder")
+                                    ? "Construction and build competition"
+                                    : "Company loans and accounts",
                             "No skill bonus — a company capability",
                             current ? "Current industry"
                                     : canSet ? "Click to set (CEO)" : "Only the CEO sets the industry");
@@ -2259,6 +2362,70 @@ public final class Menus implements Listener {
                 } else {
                     player.closeInventory();
                     player.performCommand("company town list");
+                }
+            }
+            case "charter-faction", "charter-town", "charter-gov",
+                    "charter-secede", "charter-dissolve", "charter-proceed" -> {
+                // SPEC 28: CEO-only, judged fresh at every click.
+                if (!manager().companyCharterEnabled()) {
+                    manager().msg(player, "&c"
+                            + com.argutus.companies.logic.CompanyCharterMath.DISABLED_REFUSAL);
+                    openHub(player);
+                } else if (co == null || co.roleOf(player.getUniqueId()) != Role.CEO) {
+                    manager().msg(player, "&cOnly the CEO can charter a sovereign faction.");
+                    openHub(player);
+                } else if (cmd.equals("charter-faction")) {
+                    MenuHolder h = holder("charter", co);
+                    h.parent = holder;
+                    open(player, h);
+                } else {
+                    CharterWizard w = charterWizards.computeIfAbsent(
+                            player.getUniqueId(), k -> new CharterWizard());
+                    switch (cmd) {
+                        case "charter-town" -> askReturn(player,
+                                "Type the company town's name (or id) to charter:",
+                                holder("charter", co), text -> {
+                                    w.town = text == null ? null : text.trim();
+                                    open(player, holder("charter", co));
+                                });
+                        case "charter-gov" -> {
+                            if (manager().charterGovernments().contains(arg)) {
+                                w.government = arg;
+                            }
+                            open(player, holder("charter", co));
+                        }
+                        case "charter-secede" -> {
+                            w.secede = !w.secede;
+                            open(player, holder("charter", co));
+                        }
+                        case "charter-dissolve" -> {
+                            w.dissolve = !w.dissolve;
+                            open(player, holder("charter", co));
+                        }
+                        case "charter-proceed" -> {
+                            if (w.town == null || w.town.isBlank() || w.government == null) {
+                                manager().msg(player,
+                                        "&cChoose a town and a government first.");
+                                open(player, holder("charter", co));
+                            } else {
+                                var parse = new com.argutus.companies.logic
+                                        .CompanyCharterMath.Parse(w.town, w.government,
+                                                w.secede, w.dissolve, true);
+                                confirm(player, "Charter sovereign faction",
+                                        com.argutus.companies.logic.CompanyCharterMath
+                                                .confirmLines(manager().displayNameOf(co), parse, co.treasury()),
+                                        () -> {
+                                            for (String line : manager()
+                                                    .charterFaction(player, co, parse)) {
+                                                manager().msg(player, line);
+                                            }
+                                            charterWizards.remove(player.getUniqueId());
+                                        },
+                                        holder("hub", co));
+                            }
+                        }
+                        default -> openHub(player);
+                    }
                 }
             }
             case "openbank" -> openBank(player);

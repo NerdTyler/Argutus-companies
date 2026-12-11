@@ -259,3 +259,7 @@ stock-market:
 
 company-towns:                    # SPEC 27 (1.3.25): company towns, town record lives in ArgutusNPCs
   enabled: true                   # DESIGN DEFAULT on - gates /company town + the GUI tile; facts/dissolution seams always answer
+
+company-charter:                  # SPEC 28 (1.3.26): company-founded sovereign factions, engine in ArgutusNPCs
+  enabled: true                   # DESIGN DEFAULT on - gates /company charter <town> <gov> + the GUI tile
+  governments: [oligarchy, technocracy, republic, junta]  # company-friendly only (SPEC 28 climate reasoning); intersected with NPCs' charterableGovernments("company")

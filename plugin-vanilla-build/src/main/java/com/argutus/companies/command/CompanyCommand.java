@@ -53,6 +53,14 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
      */
     private final Map<UUID, RepeatConfirm.Armed> pendingForgives = new HashMap<>();
 
+    /**
+     * Armed repeat-to-confirm state for the sovereign charter leg
+     * (SPEC 28): one armed quote per CEO, keyed by the exact
+     * town/government/flags, expiring after RepeatConfirm's window.
+     * Arming one charter never confirms a different one.
+     */
+    private final Map<UUID, RepeatConfirm.Armed> pendingCharters = new HashMap<>();
+
     public CompanyCommand(ArgutusCompanies plugin) {
         this.plugin = plugin;
     }
@@ -379,7 +387,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 if (co != null && args.length >= 3 && args[1].equalsIgnoreCase("set")) {
                     err(sender, manager().setIndustry(player, co, args[2]));
                 } else {
-                    tell(sender, "Usage: /company industry set <miner|woodcutter|digger|farmer|fisher|hunter>");
+                    tell(sender, "Usage: /company industry set <miner|woodcutter|digger|farmer|fisher|hunter|banking|builder>");
                 }
             }
             case "storage" -> {
@@ -411,19 +419,29 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 }
             }
             case "charter" -> {
-                if (args.length >= 3) {
-                    Company target = named(sender, joinFrom(args, 2));
-                    if (target != null) {
-                        if (args[1].equalsIgnoreCase("grant")) {
-                            err(sender, manager().charterGrant(player, target));
-                        } else if (args[1].equalsIgnoreCase("revoke")) {
-                            err(sender, manager().charterRevoke(player, target));
-                        } else {
-                            tell(sender, "Usage: /company charter grant|revoke <company>");
+                // Two charters share the verb (SPEC 28): the state
+                // action grant|revoke <company> (faction leadership,
+                // pre-existing) and the CEO's sovereign charter
+                // <town> <government> [secede] [dissolve]. grant/revoke
+                // as the second token is always the state action, so
+                // a town literally named "grant ..." charters through
+                // the GUI tile instead (named limit, SPEC 28).
+                if (args.length >= 2 && (args[1].equalsIgnoreCase("grant")
+                        || args[1].equalsIgnoreCase("revoke"))) {
+                    if (args.length >= 3) {
+                        Company target = named(sender, joinFrom(args, 2));
+                        if (target != null) {
+                            if (args[1].equalsIgnoreCase("grant")) {
+                                err(sender, manager().charterGrant(player, target));
+                            } else {
+                                err(sender, manager().charterRevoke(player, target));
+                            }
                         }
+                    } else {
+                        tell(sender, "Usage: /company charter grant|revoke <company>");
                     }
                 } else {
-                    tell(sender, "Usage: /company charter grant|revoke <company>");
+                    charterFaction(sender, player, args);
                 }
             }
             case "monopoly" -> {
@@ -545,6 +563,69 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         for (String line : lines) {
             tell(sender, line);
         }
+    }
+
+    /**
+     * SPEC 28: /company charter <town> <government> [secede]
+     * [dissolve] — the CEO charters a company town into a sovereign
+     * faction of a company-friendly government. Two-step: the first
+     * run prints the quote (25,000 endowment, secession note,
+     * state-linked vs dissolve) and arms it; repeating the exact
+     * command (or appending confirm) inside the window executes
+     * through CompanyManager.charterFaction, which re-judges the
+     * CEO gate and the government list at the act.
+     */
+    private void charterFaction(CommandSender sender, Player player, String[] args) {
+        if (!manager().companyCharterEnabled()) {
+            tell(sender, "&c" + com.argutus.companies.logic.CompanyCharterMath.DISABLED_REFUSAL);
+            return;
+        }
+        Company co = needOwn(player);
+        if (co == null) {
+            return;
+        }
+        manager().refreshCompany(co);
+        if (co.roleOf(player.getUniqueId()) != Role.CEO) {
+            tell(sender, "&cOnly the CEO can charter a sovereign faction for the company.");
+            return;
+        }
+        var parse = com.argutus.companies.logic.CompanyCharterMath.parse(
+                Arrays.copyOfRange(args, 1, args.length));
+        if (parse == null) {
+            tell(sender, com.argutus.companies.logic.CompanyCharterMath.usage());
+            return;
+        }
+        List<String> governments = manager().charterGovernments();
+        if (!governments.contains(parse.government())) {
+            tell(sender, "&c" + parse.government() + " is not a company-friendly government."
+                    + " A company may charter only: "
+                    + (governments.isEmpty() ? "(none - the local list and ArgutusNPCs disagree)"
+                            : String.join(", ", governments)) + ".");
+            return;
+        }
+        if (manager().npcsHook() == null || !manager().npcsHook().companyChartersAvailable()) {
+            tell(sender, "&c" + com.argutus.companies.logic.CompanyCharterMath.ABSENT_REFUSAL);
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (RepeatConfirm.matches(pendingCharters.get(player.getUniqueId()), parse.key(), now)) {
+            pendingCharters.remove(player.getUniqueId());
+            for (String line : manager().charterFaction(player, co, parse)) {
+                tell(sender, line);
+            }
+            return;
+        }
+        if (parse.confirm()) {
+            tell(sender, "&cNo matching charter quote - run it without 'confirm' first to see the quote.");
+            return;
+        }
+        for (String line : com.argutus.companies.logic.CompanyCharterMath
+                .confirmLines(co.name(), parse, co.treasury())) {
+            tell(sender, line);
+        }
+        pendingCharters.put(player.getUniqueId(), RepeatConfirm.arm(parse.key(), now));
+        tell(sender, "&eRun " + parse.command() + " again within "
+                + (RepeatConfirm.WINDOW_MILLIS / 1000) + " seconds to confirm.");
     }
 
     private void debt(CommandSender sender, Player player, String[] args) {
@@ -1900,6 +1981,7 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         tell(sender, "bank pending lists applications awaiting YOUR confirmation (yours, your company's, your faction's); bank apply borrows as you — add --company, --faction or --citizen to borrow as them instead");
         tell(sender, "market list|info|portfolio|buy|sell|listcompany|delist|dividend|control|boardclaim [self|company|faction] (SPEC 19 - valuation-priced shares, spread to HQ faction/endowment (SPEC 26); buy/sell print the quote first - append confirm to execute)");
         tell(sender, "town found <name>|list|info|policy|treasury|rename|transfer|dissolve (SPEC 27 company towns - CEO administers, host faction law applies; needs ArgutusNPCs)");
+        tell(sender, "charter <town> <oligarchy|technocracy|republic|junta> [secede] [dissolve] (SPEC 28 sovereign faction from a company town - CEO only, 25,000 endowment; run once for the quote, again to confirm; charter grant|revoke stays the state action)");
     }
 
     @Override

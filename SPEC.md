@@ -3624,3 +3624,92 @@ policy, treasury, rename, transfer — it does not secede.
   the command and the GUI tile only; the facts and dissolution
   seams always answer, so a town founded before a toggle-off
   still goes independent cleanly if its company dissolves.
+
+## 28. Company-founded sovereign factions (Companies 1.3.26, 2026-12-11)
+
+Tyler's ruling: companies may found sovereign factions, under
+company-friendly governments only; a company town (SPEC 27)
+matures by charter into a faction whose capital is the town, the
+CEO its founding leader. The core engine — faction founding,
+capital conversion, host-land carve, purse routing — lives in
+ArgutusNPCs behind the reflective contract on NpcManager:
+`charterTownFaction(UUID actor, String townIdOrName, String govId,
+boolean secede, boolean dissolveCompany) -> String` and
+`charterableGovernments(String kind) -> List<String>`. Companies
+owns the CEO gate, the government list, the confirm, and the
+dissolve marking. NPC/state-led companies charter through the
+Director on the NPCs surface, judged by the same facts.
+
+- **Company-friendly governments:** oligarchy (climate: 1% tax,
+  the lightest hand), technocracy (the council is the board —
+  rule by the company's experts under the certification regime),
+  republic (seizures barred; corporate policy by ballot lets the
+  company shape its own law), junta (1.25x contract premium — the
+  company as state arsenal). Refused: fascist/monarchy/theocracy
+  (charter or faith demanded), feudal/warband (tribute and oath),
+  collective (collectivizes), anarchist (no state at all).
+  Config `company-charter.governments` overrides the local list;
+  the effective list is the local list intersected with NPCs'
+  `charterableGovernments("company")` when NPCs answers — NPCs
+  can narrow, never widen, so a theocracy never leaks in.
+- **Command:** `/company charter <town> <government> [secede]
+  [dissolve]` — CEO-only, judged locally before the quote and
+  re-judged at execution. The verb is shared with the older state
+  action: `charter grant|revoke <company>` is unchanged (second
+  token grant/revoke always routes there; a town literally named
+  "grant ..." charters through the GUI — named limit). Two-step
+  confirm (RepeatConfirm, 30s, keyed to the exact
+  town/government/flags): the quote shows the 25,000 DESIGN
+  DEFAULT endowment moving company treasury -> faction treasury
+  (never burned; charged NPCs-side, the quoted constant must be
+  kept in step), the secession cost note (carve = cost routed to
+  the host, exact sum judged NPCs-side; no secede = host consent /
+  lawful land only), and the state-linked vs dissolve choice.
+  Defaults are conservative on both axes. NPCs absent or
+  pre-SPEC-28 = one clean refusal, nothing armed, nothing moved.
+- **GUI:** member-hub tile "Charter sovereign faction" (slot 35),
+  CEO-enabled, CEO-only lore otherwise; the charter screen picks
+  town (chat prompt), government (picker with climate reasoning),
+  secede/dissolve toggles, then the shared confirm screen with
+  the same quote lines as the command. Every click re-judges CEO.
+- **Dissolve-into-faction, defensively:** the seam returns a
+  human message, so Companies marks the record ONLY on a message
+  that reads as success (founding marker present, no refusal
+  marker — `CompanyCharterMath.succeeded`): additive fields
+  `chartered-faction` (town label) and `dissolved-into-faction`
+  (codec + local YAML + absorb; absent on old records = never
+  chartered), saved before the ordinary CEO disband runs (a
+  cross-server filed disband carries the mark to the owner). Any
+  refusal, absence or ambiguous answer leaves the company exactly
+  as it stood — failure never dissolves. Named limit: an
+  ambiguous success message leaves the company standing
+  state-linked beside its faction for the CEO to disband by hand.
+  NPCs' purse routing stands; Companies moves no charter money,
+  and any treasury NPCs leaves behind dies with the record as in
+  an ordinary disband (endowment still sweeps to the CEO, SPEC
+  26). A dissolving-into-faction company sends NO SPEC 27 town
+  notice — its town is a capital, not a town going independent.
+- **HQ jurisdiction inherits the town (Tyler, 2026-12-11 15:20):**
+  depending on where the company HQ is, that faction gets the
+  town automatically if the company disbands. `companyTownFacts`
+  `hqFactionId` is therefore the faction owning the HQ LOCATION
+  ("" when the HQ is in the wilderness or absent — superseding
+  SPEC 27's jurisdictionOf/home-anchor reading; the anchor does
+  not count), and the dissolution notice carries it:
+  `onCompanyDissolved(companyId, companyName, hqFactionId)`, so
+  NPCs transfers the town to the HQ jurisdiction faction, falling
+  back to the town's host / independence when "". A pre-SPEC-28
+  NPCs jar receives the 2-arg notice as before.
+- **Config:** `company-charter.enabled` (DESIGN DEFAULT on) gates
+  the command and the GUI tile; `company-charter.governments`
+  overrides the friendly list (empty = defaults; disable via the
+  toggle, not an empty list).
+- **Builder industry (Tyler, 2026-12-11 15:23):** `builder`
+  (Construction & Building) joins the Companies industry registry
+  beside banking — a company capability, not a Core job (no skill
+  bucket, no break-block work event; building is placement work
+  judged NPCs-side), so NPC-founded builder companies validate,
+  render and compete here. The NPC-company founding caps
+  (max-server 12, max-per-faction-per-industry 2) live NPCs-side:
+  no such config or founding check exists in this tree, and none
+  is duplicated here.
