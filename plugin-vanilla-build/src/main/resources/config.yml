@@ -115,7 +115,9 @@ government-actions:
 # Government climate defaults (SPEC section 7). Every value can be tuned
 # per government: climate.<govId>.<key>.
 #   charter-required   HQ claims in this government's land need its charter
-#   tax-rate           fraction of company contract/exchange income taken by the state
+#   tax-rate           THE one tax rate for this government (SPEC 29): every tax surface -
+#                      delivery deposit tax, service contract tax, exchange tax - reads this
+#                      single value; NPC-led companies pay it exactly like player-led ones
 #   upkeep-subsidy     fraction of claim upkeep the state forgives (Fascist)
 #   contract-rate      state-contract payout factor for the poster government (Fascist 0.8 = cheaper pay)
 #   first-window-min   chartered/patron companies get first accept on state contracts

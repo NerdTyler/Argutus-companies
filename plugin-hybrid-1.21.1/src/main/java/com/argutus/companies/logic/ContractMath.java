@@ -10,7 +10,7 @@ import com.argutus.companies.model.Contract;
  * subsidy and safety), a Junta pays premium rates (1.25x, the extra
  * quarter funded from the faction treasury at completion). Tax then
  * follows SPEC section 24: DELIVERY contracts are taxed by deposit
- * jurisdiction (DepositTaxMath), SERVICE company contracts at HQ.
+ * jurisdiction (DepositTaxMath), SERVICE contracts at one jurisdiction (company HQ / player poster, SPEC section 29).
  */
 public final class ContractMath {
 
@@ -82,7 +82,7 @@ public final class ContractMath {
         return reward * (1.0 - contractRate);
     }
 
-    /** Tax on a payout at a flat rate (SERVICE/HQ shape; DELIVERY uses DepositTaxMath). */
+    /** Tax on a payout at a flat rate (exchange shape; contracts use DepositTaxMath). */
     public static double taxOn(double gross, double taxRate) {
         return gross * Math.max(0, Math.min(1, taxRate));
     }

@@ -3713,3 +3713,62 @@ Director on the NPCs surface, judged by the same facts.
   (max-server 12, max-per-faction-per-industry 2) live NPCs-side:
   no such config or founding check exists in this tree, and none
   is duplicated here.
+
+## 29. One tax rate per government — every tax, NPCs pay too (Companies 1.3.27, 2026-12-11)
+
+Tyler's doctrine: **one tax rate per government/faction type, and
+every tax is that rate.** The single source is the climate table
+(§7): `ClimateTable` defaults, config-overridable only as
+`climate.<gov>.tax-rate`. No tax surface carries its own percentage.
+
+| Government | Rate |
+|---|---|
+| fascist | 10% |
+| monarchy, junta, theocracy, feudal, technocracy, republic, collective | 5% |
+| oligarchy | 1% |
+| anarchist, warband, wilderness (no faction) | 0% |
+
+**Tax surfaces (all read `climateOf(gov).taxRate()`, all pay the
+collecting faction's treasury, all announce amount + rate +
+collector, and a failed treasury deposit refunds the payer —
+LOW-6, never burned, never announced as collected):**
+
+- **DELIVERY contract tax** (§24): deposit-jurisdiction lots,
+  apportioned per credited unit, company and player acceptors
+  alike. NPC-director completion (`npcCompleteDelivery`) settles
+  through the same `completeContract`, so NPC-led companies pay it
+  exactly like player-led ones — verified in this build, no
+  separate NPC path exists to exempt them.
+- **SERVICE contract tax** (the 1.3.27 fix): previously only
+  company acceptors were taxed (at HQ) and player acceptors paid
+  nothing — the last escape. Now uniform: a **company acceptor**
+  (player-led or NPC-led, no distinction anywhere in the branch)
+  is taxed at its **HQ jurisdiction**; a **player acceptor** at
+  the **poster jurisdiction** — faction poster = itself, company
+  poster = its HQ faction, player poster = their faction; no
+  poster faction = wilderness, 0, no collector. One jurisdiction,
+  whole funded total (`DepositTaxMath.singleJurisdiction`).
+- **Company exchange tax** (§12): government of the chunk the
+  seller stands in; 1.3.27 also refunds the slice to the company
+  treasury when there is no collector at deposit time (previously
+  only a failed deposit refunded), and announces rate + collector.
+
+**NPCs pay:** there is no NPC exemption flag in any tax path.
+NPC-led companies pay delivery tax via `npcCompleteDelivery` →
+`completeContract`, service tax via the company-acceptor branch,
+and exchange tax is taken from the funded gross whoever sells.
+A gift-waived contract (§71) pays no tax because the payout itself
+is waived — no income, no tax; that is not an exemption.
+
+**Fees are not taxes** (audited 1.3.27, deliberately NOT retuned
+to the climate rate — each is a price for a service, paid to a
+named counterparty per §25/§26, not a state levy): contract escrow
+fee (`contracts.escrow-fee-percent`, default 0, to the
+poster-jurisdiction treasury), loan origination fee (to the bank),
+loan interest and late penalties (to the creditor), share-market
+spread (to the HQ jurisdiction / endowment), espionage siphon
+(stolen, not levied). Likewise not taxes: the poster-government
+contract-rate premium/discount (§6 pricing), warband
+tribute-per-claim (the climate table's flat alternative to a % tax,
+already in the table), upkeep subsidy and claim-cost factor
+(climate reliefs, not levies), faith premium (a bonus rate).

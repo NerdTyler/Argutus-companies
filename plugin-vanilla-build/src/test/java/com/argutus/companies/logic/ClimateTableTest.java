@@ -35,6 +35,20 @@ class ClimateTableTest {
         assertFalse(table.of(null).charterRequired());
     }
 
+    /** SPEC 29 (1.3.27): the one tax rate per government, Tyler's table. */
+    @Test
+    void uniformTaxRateTable() {
+        assertEquals(0.10, table.of("fascist").taxRate(), 0.0001);
+        for (String gov : new String[] {"monarchy", "junta", "theocracy", "feudal",
+                "technocracy", "republic", "collective"}) {
+            assertEquals(0.05, table.of(gov).taxRate(), 0.0001, gov);
+        }
+        assertEquals(0.01, table.of("oligarchy").taxRate(), 0.0001);
+        assertEquals(0.0, table.of("anarchist").taxRate(), 0.0001);
+        assertEquals(0.0, table.of("warband").taxRate(), 0.0001);
+        assertEquals(0.0, table.of(null).taxRate(), 0.0001); // wilderness
+    }
+
     @Test
     void allElevenGovernmentsPresent() {
         assertEquals(11, table.all().size());

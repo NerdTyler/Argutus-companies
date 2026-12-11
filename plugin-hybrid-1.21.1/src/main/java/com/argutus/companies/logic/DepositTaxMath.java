@@ -104,6 +104,25 @@ public final class DepositTaxMath {
         return new Result(total - totalTax, totalTax, List.copyOf(slices));
     }
 
+    /**
+     * SERVICE-contract tax (SPEC section 29, 1.3.27): the whole
+     * funded total is judged at ONE jurisdiction - a company
+     * acceptor (player-led or NPC-led alike) at its HQ faction, a
+     * player acceptor at the poster jurisdiction. A null lot or a
+     * wilderness lot (null faction) collects nothing: there is no
+     * collector. Same rate source and conservation as apportion.
+     */
+    public static Result singleJurisdiction(double fundedTotal, Lot jurisdiction,
+                                            ToDoubleFunction<String> rateForGov) {
+        if (jurisdiction == null) {
+            double total = Math.max(0, fundedTotal);
+            return new Result(total, 0, List.of());
+        }
+        return apportion(fundedTotal, 1,
+                List.of(new Lot(jurisdiction.factionId(), jurisdiction.governmentId(), 1)),
+                null, rateForGov);
+    }
+
     private static double clampRate(double rate) {
         if (Double.isNaN(rate)) {
             return 0;

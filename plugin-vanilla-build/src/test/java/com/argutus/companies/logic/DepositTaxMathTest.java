@@ -114,6 +114,53 @@ class DepositTaxMathTest {
         }
     }
 
+    // ---- SPEC 29 (1.3.27): SERVICE single-jurisdiction tax ----
+
+    @Test
+    void servicePlayerAcceptorTaxedAtPosterJurisdiction() {
+        // Player acceptor, fascist faction poster: 10% to the poster.
+        UUID poster = UUID.randomUUID();
+        var r = DepositTaxMath.singleJurisdiction(1000,
+                new DepositTaxMath.Lot(poster, "fascist", 1), DepositTaxMathTest::rate);
+        assertEquals(100.0, r.totalTax(), 0.001);
+        assertEquals(900.0, r.net(), 0.001);
+        assertEquals(poster, r.slices().get(0).factionId());
+    }
+
+    @Test
+    void serviceCompanyAcceptorTaxedAtHqNpcOrPlayerLedAlike() {
+        // The company branch makes no NPC/player-led distinction:
+        // an NPC-led company HQ'd in a republic pays the same 5%.
+        UUID hq = UUID.randomUUID();
+        var r = DepositTaxMath.singleJurisdiction(1000,
+                new DepositTaxMath.Lot(hq, "republic", 1), DepositTaxMathTest::rate);
+        assertEquals(50.0, r.totalTax(), 0.001);
+        assertEquals(950.0, r.net(), 0.001);
+        assertEquals(hq, r.slices().get(0).factionId());
+    }
+
+    @Test
+    void serviceWildernessAndZeroRatePayNothing() {
+        var wild = DepositTaxMath.singleJurisdiction(1000,
+                new DepositTaxMath.Lot(null, null, 1), DepositTaxMathTest::rate);
+        assertEquals(0, wild.totalTax(), 0.001);
+        assertEquals(1000.0, wild.net(), 0.001);
+        var none = DepositTaxMath.singleJurisdiction(1000, null, DepositTaxMathTest::rate);
+        assertEquals(1000.0, none.net(), 0.001);
+        var anarchist = DepositTaxMath.singleJurisdiction(1000, lot("anarchist", 1),
+                DepositTaxMathTest::rate);
+        assertEquals(0, anarchist.totalTax(), 0.001);
+        assertTrue(anarchist.slices().isEmpty());
+    }
+
+    @Test
+    void serviceTaxConservesToTheCent() {
+        var r = DepositTaxMath.singleJurisdiction(333.33, lot("oligarchy", 1),
+                DepositTaxMathTest::rate);
+        assertEquals(3.33, r.totalTax(), 0.001);
+        assertEquals(333.33, r.net() + r.totalTax(), 0.001);
+    }
+
     @Test
     void overLottedRecordCannotTaxPastTotal() {
         var r = DepositTaxMath.apportion(1000, 10, List.of(lot("fascist", 50)),

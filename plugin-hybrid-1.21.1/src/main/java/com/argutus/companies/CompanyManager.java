@@ -4273,10 +4273,15 @@ public final class CompanyManager {
         // Section 24 (1.3.22): DELIVERY tax follows the deposit
         // jurisdiction lots (the chest the materials landed in, every
         // door alike), apportioned per credited unit, for company
-        // and player acceptors alike. SERVICE keeps the old shape:
-        // company acceptors taxed at HQ, player acceptors untaxed -
-        // Tyler's ruling is about materials. Gift waiver returned
-        // above, untaxed as before.
+        // and player acceptors alike. Section 29 (1.3.27, Tyler's
+        // uniform-rate doctrine): SERVICE is taxed too, at the one
+        // climate rate of its jurisdiction - a company acceptor
+        // (player-led or NPC-led, no distinction) at its HQ faction,
+        // a player acceptor at the poster jurisdiction (faction
+        // poster = itself, company poster = its HQ faction, player
+        // poster = their faction; no poster faction = wilderness,
+        // no collector). Gift waiver returned above: a waived payout
+        // is no income, so no tax.
         com.argutus.companies.logic.DepositTaxMath.Result tax;
         if (ct.kind() == Contract.Kind.DELIVERY) {
             java.util.List<com.argutus.companies.logic.DepositTaxMath.Lot> lots =
@@ -4290,16 +4295,14 @@ public final class CompanyManager {
                     new com.argutus.companies.logic.DepositTaxMath.Lot(
                             legacy.factionId(), legacy.governmentId(), 0),
                     gov -> climateOf(gov).taxRate());
-        } else if (ct.acceptorCompany() != null) {
-            Contract.TaxLot hq = acceptorHqJurisdiction(ct);
-            tax = hq == null
-                    ? new com.argutus.companies.logic.DepositTaxMath.Result(total, 0, java.util.List.of())
-                    : com.argutus.companies.logic.DepositTaxMath.apportion(total, 1,
-                            java.util.List.of(new com.argutus.companies.logic.DepositTaxMath.Lot(
-                                    hq.factionId(), hq.governmentId(), 1)),
-                            null, gov -> climateOf(gov).taxRate());
         } else {
-            tax = new com.argutus.companies.logic.DepositTaxMath.Result(total, 0, java.util.List.of());
+            Contract.TaxLot jurisdiction = ct.acceptorCompany() != null
+                    ? acceptorHqJurisdiction(ct) : posterJurisdiction(ct);
+            tax = com.argutus.companies.logic.DepositTaxMath.singleJurisdiction(total,
+                    jurisdiction == null ? null
+                            : new com.argutus.companies.logic.DepositTaxMath.Lot(
+                                    jurisdiction.factionId(), jurisdiction.governmentId(), 1),
+                    gov -> climateOf(gov).taxRate());
         }
         double net = tax.net();
         if (ct.acceptorCompany() != null) {
@@ -4359,13 +4362,22 @@ public final class CompanyManager {
                 continue;
             }
             FactionsHook.FactionInfo f = factions.byId(slice.factionId(), null);
-            parts.add(money(slice.amount()) + " to " + (f == null ? "the collecting faction" : f.name()));
+            parts.add(money(slice.amount()) + " (" + ratePercent(slice.governmentId())
+                    + ") to " + (f == null ? "the collecting faction" : f.name()));
         }
         if (parts.isEmpty()) {
             return "";
         }
         String label = ct.kind() == Contract.Kind.DELIVERY ? "deposit tax" : "state tax";
         return " (" + label + ": " + String.join(", ", parts) + ")";
+    }
+
+    /** Climate tax rate as a display percent (section 29 announce). */
+    private String ratePercent(String governmentId) {
+        double pct = climateOf(governmentId).taxRate() * 100.0;
+        return (pct == Math.rint(pct) ? String.valueOf((long) pct)
+                : String.format(java.util.Locale.ROOT, "%.2f", pct).replaceAll("0+$", "").replaceAll("\\.$", ""))
+                + "%";
     }
 
     /** Minute tick: expire stale contracts and refund their escrow. */
@@ -4495,29 +4507,38 @@ public final class CompanyManager {
         if (fill.playerNet() > 0) {
             deposit(player.getUniqueId(), fill.playerNet());
         }
-        if (fill.stateTax() > 0 && factions != null) {
-            FactionsHook.FactionInfo owner = factions.claimOwnerAt(player.getLocation(), player.getUniqueId());
-            if (owner != null && !factions.treasuryDeposit(owner.id(), fill.stateTax())) {
+        String taxNote = "";
+        if (fill.stateTax() > 0) {
+            FactionsHook.FactionInfo owner = factions == null ? null
+                    : factions.claimOwnerAt(player.getLocation(), player.getUniqueId());
+            if (owner != null && factions.treasuryDeposit(owner.id(), fill.stateTax())) {
+                // Section 29: announce the one climate rate + collector.
+                taxNote = " (" + money(fill.stateTax()) + " taken in state tax at "
+                        + ratePercent(govHere) + " to " + owner.name() + ")";
+            } else {
                 // Audit LOW-6: the tax slice was already withdrawn from
                 // the company treasury as part of treasurySpent - a
-                // failed deposit must not destroy it. Refund the slice
-                // to the company treasury (seller and sale stay whole;
-                // the fundedFill invariant held on the success legs).
+                // failed (or collector-less) deposit must not destroy
+                // it. Refund the slice to the company treasury (seller
+                // and sale stay whole; the fundedFill invariant held
+                // on the success legs), and do not announce a tax that
+                // was not collected.
                 co.treasuryDeposit(fill.stateTax());
-                plugin.getLogger().warning("State tax deposit of " + money(fill.stateTax()) + " to faction "
-                        + owner.name() + " failed - refunded to " + co.name() + "'s treasury (audit LOW-6).");
+                plugin.getLogger().warning("State tax deposit of " + money(fill.stateTax())
+                        + " failed or had no collector - refunded to " + co.name()
+                        + "'s treasury (audit LOW-6, section 29).");
             }
         }
         save();
         if (fill.itemsFilled() < items) {
             return "PARTIAL SALE: " + co.name() + "'s treasury could only fund part of the sale - sold "
                     + fill.itemsFilled() + " of " + items + " item(s) for " + money(fill.playerNet())
-                    + (fill.stateTax() > 0 ? " (" + money(fill.stateTax()) + " taken in state tax/tithe)" : "")
+                    + taxNote
                     + ", paid from the company treasury. The remaining " + (items - fill.itemsFilled())
                     + " item(s) stay in your inventory.";
         }
         return "Sold " + items + " item(s) for " + money(fill.playerNet())
-                + (fill.stateTax() > 0 ? " (" + money(fill.stateTax()) + " taken in state tax/tithe)" : "")
+                + taxNote
                 + ", paid from " + co.name() + "'s treasury.";
     }
 
