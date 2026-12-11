@@ -120,6 +120,9 @@ public final class CompanyStore {
                 for (String s : c.getStringList("charters")) {
                     co.charters().add(UUID.fromString(s));
                 }
+                // SPEC 30 additive: absent on old saves = not yet migrated.
+                co.charterTerms().putAll(com.argutus.companies.logic.CharterHistoryMath
+                        .decodeTerms(c.getString("charter-terms", "")));
                 if (c.getString("monopoly.faction") != null) {
                     co.setMonopoly(UUID.fromString(c.getString("monopoly.faction")),
                             c.getString("monopoly.industry"), c.getLong("monopoly.expires-at", 0));
@@ -236,6 +239,8 @@ public final class CompanyStore {
             }
             yml.set(p + "tenancy-grants", co.tenancyGrants().stream().map(UUID::toString).toList());
             yml.set(p + "charters", co.charters().stream().map(UUID::toString).toList());
+            yml.set(p + "charter-terms", com.argutus.companies.logic.CharterHistoryMath
+                    .encodeTerms(co.charterTerms().values())); // SPEC 30
             if (co.monopolyFaction() != null) {
                 yml.set(p + "monopoly.faction", co.monopolyFaction().toString());
                 yml.set(p + "monopoly.industry", co.monopolyIndustry());

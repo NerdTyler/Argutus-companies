@@ -3615,7 +3615,7 @@ public final class CompanyManager {
                 ClimateTable.Climate pc = climateOf(ct.posterGov());
                 long windowMs = pc.firstWindowMin() * 60_000L;
                 if (windowMs > 0 && System.currentTimeMillis() - ct.createdAt() < windowMs
-                        && !co.charters().contains(ct.posterId())) {
+                        && !charterPrivileged(co, ct.posterId())) {
                     return "State contract: chartered companies have first call for another "
                             + ((windowMs - (System.currentTimeMillis() - ct.createdAt())) / 60_000) + " minutes.";
                 }
@@ -4352,18 +4352,19 @@ public final class CompanyManager {
             if (slice.amount() <= 0 || slice.factionId() == null) {
                 continue;
             }
-            boolean paid = factions != null
-                    && factions.treasuryDeposit(slice.factionId(), slice.amount());
-            if (!paid) {
+            // SPEC 30: an active tax farm splits the slice (kept share
+            // to the farmer, remainder remitted); null = nothing landed.
+            String credited = creditTaxWithFarm(slice.factionId(), slice.amount(),
+                    ct.kind() == Contract.Kind.DELIVERY ? "deposit tax" : "service tax");
+            if (credited == null) {
                 refundToPayer.accept(slice.amount());
                 plugin.getLogger().warning("Contract tax deposit of " + money(slice.amount())
                         + " to faction " + slice.factionId() + " failed - refunded to the payer"
                         + " (section 24, LOW-6).");
                 continue;
             }
-            FactionsHook.FactionInfo f = factions.byId(slice.factionId(), null);
             parts.add(money(slice.amount()) + " (" + ratePercent(slice.governmentId())
-                    + ") to " + (f == null ? "the collecting faction" : f.name()));
+                    + ") " + credited);
         }
         if (parts.isEmpty()) {
             return "";
@@ -4511,10 +4512,13 @@ public final class CompanyManager {
         if (fill.stateTax() > 0) {
             FactionsHook.FactionInfo owner = factions == null ? null
                     : factions.claimOwnerAt(player.getLocation(), player.getUniqueId());
-            if (owner != null && factions.treasuryDeposit(owner.id(), fill.stateTax())) {
-                // Section 29: announce the one climate rate + collector.
+            String credited = owner == null ? null
+                    : creditTaxWithFarm(owner.id(), fill.stateTax(), "exchange tax");
+            if (credited != null) {
+                // Section 29: announce the one climate rate + collector;
+                // SPEC 30: a tax farm names its split in the same breath.
                 taxNote = " (" + money(fill.stateTax()) + " taken in state tax at "
-                        + ratePercent(govHere) + " to " + owner.name() + ")";
+                        + ratePercent(govHere) + " " + credited + ")";
             } else {
                 // Audit LOW-6: the tax slice was already withdrawn from
                 // the company treasury as part of treasurySpent - a
@@ -4568,6 +4572,159 @@ public final class CompanyManager {
         return f;
     }
 
+    // ---------- SPEC 30 charter history: rent, renewal, tax farming (1.3.28) ----------
+    // Tyler 2026-12-11: renewal negotiation + tax farming are things,
+    // rent is FOR SURE (mandatory, periodic, company treasury ->
+    // sovereign faction treasury, never burned), the symbolic token
+    // form is optional config, default off. Pure numbers live in
+    // CharterHistoryMath (DESIGN DEFAULTS, charter-history.* config).
+
+    private long charterRentPeriodMs() {
+        return Math.max(1, plugin.getConfig().getLong("charter-history.rent-period-days",
+                com.argutus.companies.logic.CharterHistoryMath.DEFAULT_RENT_PERIOD_DAYS))
+                * com.argutus.companies.logic.CharterHistoryMath.DAY_MS;
+    }
+
+    private long charterRenewalPeriodMs() {
+        return Math.max(1, plugin.getConfig().getLong("charter-history.renewal-period-days",
+                com.argutus.companies.logic.CharterHistoryMath.DEFAULT_RENEWAL_PERIOD_DAYS))
+                * com.argutus.companies.logic.CharterHistoryMath.DAY_MS;
+    }
+
+    /** Periodic rent for a government: charter-history.rent.<gov> over the DESIGN DEFAULT. */
+    public double charterRentFor(String governmentId) {
+        if (governmentId == null) {
+            return 0;
+        }
+        double fallback = com.argutus.companies.logic.CharterHistoryMath.defaultRent(governmentId);
+        return Math.max(0, plugin.getConfig().getDouble(
+                "charter-history.rent." + governmentId.toLowerCase(), fallback));
+    }
+
+    public boolean charterTokenRentEnabled() {
+        return plugin.getConfig().getBoolean("charter-history.token-rent.enabled", false);
+    }
+
+    /** Token flavour for a government (config item/count over the DESIGN DEFAULT). */
+    public com.argutus.companies.logic.CharterHistoryMath.Token charterTokenFor(String governmentId) {
+        var fallback = com.argutus.companies.logic.CharterHistoryMath.defaultToken(governmentId);
+        if (governmentId == null) {
+            return fallback;
+        }
+        String gov = governmentId.toLowerCase();
+        String item = plugin.getConfig().getString(
+                "charter-history.token-rent.item." + gov, fallback.material());
+        int count = plugin.getConfig().getInt(
+                "charter-history.token-rent.count." + gov, fallback.count());
+        return new com.argutus.companies.logic.CharterHistoryMath.Token(
+                item == null || item.isBlank() ? fallback.material() : item.toUpperCase(),
+                Math.max(1, count));
+    }
+
+    /**
+     * Migrate pre-SPEC-30 charters: terms created now, first rent due
+     * ONE PERIOD OUT - no retroactive rent for the years before rent
+     * existed. Owner-cycle only on the shared book, so the two
+     * servers never mint two different due dates. Returns the terms
+     * created (the tick announces them); prunes orphan terms.
+     */
+    public List<com.argutus.companies.model.CharterTerms> ensureCharterTerms(Company co) {
+        List<com.argutus.companies.model.CharterTerms> migrated = new ArrayList<>();
+        if (co == null) {
+            return migrated;
+        }
+        co.charterTerms().keySet().removeIf(id -> !co.charters().contains(id));
+        if (!ownsCycle(co)) {
+            return migrated;
+        }
+        long now = System.currentTimeMillis();
+        for (UUID factionId : co.charters()) {
+            if (co.charterTerms().containsKey(factionId)) {
+                continue;
+            }
+            FactionsHook.FactionInfo f = factions == null ? null : factions.byId(factionId, null);
+            String gov = f == null ? null : f.governmentId();
+            var t = new com.argutus.companies.model.CharterTerms(factionId, gov,
+                    charterRentFor(gov), now, now + charterRentPeriodMs(),
+                    now + charterRenewalPeriodMs());
+            co.charterTerms().put(factionId, t);
+            migrated.add(t);
+        }
+        return migrated;
+    }
+
+    /** Charter privileges (first window, monopoly, farm) live only outside VIOLATION. */
+    public boolean charterPrivileged(Company co, UUID factionId) {
+        if (co == null || factionId == null || !co.charters().contains(factionId)) {
+            return false;
+        }
+        var t = co.charterTerms().get(factionId);
+        return t == null || t.state() != com.argutus.companies.model.CharterTerms.State.VIOLATION;
+    }
+
+    private String factionName(UUID factionId) {
+        FactionsHook.FactionInfo f = factions == null ? null : factions.byId(factionId, null);
+        return f == null ? "the sovereign faction" : f.name();
+    }
+
+    /**
+     * Move coin company treasury -> faction treasury exact, refunding
+     * the company when the faction credit fails (never burned).
+     * Returns an error string, or null when the money landed.
+     */
+    private String paySovereign(Company co, UUID factionId, double amount, String what) {
+        if (amount <= 0) {
+            return null;
+        }
+        if (!co.treasuryCanAfford(amount)) {
+            return co.name() + "'s treasury cannot cover " + what + " (" + money(amount)
+                    + " owed to " + factionName(factionId) + "; treasury "
+                    + money(co.treasury()) + ").";
+        }
+        co.treasuryWithdraw(amount);
+        if (factions == null || !factions.treasuryDeposit(factionId, amount)) {
+            co.treasuryDeposit(amount);
+            plugin.getLogger().warning("SPEC 30: " + what + " credit of " + money(amount)
+                    + " to " + factionName(factionId) + " failed - refunded to "
+                    + co.name() + " (never burned).");
+            return "The credit to " + factionName(factionId) + " treasury failed - "
+                    + money(amount) + " was refunded to " + co.name() + ", nothing was paid.";
+        }
+        return null;
+    }
+
+    /** Arrears/queued remit left behind when a charter ends become tracked debt. */
+    private void settleTermsOnEnd(Company co, com.argutus.companies.model.CharterTerms t) {
+        double owed = com.argutus.companies.logic.CharterHistoryMath.roundCents(
+                t.arrears() + t.farmQueuedRemit());
+        if (owed > 0) {
+            co.setDebt(co.debt() + owed);
+            if (co.debtSince() == 0) {
+                co.setDebtSince(System.currentTimeMillis());
+            }
+            co.debtCreditors().merge(
+                    com.argutus.companies.logic.RouteAllSinksMath.factionKey(t.factionId()),
+                    owed, Double::sum);
+            announce(co, "Charter arrears of " + money(owed) + " to " + factionName(t.factionId())
+                    + " remain as company debt owed to that faction treasury.");
+            t.setArrears(0);
+            t.setFarmQueuedRemit(0);
+        }
+    }
+
+    private void endCharter(Company co, UUID factionId, boolean evictionGrace) {
+        var t = co.charterTerms().remove(factionId);
+        if (t != null) {
+            settleTermsOnEnd(co, t);
+        }
+        co.charters().remove(factionId);
+        UUID hqLandlord = co.hqKey() == null ? null : co.claimLandlords().get(co.hqKey());
+        if (evictionGrace && factionId.equals(hqLandlord)) {
+            long graceMs = plugin.getConfig().getLong("tenancy.grace-days", 7) * 86_400_000L;
+            co.evictionDeadlines().put(co.hqKey(), System.currentTimeMillis() + graceMs);
+        }
+    }
+
     public String charterGrant(Player actor, Company target) {
         String refusal = sharedRefusalOrNull();
         if (refusal != null) {
@@ -4578,11 +4735,34 @@ public final class CompanyManager {
         if (f == null) {
             return "Only faction leadership (Officer+) can grant a charter.";
         }
-        if (!target.charters().add(f.id())) {
+        if (com.argutus.companies.logic.CharterHistoryMath.charterless(f.governmentId())) {
+            return "A " + f.governmentId() + " grants no charter (SPEC 30): "
+                    + ("anarchist".equalsIgnoreCase(f.governmentId())
+                            ? "there is no state to charter under."
+                            : "the companies already rule - tenancy is the instrument.");
+        }
+        if (target.charters().contains(f.id())) {
             return target.name() + " already holds your charter.";
         }
+        // Rent is mandatory and the FIRST period is due at grant: a
+        // company that cannot pay gets no charter - no free charter.
+        double rent = charterRentFor(f.governmentId());
+        String err = paySovereign(target, f.id(), rent, "the first charter rent");
+        if (err != null) {
+            return "Charter refused: " + err;
+        }
+        long now = System.currentTimeMillis();
+        target.charters().add(f.id());
+        target.charterTerms().put(f.id(), new com.argutus.companies.model.CharterTerms(
+                f.id(), f.governmentId(), rent, now, now + charterRentPeriodMs(),
+                now + charterRenewalPeriodMs()));
         save();
-        announce(target, f.name() + " granted your company a charter.");
+        announce(target, f.name() + " granted your company a charter. First rent "
+                + money(rent) + " paid to " + f.name() + " treasury; rent of " + money(rent)
+                + " falls due every " + (charterRentPeriodMs()
+                        / com.argutus.companies.logic.CharterHistoryMath.DAY_MS)
+                + " days, renewal negotiation in " + (charterRenewalPeriodMs()
+                        / com.argutus.companies.logic.CharterHistoryMath.DAY_MS) + " days.");
         return null;
     }
 
@@ -4596,20 +4776,750 @@ public final class CompanyManager {
         if (f == null) {
             return "Only faction leadership (Officer+) can revoke a charter.";
         }
-        if (!target.charters().remove(f.id())) {
+        if (!target.charters().contains(f.id())) {
             return target.name() + " does not hold your charter.";
         }
-        // If the HQ sits in this faction's land, eviction grace starts.
-        UUID hqLandlord = target.hqKey() == null ? null : target.claimLandlords().get(target.hqKey());
-        if (f.id().equals(hqLandlord)) {
-            long graceMs = plugin.getConfig().getLong("tenancy.grace-days", 7) * 86_400_000L;
-            target.evictionDeadlines().put(target.hqKey(), System.currentTimeMillis() + graceMs);
-            announce(target, f.name() + " revoked your charter - the HQ must move within the grace period.");
+        if (com.argutus.companies.logic.CharterHistoryMath.irrevocable(f.governmentId())) {
+            return "A republic charter is irrevocable (SPEC 30) - " + target.name()
+                    + " keeps it while rent is paid; renewal is rent-only.";
         }
+        boolean farmEnded = target.charterTerms().containsKey(f.id())
+                && target.charterTerms().get(f.id()).farmSharePercent() > 0;
+        endCharter(target, f.id(), true);
+        UUID hqLandlord = target.hqKey() == null ? null : target.claimLandlords().get(target.hqKey());
+        announce(target, f.name() + " revoked your charter"
+                + (farmEnded ? " and its tax farm" : "")
+                + (f.id().equals(hqLandlord)
+                        ? " - the HQ must move within the grace period." : "."));
         CompanyEvents.charterRevoked(plugin, target, f.name());
         save();
         return null;
     }
+
+    /** The terms a rent payment should settle first: arrears, else earliest due. */
+    private com.argutus.companies.model.CharterTerms rentTarget(Company co, UUID factionId) {
+        if (factionId != null) {
+            return co.charterTerms().get(factionId);
+        }
+        com.argutus.companies.model.CharterTerms best = null;
+        for (var t : co.charterTerms().values()) {
+            if (best == null
+                    || (t.arrears() > 0 && best.arrears() <= 0)
+                    || (t.arrears() > 0) == (best.arrears() > 0)
+                            && t.rentDueAt() < best.rentDueAt()) {
+                best = t;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Pay charter rent (arrears first, else the next period early).
+     * Coin from the company treasury always works; the symbolic token
+     * form works only when charter-history.token-rent.enabled and the
+     * paying CEO carries the token items. Returns a message either way.
+     */
+    public String payCharterRentFor(Player actor, Company co, UUID factionId, boolean token) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(co);
+        ensureCharterTerms(co);
+        var t = rentTarget(co, factionId);
+        if (t == null) {
+            return co.name() + " holds no charter with rent terms.";
+        }
+        double amount = t.arrears() > 0 ? t.arrears() : t.rentAmount();
+        if (amount <= 0) {
+            return "No charter rent is owed to " + factionName(t.factionId()) + ".";
+        }
+        boolean curing = t.arrears() > 0;
+        if (token) {
+            if (!charterTokenRentEnabled()) {
+                return "Token rent is disabled on this server "
+                        + "(charter-history.token-rent.enabled) - rent is coin only.";
+            }
+            if (actor == null) {
+                return "Token rent is paid from the CEO's inventory - a player must pay it.";
+            }
+            var tok = charterTokenFor(t.governmentId());
+            Material mat = Material.matchMaterial(tok.material());
+            if (mat == null) {
+                return "The configured token item " + tok.material() + " is not a real item.";
+            }
+            int sets = curing && t.rentAmount() > 0
+                    ? (int) Math.ceil(t.arrears() / t.rentAmount()) : 1;
+            int need = tok.count() * sets;
+            int have = 0;
+            for (ItemStack stack : actor.getInventory().getContents()) {
+                if (stack != null && stack.getType() == mat) {
+                    have += stack.getAmount();
+                }
+            }
+            if (have < need) {
+                return "Token rent to " + factionName(t.factionId()) + " is " + need + "x "
+                        + mat.name() + " - you carry " + have + ". Coin rent is always accepted.";
+            }
+            int toRemove = need;
+            for (ItemStack stack : actor.getInventory().getContents()) {
+                if (toRemove <= 0) {
+                    break;
+                }
+                if (stack != null && stack.getType() == mat) {
+                    int take = Math.min(toRemove, stack.getAmount());
+                    stack.setAmount(stack.getAmount() - take);
+                    toRemove -= take;
+                }
+            }
+            announce(co, "Charter rent paid in token tribute: " + need + "x " + mat.name()
+                    + " to " + factionName(t.factionId()) + " (in place of " + money(amount)
+                    + " coin).");
+        } else {
+            String err = paySovereign(co, t.factionId(), amount,
+                    curing ? "charter rent arrears" : "charter rent");
+            if (err != null) {
+                return err;
+            }
+            announce(co, "Charter rent " + money(amount) + " paid to "
+                    + factionName(t.factionId()) + " treasury"
+                    + (curing ? " - arrears cured." : "."));
+        }
+        if (curing) {
+            t.setArrears(0);
+            if (t.farmQueuedRemit() <= 0
+                    && t.state() == com.argutus.companies.model.CharterTerms.State.VIOLATION) {
+                t.setState(com.argutus.companies.logic.CharterHistoryMath.curedState(t));
+                announce(co, "Charter standing with " + factionName(t.factionId())
+                        + " restored - privileges live again.");
+            }
+        } else {
+            t.setRentDueAt(t.rentDueAt() + charterRentPeriodMs());
+        }
+        save();
+        return "Charter rent settled with " + factionName(t.factionId()) + ": "
+                + money(amount) + (token ? " in token tribute" : " coin")
+                + "; next rent due in " + Math.max(0,
+                        (t.rentDueAt() - System.currentTimeMillis())
+                                / com.argutus.companies.logic.CharterHistoryMath.DAY_MS)
+                + " day(s), state " + t.state() + ".";
+    }
+
+    /** Generate (once) the sovereign demand when a renewal falls due. */
+    private void openRenewalDemand(Company co, com.argutus.companies.model.CharterTerms t, long now) {
+        if (t.demandOpen()
+                || com.argutus.companies.logic.CharterHistoryMath.rentOnlyRenewal(t.governmentId())) {
+            return;
+        }
+        var demand = com.argutus.companies.logic.CharterHistoryMath.demand(
+                t.governmentId(), t.rentAmount());
+        t.setDemandRentMultiplier(demand.rentMultiplier());
+        t.setDemandFee(demand.fee());
+        t.setDemandMonopolyScope(demand.monopolyScope());
+        t.setDemandConditions(demand.conditions());
+        t.setDemandGeneratedAt(now);
+        t.setCounterUsed(false);
+        if (t.state() == com.argutus.companies.model.CharterTerms.State.ACTIVE) {
+            t.setState(com.argutus.companies.model.CharterTerms.State.DUE);
+        }
+        announce(co, "Charter renewal due with " + factionName(t.factionId())
+                + ": the sovereign demands rent x" + demand.rentMultiplier()
+                + " (new rent " + money(com.argutus.companies.logic.CharterHistoryMath
+                        .renewedRent(t.rentAmount(), demand.rentMultiplier()))
+                + "), a fee of " + money(demand.fee()) + " to " + factionName(t.factionId())
+                + " treasury"
+                + (demand.monopolyScope() ? ", and exclusive monopoly scope" : "")
+                + " - " + demand.conditions()
+                + ". The CEO may accept, counter, or relocate "
+                + "(/company charter renew accept|counter|relocate).");
+    }
+
+    /**
+     * Renewal negotiation stance for one charter. Accept pays the
+     * demand fee + first rent at the new rate; counter tables a small
+     * fee for a bounded chance to halve the concessions (fail = the
+     * demand stands); relocate ends the charter with HQ grace.
+     */
+    public String renewCharterFor(Company co, UUID factionId, String stance) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(co);
+        ensureCharterTerms(co);
+        var t = factionId != null ? co.charterTerms().get(factionId) : null;
+        if (t == null) {
+            // Earliest open/due renewal wins.
+            for (var cand : co.charterTerms().values()) {
+                if ((cand.demandOpen() || com.argutus.companies.logic.CharterHistoryMath
+                        .renewalDue(cand, System.currentTimeMillis()))
+                        && (t == null || cand.renewalDueAt() < t.renewalDueAt())) {
+                    t = cand;
+                }
+            }
+        }
+        if (t == null) {
+            return co.name() + " has no charter renewal due.";
+        }
+        String act = stance == null ? "" : stance.trim().toLowerCase();
+        long now = System.currentTimeMillis();
+        if (com.argutus.companies.logic.CharterHistoryMath.rentOnlyRenewal(t.governmentId())) {
+            if (!com.argutus.companies.logic.CharterHistoryMath.renewalDue(t, now)) {
+                return "The " + t.governmentId() + " charter with " + factionName(t.factionId())
+                        + " is not due for renewal; when it is, renewal is rent-only - "
+                        + "no concessions can be demanded.";
+            }
+            while (t.renewalDueAt() <= now) {
+                t.setRenewalDueAt(t.renewalDueAt() + charterRenewalPeriodMs());
+            }
+            save();
+            announce(co, "Charter with " + factionName(t.factionId())
+                    + " renewed rent-only at " + money(t.rentAmount())
+                    + " per period - no concessions demanded.");
+            return "Renewed rent-only with " + factionName(t.factionId()) + ".";
+        }
+        if (!t.demandOpen()) {
+            if (!com.argutus.companies.logic.CharterHistoryMath.renewalDue(t, now)) {
+                return "No charter renewal is due with " + factionName(t.factionId()) + " yet.";
+            }
+            openRenewalDemand(co, t, now);
+            save();
+        }
+        switch (act) {
+            case "accept" -> {
+                double newRent = com.argutus.companies.logic.CharterHistoryMath
+                        .renewedRent(t.rentAmount(), t.demandRentMultiplier());
+                double total = com.argutus.companies.logic.CharterHistoryMath
+                        .roundCents(t.demandFee() + newRent);
+                String err = paySovereign(co, t.factionId(), total,
+                        "the charter renewal fee and first rent");
+                if (err != null) {
+                    return "Renewal refused: " + err + " The demand stands.";
+                }
+                t.setRentAmount(newRent);
+                t.setMonopolyScope(t.demandMonopolyScope());
+                t.clearDemand();
+                t.setRenewalDueAt(now + charterRenewalPeriodMs());
+                t.setRentDueAt(now + charterRentPeriodMs());
+                if (t.arrears() <= 0 && t.farmQueuedRemit() <= 0) {
+                    t.setState(com.argutus.companies.model.CharterTerms.State.ACTIVE);
+                }
+                save();
+                announce(co, "Charter renewed with " + factionName(t.factionId()) + ": "
+                        + money(total) + " paid to " + factionName(t.factionId())
+                        + " treasury (fee + first rent); rent is now " + money(newRent)
+                        + " per period"
+                        + (t.monopolyScope() ? ", exclusive monopoly scope granted" : "") + ".");
+                return "Charter renewed with " + factionName(t.factionId())
+                        + " at rent " + money(newRent) + ".";
+            }
+            case "counter" -> {
+                if (t.counterUsed()) {
+                    return "A counter was already tabled on this renewal - accept the "
+                            + "standing demand or relocate.";
+                }
+                double fee = com.argutus.companies.logic.CharterHistoryMath
+                        .counterFee(t.rentAmount());
+                String err = paySovereign(co, t.factionId(), fee, "the counter fee");
+                if (err != null) {
+                    return "Counter refused: " + err;
+                }
+                t.setCounterUsed(true);
+                int standing = com.argutus.companies.logic.CharterHistoryMath.standing(
+                        co.treasury(), t.rentAmount(), co.memberCount(), t.violations());
+                int chance = com.argutus.companies.logic.CharterHistoryMath
+                        .counterChancePercent(t.governmentId(), standing, t.violations());
+                boolean landed = com.argutus.companies.logic.CharterHistoryMath
+                        .counterSucceeds(random.nextInt(100), chance);
+                if (landed) {
+                    var softened = com.argutus.companies.logic.CharterHistoryMath.countered(
+                            new com.argutus.companies.logic.CharterHistoryMath.Demand(
+                                    t.demandRentMultiplier(), t.demandFee(),
+                                    t.demandMonopolyScope(), t.demandConditions()));
+                    t.setDemandRentMultiplier(softened.rentMultiplier());
+                    t.setDemandFee(softened.fee());
+                    t.setDemandMonopolyScope(softened.monopolyScope());
+                    t.setDemandConditions(softened.conditions());
+                }
+                save();
+                announce(co, "Counter to " + factionName(t.factionId()) + " "
+                        + (landed ? "LANDED" : "failed") + " (fee " + money(fee) + " paid to "
+                        + factionName(t.factionId()) + " treasury; standing " + standing
+                        + ", chance " + chance + "%). Standing demand: rent x"
+                        + t.demandRentMultiplier() + ", fee " + money(t.demandFee())
+                        + (t.demandMonopolyScope() ? ", monopoly scope" : "") + ".");
+                return landed
+                        ? "Counter landed - concessions halved. Accept to renew on the softer terms."
+                        : "Counter failed - the demand stands. Accept or relocate.";
+            }
+            case "relocate" -> {
+                String name = factionName(t.factionId());
+                UUID fid = t.factionId();
+                endCharter(co, fid, true);
+                save();
+                announce(co, "The company relocates: its charter with " + name
+                        + " ends. An HQ in " + name + " land must move within the "
+                        + plugin.getConfig().getLong("tenancy.grace-days", 7)
+                        + "-day grace period (existing HQ relocation path).");
+                return "Charter with " + name + " ended by relocation; HQ grace running "
+                        + "where the HQ sits in its land.";
+            }
+            default -> {
+                return "Stance must be accept, counter, or relocate.";
+            }
+        }
+    }
+
+    // ---------- tax farming ----------
+
+    /** The company farming a faction's taxes right now, or null. One farm per faction. */
+    public Company taxFarmHolder(UUID factionId, long now) {
+        if (factionId == null) {
+            return null;
+        }
+        for (Company co : companies.values()) {
+            var t = co.charterTerms().get(factionId);
+            if (t != null && t.farmContracted(now)) {
+                return co;
+            }
+        }
+        return null;
+    }
+
+    public String taxFarmGrant(Player actor, Company target, Double sharePercent) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(target);
+        FactionsHook.FactionInfo f = actorFaction(actor, false);
+        if (f == null) {
+            return "Only faction leadership (Officer+) can grant a tax farm.";
+        }
+        ensureCharterTerms(target);
+        var t = target.charterTerms().get(f.id());
+        if (t == null || !target.charters().contains(f.id())) {
+            return target.name() + " must hold your charter before it can farm your taxes.";
+        }
+        if (!charterPrivileged(target, f.id())) {
+            return target.name() + "'s charter is in VIOLATION - cure the arrears first.";
+        }
+        long now = System.currentTimeMillis();
+        Company holder = taxFarmHolder(f.id(), now);
+        if (holder != null && holder != target) {
+            return holder.name() + " already farms " + f.name()
+                    + "'s taxes - one farm per faction.";
+        }
+        double share = sharePercent == null
+                ? com.argutus.companies.logic.CharterHistoryMath.clampFarmShare(
+                        plugin.getConfig().getDouble("charter-history.farm.default-share-percent",
+                                com.argutus.companies.logic.CharterHistoryMath
+                                        .DEFAULT_FARM_SHARE_PERCENT))
+                : sharePercent;
+        if (!com.argutus.companies.logic.CharterHistoryMath.farmShareInBounds(share)) {
+            return "Farm share must be between "
+                    + com.argutus.companies.logic.CharterHistoryMath.FARM_SHARE_MIN_PERCENT
+                    + "% and "
+                    + com.argutus.companies.logic.CharterHistoryMath.FARM_SHARE_MAX_PERCENT + "%.";
+        }
+        t.setFarmSharePercent(share);
+        t.setFarmTerritory(f.name());
+        t.setFarmExpiresAt(now + charterRenewalPeriodMs());
+        t.setFarmSuspended(false);
+        save();
+        announce(target, f.name() + " granted your company the tax farm of " + f.name()
+                + ": keep " + share + "% of taxes collected through company paths, remit "
+                + "the rest to " + f.name() + " treasury, for "
+                + (charterRenewalPeriodMs()
+                        / com.argutus.companies.logic.CharterHistoryMath.DAY_MS) + " days.");
+        return null;
+    }
+
+    public String taxFarmRevoke(Player actor, Company target) {
+        String refusal = sharedRefusalOrNull();
+        if (refusal != null) {
+            return refusal;
+        }
+        refreshCompany(target);
+        FactionsHook.FactionInfo f = actorFaction(actor, false);
+        boolean ownCeo = target.roleOf(actor.getUniqueId()) == Role.CEO;
+        UUID factionId = f != null ? f.id() : null;
+        if (factionId == null && ownCeo) {
+            // The CEO surrenders the company's (single) farm.
+            for (var t : target.charterTerms().values()) {
+                if (t.farmSharePercent() > 0) {
+                    factionId = t.factionId();
+                    break;
+                }
+            }
+        }
+        if (factionId == null) {
+            return "Only faction leadership (Officer+) or the farming CEO can end a tax farm.";
+        }
+        var t = target.charterTerms().get(factionId);
+        if (t == null || t.farmSharePercent() <= 0) {
+            return target.name() + " holds no tax farm from " + factionName(factionId) + ".";
+        }
+        String territory = t.farmTerritory();
+        t.clearFarm();
+        save();
+        announce(target, "The tax farm of " + territory + " has ended. Ledger: collected "
+                + money(t.farmCollected()) + ", kept " + money(t.farmKept()) + ", remitted "
+                + money(t.farmRemitted()) + " to " + factionName(factionId) + " treasury"
+                + (t.farmQueuedRemit() > 0
+                        ? ", " + money(t.farmQueuedRemit()) + " still queued to remit" : "")
+                + ".");
+        return null;
+    }
+
+    /**
+     * Credit one collected tax to its sovereign, splitting through an
+     * active tax farm when one holds the faction: kept share to the
+     * farmer's treasury, remainder remitted to the faction treasury,
+     * exact to the cent, ledger updated. A failed remit queues on the
+     * farm record, suspends the farm, and records a charter
+     * VIOLATION (legitimacy interlock) - the kept share is not clawed
+     * back and no cent is burned. Returns the announce segment, or
+     * null when nothing could be credited (caller refunds the payer).
+     */
+    private String creditTaxWithFarm(UUID factionId, double amount, String source) {
+        if (factionId == null || amount <= 0) {
+            return null;
+        }
+        long now = System.currentTimeMillis();
+        Company farmer = taxFarmHolder(factionId, now);
+        var t = farmer == null ? null : farmer.charterTerms().get(factionId);
+        if (farmer == null || t == null || !t.farmActive(now)) {
+            if (factions != null && factions.treasuryDeposit(factionId, amount)) {
+                return "to " + factionName(factionId) + " treasury";
+            }
+            return null;
+        }
+        var split = com.argutus.companies.logic.CharterHistoryMath
+                .farmSplit(amount, t.farmSharePercent());
+        farmer.treasuryDeposit(split.kept());
+        t.setFarmCollected(com.argutus.companies.logic.CharterHistoryMath
+                .roundCents(t.farmCollected() + amount));
+        t.setFarmKept(com.argutus.companies.logic.CharterHistoryMath
+                .roundCents(t.farmKept() + split.kept()));
+        boolean remitted = split.remit() <= 0
+                || (factions != null && factions.treasuryDeposit(factionId, split.remit()));
+        if (remitted) {
+            t.setFarmRemitted(com.argutus.companies.logic.CharterHistoryMath
+                    .roundCents(t.farmRemitted() + split.remit()));
+        } else {
+            t.setFarmQueuedRemit(com.argutus.companies.logic.CharterHistoryMath
+                    .roundCents(t.farmQueuedRemit() + split.remit()));
+            t.setFarmSuspended(true);
+            t.setViolations(t.violations() + 1);
+            t.setState(com.argutus.companies.model.CharterTerms.State.VIOLATION);
+            plugin.getLogger().warning("SPEC 30: tax-farm remit of " + money(split.remit())
+                    + " (" + source + ") to " + factionName(factionId) + " failed - queued on "
+                    + farmer.name() + "'s farm record, farm suspended, charter VIOLATION.");
+            announce(farmer, "Tax-farm remit of " + money(split.remit()) + " to "
+                    + factionName(factionId) + " treasury FAILED - queued for retry, the farm "
+                    + "is suspended and the charter is in VIOLATION until it lands.");
+            save();
+        }
+        return "split by tax farm: " + money(split.kept()) + " kept by " + farmer.name()
+                + " (" + t.farmSharePercent() + "% farm share), " + money(split.remit())
+                + (remitted ? " remitted to " : " queued to remit to ")
+                + factionName(factionId) + " treasury";
+    }
+
+    // ---------- charter beat (minute tick via govTick; owner-cycle) ----------
+
+    /**
+     * Rent due dates, renewal demands, farm expiry and queued-remit
+     * retries. A missed rent retries the auto-debit once at the due
+     * beat, then records arrears + a VIOLATION (privileges suspended)
+     * until the CEO/NPC pays arrears to cure.
+     */
+    public void charterTick() {
+        if (crossServerDegraded()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        boolean dirty = false;
+        for (Company co : new ArrayList<>(companies.values())) {
+            if (!ownsCycle(co)) {
+                continue;
+            }
+            for (var t : ensureCharterTerms(co)) {
+                dirty = true;
+                announce(co, "Charter rent terms recorded with " + factionName(t.factionId())
+                        + ": rent " + money(t.rentAmount()) + " every "
+                        + (charterRentPeriodMs()
+                                / com.argutus.companies.logic.CharterHistoryMath.DAY_MS)
+                        + " days, first due one period out - no retroactive rent.");
+            }
+            for (var t : new ArrayList<>(co.charterTerms().values())) {
+                // Queued farm remit retry (legitimacy interlock cure).
+                if (t.farmQueuedRemit() > 0 && factions != null
+                        && factions.treasuryDeposit(t.factionId(), t.farmQueuedRemit())) {
+                    double queued = t.farmQueuedRemit();
+                    t.setFarmQueuedRemit(0);
+                    t.setFarmRemitted(com.argutus.companies.logic.CharterHistoryMath
+                            .roundCents(t.farmRemitted() + queued));
+                    t.setFarmSuspended(false);
+                    if (t.arrears() <= 0
+                            && t.state() == com.argutus.companies.model.CharterTerms.State.VIOLATION) {
+                        t.setState(com.argutus.companies.logic.CharterHistoryMath.curedState(t));
+                    }
+                    dirty = true;
+                    announce(co, "Queued tax-farm remit of " + money(queued) + " landed in "
+                            + factionName(t.factionId()) + " treasury - farm suspension lifted.");
+                }
+                // Farm expiry.
+                if (t.farmSharePercent() > 0 && t.farmExpiresAt() > 0
+                        && t.farmExpiresAt() <= now) {
+                    String territory = t.farmTerritory();
+                    t.clearFarm();
+                    dirty = true;
+                    announce(co, "The tax farm of " + territory + " has expired. Ledger: "
+                            + "collected " + money(t.farmCollected()) + ", kept "
+                            + money(t.farmKept()) + ", remitted " + money(t.farmRemitted())
+                            + " to " + factionName(t.factionId()) + " treasury.");
+                }
+                // Renewal.
+                if (com.argutus.companies.logic.CharterHistoryMath.renewalDue(t, now)) {
+                    if (com.argutus.companies.logic.CharterHistoryMath
+                            .rentOnlyRenewal(t.governmentId())) {
+                        while (t.renewalDueAt() <= now) {
+                            t.setRenewalDueAt(t.renewalDueAt() + charterRenewalPeriodMs());
+                        }
+                        dirty = true;
+                        announce(co, "Charter with " + factionName(t.factionId())
+                                + " renewed rent-only at " + money(t.rentAmount())
+                                + " per period - no concessions demanded.");
+                    } else if (!t.demandOpen()) {
+                        openRenewalDemand(co, t, now);
+                        dirty = true;
+                    }
+                }
+                // Rent due: auto-debit, one retry, then VIOLATION.
+                int guard = 0;
+                while (com.argutus.companies.logic.CharterHistoryMath.rentDue(t, now)
+                        && guard++ < 12) {
+                    double rent = t.rentAmount();
+                    String err = paySovereign(co, t.factionId(), rent, "charter rent");
+                    if (err != null) {
+                        err = paySovereign(co, t.factionId(), rent, "charter rent (retry)");
+                    }
+                    t.setRentDueAt(t.rentDueAt() + charterRentPeriodMs());
+                    dirty = true;
+                    if (err == null) {
+                        announce(co, "Charter rent " + money(rent) + " paid to "
+                                + factionName(t.factionId()) + " treasury.");
+                    } else {
+                        t.setArrears(com.argutus.companies.logic.CharterHistoryMath
+                                .roundCents(t.arrears() + rent));
+                        t.setViolations(t.violations() + 1);
+                        t.setState(com.argutus.companies.model.CharterTerms.State.VIOLATION);
+                        if (t.farmSharePercent() > 0) {
+                            t.setFarmSuspended(true);
+                        }
+                        announce(co, "Charter rent of " + money(rent) + " to "
+                                + factionName(t.factionId()) + " MISSED - arrears now "
+                                + money(t.arrears()) + ", charter in VIOLATION ("
+                                + t.violations() + " total): first-window, monopoly and "
+                                + "tax-farm privileges are suspended until arrears are paid "
+                                + "(/company charter rent).");
+                    }
+                }
+            }
+        }
+        if (dirty) {
+            save();
+        }
+    }
+
+    /** Human terms lines for command/GUI (amounts + recipients named). */
+    public List<String> charterTermsLines(Company co) {
+        ensureCharterTerms(co);
+        List<String> lines = new ArrayList<>();
+        long now = System.currentTimeMillis();
+        if (co.charters().isEmpty()) {
+            lines.add(co.name() + " holds no charter.");
+            return lines;
+        }
+        for (UUID factionId : co.charters()) {
+            var t = co.charterTerms().get(factionId);
+            if (t == null) {
+                lines.add("Charter: " + factionName(factionId) + " (terms migrate on the owner server).");
+                continue;
+            }
+            lines.add("Charter: " + factionName(factionId) + " (" + t.governmentId() + ") - "
+                    + t.state() + ", rent " + money(t.rentAmount()) + " to "
+                    + factionName(factionId) + " treasury every "
+                    + (charterRentPeriodMs()
+                            / com.argutus.companies.logic.CharterHistoryMath.DAY_MS)
+                    + "d, next due in " + Math.max(0, (t.rentDueAt() - now)
+                            / com.argutus.companies.logic.CharterHistoryMath.DAY_MS)
+                    + "d, renewal in " + Math.max(0, (t.renewalDueAt() - now)
+                            / com.argutus.companies.logic.CharterHistoryMath.DAY_MS)
+                    + "d, violations " + t.violations()
+                    + (t.arrears() > 0 ? ", ARREARS " + money(t.arrears()) : "")
+                    + (t.monopolyScope() ? ", monopoly scope" : "") + ".");
+            if (t.demandOpen()) {
+                lines.add("  Renewal demand: rent x" + t.demandRentMultiplier() + " (new rent "
+                        + money(com.argutus.companies.logic.CharterHistoryMath
+                                .renewedRent(t.rentAmount(), t.demandRentMultiplier()))
+                        + "), fee " + money(t.demandFee()) + " to " + factionName(factionId)
+                        + " treasury" + (t.demandMonopolyScope() ? ", monopoly scope" : "")
+                        + " - " + t.demandConditions()
+                        + ". /company charter renew accept|counter|relocate");
+            }
+            if (t.farmSharePercent() > 0) {
+                lines.add("  Tax farm of " + t.farmTerritory() + ": keep "
+                        + t.farmSharePercent() + "%, remit the rest to "
+                        + factionName(factionId) + " treasury"
+                        + (t.farmSuspended() ? " (SUSPENDED)" : "")
+                        + ", expires in " + Math.max(0, (t.farmExpiresAt() - now)
+                                / com.argutus.companies.logic.CharterHistoryMath.DAY_MS)
+                        + "d. Ledger: collected " + money(t.farmCollected()) + ", kept "
+                        + money(t.farmKept()) + ", remitted " + money(t.farmRemitted())
+                        + (t.farmQueuedRemit() > 0
+                                ? ", queued " + money(t.farmQueuedRemit()) : "") + ".");
+            }
+        }
+        return lines;
+    }
+
+    // ---------- SPEC 30 public API (NPCs reflective surface) ----------
+
+    /**
+     * Charter terms for a company as plain maps/lists/numbers/strings
+     * (reflective-safe). Top-level keys mirror the earliest-due
+     * charter; "charters" carries every charter's full terms.
+     */
+    public Map<String, Object> charterTerms(UUID companyId) {
+        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        Company co = byId(companyId);
+        out.put("present", co != null);
+        out.put("company-id", companyId == null ? null : companyId.toString());
+        if (co == null) {
+            out.put("charters", List.of());
+            return out;
+        }
+        refreshCompany(co);
+        if (!ensureCharterTerms(co).isEmpty()) {
+            save();
+        }
+        List<Map<String, Object>> all = new ArrayList<>();
+        com.argutus.companies.model.CharterTerms first = rentTarget(co, null);
+        for (var t : co.charterTerms().values()) {
+            Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("faction-id", t.factionId().toString());
+            m.put("faction-name", factionName(t.factionId()));
+            m.put("government-id", t.governmentId());
+            m.put("rent-amount", t.rentAmount());
+            m.put("granted-at", t.grantedAt());
+            m.put("rent-due-at", t.rentDueAt());
+            m.put("renewal-due-at", t.renewalDueAt());
+            m.put("state", t.state().name());
+            m.put("monopoly-scope", t.monopolyScope());
+            m.put("violations", t.violations());
+            m.put("arrears", t.arrears());
+            m.put("demand-open", t.demandOpen());
+            m.put("demand-rent-multiplier", t.demandRentMultiplier());
+            m.put("demand-fee", t.demandFee());
+            m.put("demand-monopoly-scope", t.demandMonopolyScope());
+            m.put("demand-conditions", t.demandConditions());
+            m.put("farm-share-percent", t.farmSharePercent() > 0 ? t.farmSharePercent() : null);
+            m.put("farm-territory", t.farmTerritory());
+            m.put("farm-expires-at", t.farmExpiresAt());
+            m.put("farm-suspended", t.farmSuspended());
+            m.put("farm-collected", t.farmCollected());
+            m.put("farm-remitted", t.farmRemitted());
+            m.put("farm-kept", t.farmKept());
+            m.put("farm-queued-remit", t.farmQueuedRemit());
+            all.add(m);
+        }
+        out.put("charters", all);
+        out.put("faction-id", first == null ? null : first.factionId().toString());
+        out.put("government-id", first == null ? null : first.governmentId());
+        out.put("rent-amount", first == null ? 0.0 : first.rentAmount());
+        out.put("rent-due-at", first == null ? 0L : first.rentDueAt());
+        out.put("renewal-due-at", first == null ? 0L : first.renewalDueAt());
+        out.put("state", first == null ? "NONE" : first.state().name());
+        out.put("violations", first == null ? 0 : first.violations());
+        out.put("arrears", first == null ? 0.0 : first.arrears());
+        out.put("token-rent-enabled", charterTokenRentEnabled());
+        return out;
+    }
+
+    /** NPC stance: pay arrears / next rent in coin from the treasury. */
+    public boolean payCharterRent(UUID companyId) {
+        Company co = byId(companyId);
+        if (co == null) {
+            return false;
+        }
+        String result = payCharterRentFor(null, co, null, false);
+        return result != null && result.startsWith("Charter rent settled");
+    }
+
+    /** NPC stance: accept|counter|relocate the earliest due renewal. */
+    public String renewCharter(UUID companyId, String stance) {
+        Company co = byId(companyId);
+        if (co == null) {
+            return "No such company.";
+        }
+        return renewCharterFor(co, null, stance);
+    }
+
+    /** The farm on a faction: company-id + share-percent, or nulls when none. */
+    public Map<String, Object> taxFarmTerms(UUID factionId) {
+        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        long now = System.currentTimeMillis();
+        Company holder = taxFarmHolder(factionId, now);
+        var t = holder == null ? null : holder.charterTerms().get(factionId);
+        out.put("faction-id", factionId == null ? null : factionId.toString());
+        out.put("company-id", holder == null ? null : holder.id().toString());
+        out.put("company-name", holder == null ? null : holder.name());
+        out.put("share-percent", t == null ? null : t.farmSharePercent());
+        out.put("territory", t == null ? null : t.farmTerritory());
+        out.put("expires-at", t == null ? 0L : t.farmExpiresAt());
+        out.put("suspended", t != null && (t.farmSuspended() || !t.farmActive(now)));
+        out.put("collected", t == null ? 0.0 : t.farmCollected());
+        out.put("remitted", t == null ? 0.0 : t.farmRemitted());
+        out.put("kept", t == null ? 0.0 : t.farmKept());
+        out.put("queued-remit", t == null ? 0.0 : t.farmQueuedRemit());
+        return out;
+    }
+
+    /**
+     * NPCs-side tax collection seam: credit the farming company's
+     * contracted share of a tax NPCs collected for its sovereign.
+     * The amount is the share itself (NPCs remits the rest); the
+     * ledger books it as collected+kept under the named source.
+     */
+    public boolean creditTaxFarmShare(UUID companyId, double amount, String source) {
+        Company co = byId(companyId);
+        if (co == null || amount <= 0 || crossServerDegraded()) {
+            return false;
+        }
+        refreshCompany(co);
+        long now = System.currentTimeMillis();
+        for (var t : co.charterTerms().values()) {
+            if (t.farmActive(now)) {
+                double credit = com.argutus.companies.logic.CharterHistoryMath.roundCents(amount);
+                co.treasuryDeposit(credit);
+                t.setFarmCollected(com.argutus.companies.logic.CharterHistoryMath
+                        .roundCents(t.farmCollected() + credit));
+                t.setFarmKept(com.argutus.companies.logic.CharterHistoryMath
+                        .roundCents(t.farmKept() + credit));
+                announce(co, "Tax-farm share " + money(credit) + " credited to the treasury"
+                        + " (farm of " + t.farmTerritory() + ", "
+                        + (source == null || source.isBlank() ? "NPC tax collection" : source)
+                        + ").");
+                save();
+                return true;
+            }
+        }
+        return false;
+    }
+
 
     public String monopolyGrant(Player actor, Company target) {
         String refusal = sharedRefusalOrNull();
@@ -4629,6 +5539,9 @@ public final class CompanyManager {
         }
         if (!target.charters().contains(f.id())) {
             return target.name() + " must hold your charter first.";
+        }
+        if (!charterPrivileged(target, f.id())) {
+            return target.name() + "'s charter is in VIOLATION - no monopoly until arrears are cured.";
         }
         // One active monopoly per good per crown (balance note).
         for (Company other : companies.values()) {
@@ -4897,6 +5810,7 @@ public final class CompanyManager {
         if (crossServerDegraded()) {
             return; // audits write certification/freeze state to the book: they wait
         }
+        charterTick(); // SPEC 30 rent/renewal/farm beat (owner-cycle inside)
         for (Company co : new ArrayList<>(companies.values())) {
             if (collectivizeVotes.containsKey(co.id())) {
                 checkCollectivize(co);

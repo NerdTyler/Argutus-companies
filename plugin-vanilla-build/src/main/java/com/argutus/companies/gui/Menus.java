@@ -273,6 +273,7 @@ public final class Menus implements Listener {
             case "bank-credit" -> screenBankCredit(player, holder);
             case "confirm" -> screenConfirm(player, holder);
             case "charter" -> screenCharter(player, holder);
+            case "charter-history" -> screenCharterHistory(player, holder);
             default -> screenHub(player, holder);
         }
     }
@@ -1003,6 +1004,8 @@ public final class Menus implements Listener {
             // SPEC 28: sovereign charter rides the member hub next
             // to company towns; only the CEO's tile is enabled.
             slots.put("charter-faction", 35);
+            // SPEC 30: charter rent/renewal/tax-farm terms for members.
+            slots.put("charter-history", 36);
         }
         return slots;
     }
@@ -1097,6 +1100,17 @@ public final class Menus implements Listener {
                                     "25,000 from the treasury endows the new faction",
                                     "Ask your CEO to charter the town"),
                     "charter-faction"));
+            inv.setItem(slots.get("charter-history"), item(Material.WRITABLE_BOOK,
+                    "&eCharter rent & tax farm",
+                    List.of("Charter terms, rent due, renewal demands (SPEC 30)",
+                            "Rent is mandatory coin to the sovereign treasury"
+                                    + (manager().charterTokenRentEnabled()
+                                            ? "; token tribute also accepted" : ""),
+                            co.charters().isEmpty() ? "No charter held yet"
+                                    : co.charters().size() + " charter(s) held",
+                            role == Role.CEO ? "Click to pay rent / negotiate renewal"
+                                    : "Click to view terms (CEO pays and negotiates)"),
+                    "charter-history"));
             inv.setItem(slots.get("storage"), item(Material.CHEST, "&eCompany storage", null, "storage"));
             inv.setItem(slots.get("sell"), item(Material.EMERALD, "&eSell industry goods", List.of("The company exchange (market rate)"), "sell"));
             inv.setItem(slots.get("home"), item(Material.ENDER_PEARL, "&eCompany home", null, "home"));
@@ -1172,6 +1186,93 @@ public final class Menus implements Listener {
         inv.setItem(32, item(Material.NETHER_STAR, "&aReview the charter",
                 List.of("Shows the full quote and asks for confirmation",
                         "Nothing executes from this screen"), "charter-proceed"));
+        noteList(holder, 0, PAGE_SIZE);
+        footer(holder, inv, "open:hub");
+        player.openInventory(inv);
+    }
+
+
+    // ---------- SPEC 30 charter-history screen ----------
+
+    /**
+     * Charter terms for the caller's company: per charter, the rent
+     * contract and farm ledger, with CEO buttons to pay rent (coin,
+     * plus token when enabled) and to answer a renewal demand
+     * (accept/counter/relocate, relocate behind a confirm). Every
+     * click re-judges the CEO gate in dispatch.
+     */
+    private void screenCharterHistory(Player player, MenuHolder holder) {
+        Company co = subject(holder, player);
+        Inventory inv = build(player, holder, "&6Charter rent & tax farm", 54);
+        if (co == null) {
+            inv.setItem(22, item(Material.PAPER, "&fYou have no company", null, null));
+            backBar(inv, "open:hub");
+            player.openInventory(inv);
+            return;
+        }
+        manager().ensureCharterTerms(co);
+        boolean ceo = co.roleOf(player.getUniqueId()) == Role.CEO;
+        inv.setItem(4, item(Material.WRITABLE_BOOK, "&f" + manager().displayNameOf(co),
+                manager().charterTermsLines(co), null));
+        int row = 9;
+        for (UUID factionId : co.charters()) {
+            if (row > 36) {
+                break; // further charters ride the command's terms list
+            }
+            var t = co.charterTerms().get(factionId);
+            if (t == null) {
+                continue;
+            }
+            var f = manager().factions() == null ? null : manager().factions().byId(factionId, null);
+            String fname = f == null ? "sovereign" : f.name();
+            inv.setItem(row, item(Material.PAPER, "&f" + fname + " (" + t.governmentId() + ")",
+                    List.of("State: " + t.state() + " · violations " + t.violations(),
+                            "Rent: " + CompanyManager.money(t.rentAmount()) + " to " + fname
+                                    + " treasury"
+                                    + (t.arrears() > 0 ? " · ARREARS "
+                                            + CompanyManager.money(t.arrears()) : ""),
+                            t.farmSharePercent() > 0
+                                    ? "Tax farm: keep " + t.farmSharePercent() + "% of "
+                                            + t.farmTerritory() + " taxes"
+                                            + (t.farmSuspended() ? " (SUSPENDED)" : "")
+                                    : "No tax farm"),
+                    null));
+            if (ceo) {
+                inv.setItem(row + 2, item(Material.GOLD_INGOT, "&ePay rent (coin)",
+                        List.of("Pays " + CompanyManager.money(
+                                        t.arrears() > 0 ? t.arrears() : t.rentAmount())
+                                + " to " + fname + " treasury"), "ch-rent:" + factionId));
+                if (manager().charterTokenRentEnabled()) {
+                    var tok = manager().charterTokenFor(t.governmentId());
+                    inv.setItem(row + 3, item(Material.LEATHER, "&ePay rent (token)",
+                            List.of("Token tribute: " + tok.count() + "x " + tok.material()
+                                    + " from your inventory",
+                                    "Coin rent is always accepted instead"),
+                            "ch-token:" + factionId));
+                }
+                if (t.demandOpen()) {
+                    inv.setItem(row + 5, item(Material.EMERALD, "&aRenew: accept",
+                            List.of("Fee " + CompanyManager.money(t.demandFee())
+                                            + " + first rent at x" + t.demandRentMultiplier()
+                                            + " to " + fname + " treasury",
+                                    String.valueOf(t.demandConditions())),
+                            "ch-renew-accept:" + factionId));
+                    inv.setItem(row + 6, item(Material.SPYGLASS, "&eRenew: counter",
+                            List.of("Small fee; a landed counter halves the concessions",
+                                    t.counterUsed() ? "Counter already tabled" : "One counter per renewal"),
+                            "ch-renew-counter:" + factionId));
+                    inv.setItem(row + 7, item(Material.OAK_DOOR, "&cRenew: relocate",
+                            List.of("Ends the charter; HQ grace runs in " + fname + " land"),
+                            "ch-renew-relocate:" + factionId));
+                }
+            }
+            row += 9;
+        }
+        if (co.charters().isEmpty()) {
+            inv.setItem(22, item(Material.PAPER, "&fNo charter held",
+                    List.of("Faction leadership grants charters (state actions);",
+                            "the first rent period is charged at grant"), null));
+        }
         noteList(holder, 0, PAGE_SIZE);
         footer(holder, inv, "open:hub");
         player.openInventory(inv);
@@ -2178,9 +2279,37 @@ public final class Menus implements Listener {
                     List.of("Your rank: " + factionRankLabel(f.rankLevelOfCaller())
                             + " - leadership acts stay with faction leadership"), null));
         }
-        if ("fascist".equals(gov) || "monarchy".equals(gov)) {
-            inv.setItem(slot++, item(Material.WRITABLE_BOOK, "&eGrant charter", null, "st-charter-grant:" + target.id()));
-            inv.setItem(slot++, item(Material.BARRIER, "&cRevoke charter", null, "st-charter-revoke:" + target.id()));
+        if (!com.argutus.companies.logic.CharterHistoryMath.charterless(gov)) {
+            // SPEC 30: every charter-granting government offers the
+            // grant; the first rent period is charged to the company.
+            inv.setItem(slot++, item(Material.WRITABLE_BOOK, "&eGrant charter",
+                    List.of("First rent " + CompanyManager.money(manager().charterRentFor(gov))
+                                    + " charged to the company, paid to your treasury",
+                            "Rent repeats; renewal negotiation follows (SPEC 30)"),
+                    "st-charter-grant:" + target.id()));
+            inv.setItem(slot++, item(Material.BARRIER, "&cRevoke charter",
+                    com.argutus.companies.logic.CharterHistoryMath.irrevocable(gov)
+                            ? List.of("A republic charter is irrevocable (SPEC 30)") : null,
+                    "st-charter-revoke:" + target.id()));
+            if (officerPlus && target.charters().contains(f.id())) {
+                var terms = target.charterTerms().get(f.id());
+                boolean farming = terms != null && terms.farmSharePercent() > 0;
+                inv.setItem(slot++, item(Material.GOLD_INGOT,
+                        farming ? "&eTax farm: " + terms.farmSharePercent() + "% held"
+                                : "&eGrant tax farm",
+                        List.of(farming
+                                        ? "Ledger: collected " + CompanyManager.money(terms.farmCollected())
+                                                + ", kept " + CompanyManager.money(terms.farmKept())
+                                                + ", remitted " + CompanyManager.money(terms.farmRemitted())
+                                        : "They keep the default share of taxes collected",
+                                farming ? "Click to re-grant at the default share"
+                                        : "through company paths and remit the rest to you"),
+                        "st-farm-grant:" + target.id()));
+                if (farming) {
+                    inv.setItem(slot++, item(Material.BARRIER, "&cRevoke tax farm", null,
+                            "st-farm-revoke:" + target.id()));
+                }
+            }
         }
         if ("monarchy".equals(gov) && leader) {
             inv.setItem(slot++, item(Material.GOLDEN_APPLE, "&eGrant monopoly", List.of("For the company's industry, expiring"), "st-monopoly:" + target.id()));
@@ -2425,6 +2554,47 @@ public final class Menus implements Listener {
                             }
                         }
                         default -> openHub(player);
+                    }
+                }
+            }
+            case "charter-history" -> {
+                MenuHolder h = holder("charter-history", co);
+                h.parent = holder;
+                open(player, h);
+            }
+            case "ch-rent", "ch-token", "ch-renew-accept", "ch-renew-counter",
+                    "ch-renew-relocate" -> {
+                // SPEC 30: CEO-only, judged fresh at every click.
+                MenuHolder backTo = holder("charter-history", co);
+                if (co == null || co.roleOf(player.getUniqueId()) != Role.CEO) {
+                    manager().msg(player, "&cOnly the CEO pays charter rent and negotiates renewal.");
+                    open(player, backTo);
+                } else {
+                    UUID factionId = uuidOrNull(arg);
+                    switch (cmd) {
+                        case "ch-rent" -> {
+                            manager().msg(player, manager().payCharterRentFor(player, co, factionId, false));
+                            open(player, backTo);
+                        }
+                        case "ch-token" -> {
+                            manager().msg(player, manager().payCharterRentFor(player, co, factionId, true));
+                            open(player, backTo);
+                        }
+                        case "ch-renew-accept" -> {
+                            manager().msg(player, manager().renewCharterFor(co, factionId, "accept"));
+                            open(player, backTo);
+                        }
+                        case "ch-renew-counter" -> {
+                            manager().msg(player, manager().renewCharterFor(co, factionId, "counter"));
+                            open(player, backTo);
+                        }
+                        case "ch-renew-relocate" -> confirm(player, "Relocate: end the charter?",
+                                List.of("The charter ends; an HQ in the sovereign's land",
+                                        "must move within the grace period."),
+                                () -> manager().msg(player,
+                                        manager().renewCharterFor(co, factionId, "relocate")),
+                                backTo);
+                        default -> open(player, backTo);
                     }
                 }
             }
@@ -3521,6 +3691,8 @@ public final class Menus implements Listener {
             case "st-requisition" -> stateAction(player, holder, arg, "requisition");
             case "st-nationalize" -> stateAction(player, holder, arg, "nationalize");
             case "st-collectivize" -> stateAction(player, holder, arg, "collectivize");
+            case "st-farm-grant" -> stateAction(player, holder, arg, "farm-grant");
+            case "st-farm-revoke" -> stateAction(player, holder, arg, "farm-revoke");
             default -> {
                 // Unknown action: ignore.
             }
@@ -3543,6 +3715,15 @@ public final class Menus implements Listener {
             case "unholy" -> result(player, manager().declareUnholy(player, target), backTo);
             case "vassal" -> result(player, manager().vassalGrant(player, target), backTo);
             case "collectivize" -> result(player, manager().collectivizeCall(player, target), backTo);
+            case "farm-grant" -> result(player, manager().taxFarmGrant(player, target, null), backTo);
+            case "farm-revoke" -> confirm(player, "Revoke the tax farm of " + manager().displayNameOf(target),
+                    List.of("Taxes collected through company paths remit in full again."),
+                    () -> {
+                        String err = manager().taxFarmRevoke(player, target);
+                        if (err != null) {
+                            manager().msg(player, "&c" + err);
+                        }
+                    }, backTo);
             case "tenancy-revoke" -> confirm(player, "Revoke tenancy of " + manager().displayNameOf(target),
                     List.of("Their claims in your land enter the eviction grace period."),
                     () -> {

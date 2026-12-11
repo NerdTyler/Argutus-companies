@@ -265,3 +265,53 @@ company-towns:                    # SPEC 27 (1.3.25): company towns, town record
 company-charter:                  # SPEC 28 (1.3.26): company-founded sovereign factions, engine in ArgutusNPCs
   enabled: true                   # DESIGN DEFAULT on - gates /company charter <town> <gov> + the GUI tile
   governments: [oligarchy, technocracy, republic, junta]  # company-friendly only (SPEC 28 climate reasoning); intersected with NPCs' charterableGovernments("company")
+
+charter-history:                  # SPEC 30 (1.3.28): charter rent, renewal negotiation, tax farming
+  # Tyler 2026-12-11: renewal + tax farming are things, rent is FOR SURE
+  # (mandatory), the symbolic token form is optional (default OFF).
+  # ALL numbers below are DESIGN DEFAULTS - none is Tyler-locked.
+  rent-period-days: 30            # rent falls due this often; first period charged AT GRANT
+  renewal-period-days: 90         # renewal negotiation (and tax-farm term) cycle
+  rent:                           # periodic rent company treasury -> sovereign faction treasury, by government
+    fascist: 1000
+    monarchy: 750
+    junta: 500
+    theocracy: 500
+    feudal: 500
+    technocracy: 500
+    collective: 500
+    republic: 400                 # irrevocable charter; renewal is rent-only
+    warband: 250                  # tribute by another name
+    oligarchy: 100                # LEGACY charters only - no new oligarchy charter is granted
+    anarchist: 0                  # no state, no charter
+  farm:
+    default-share-percent: 20     # farmer keeps this % of taxes collected through company paths
+    # contracted share is bounded 5-40% in code; one farm per faction;
+    # term = renewal-period-days; territory = the granting faction
+  token-rent:
+    enabled: false                # OPTIONAL symbolic rent: when true the CEO may pay rent
+                                  # with token items instead of coin (coin always accepted)
+    item:                         # per-government token flavour (DESIGN DEFAULTS)
+      fascist: IRON_INGOT
+      monarchy: GOLD_INGOT
+      junta: IRON_INGOT
+      theocracy: WHEAT
+      feudal: LEATHER             # elk-skin tribute
+      technocracy: REDSTONE
+      collective: BREAD
+      republic: PAPER
+      warband: LEATHER
+      oligarchy: GOLD_NUGGET
+      anarchist: LEATHER
+    count:
+      fascist: 4
+      monarchy: 2
+      junta: 2
+      theocracy: 16
+      feudal: 2
+      technocracy: 8
+      collective: 8
+      republic: 4
+      warband: 4
+      oligarchy: 4
+      anarchist: 2

@@ -440,6 +440,14 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                     } else {
                         tell(sender, "Usage: /company charter grant|revoke <company>");
                     }
+                } else if (args.length >= 2 && (args[1].equalsIgnoreCase("terms")
+                        || args[1].equalsIgnoreCase("rent")
+                        || args[1].equalsIgnoreCase("renew")
+                        || args[1].equalsIgnoreCase("farm"))) {
+                    // SPEC 30 charter history shares the verb; these
+                    // reserved words route here (a town so named
+                    // charters through the GUI, as with grant/revoke).
+                    charterHistory(sender, player, args);
                 } else {
                     charterFaction(sender, player, args);
                 }
@@ -626,6 +634,84 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         pendingCharters.put(player.getUniqueId(), RepeatConfirm.arm(parse.key(), now));
         tell(sender, "&eRun " + parse.command() + " again within "
                 + (RepeatConfirm.WINDOW_MILLIS / 1000) + " seconds to confirm.");
+    }
+
+
+    /**
+     * SPEC 30: /company charter terms [company] | rent [token] |
+     * renew accept|counter|relocate | farm grant <company> [share%] |
+     * farm revoke <company> | farm info. Rent/renew are CEO acts on
+     * the caller's own company; farm grant/revoke are faction
+     * leadership acts on the target (the farming CEO may surrender).
+     */
+    private void charterHistory(CommandSender sender, Player player, String[] args) {
+        switch (args[1].toLowerCase()) {
+            case "terms" -> {
+                Company co = args.length >= 3 ? named(sender, joinFrom(args, 2)) : needOwn(player);
+                if (co != null) {
+                    manager().charterTermsLines(co).forEach(line -> tell(sender, line));
+                }
+            }
+            case "rent" -> {
+                Company co = needOwn(player);
+                if (co == null) {
+                    return;
+                }
+                if (co.roleOf(player.getUniqueId()) != Role.CEO) {
+                    tell(sender, "&cOnly the CEO pays charter rent.");
+                    return;
+                }
+                boolean token = args.length >= 3 && args[2].equalsIgnoreCase("token");
+                tell(sender, manager().payCharterRentFor(player, co, null, token));
+            }
+            case "renew" -> {
+                Company co = needOwn(player);
+                if (co == null) {
+                    return;
+                }
+                if (co.roleOf(player.getUniqueId()) != Role.CEO) {
+                    tell(sender, "&cOnly the CEO negotiates the charter renewal.");
+                    return;
+                }
+                if (args.length < 3) {
+                    tell(sender, "Usage: /company charter renew accept|counter|relocate");
+                    return;
+                }
+                tell(sender, manager().renewCharterFor(co, null, args[2]));
+            }
+            case "farm" -> {
+                if (args.length >= 3 && args[2].equalsIgnoreCase("info")) {
+                    Company co = needOwn(player);
+                    if (co != null) {
+                        manager().charterTermsLines(co).forEach(line -> tell(sender, line));
+                    }
+                } else if (args.length >= 4 && args[2].equalsIgnoreCase("grant")) {
+                    // farm grant <company...> [share%] - a trailing
+                    // number is the share, the rest is the name.
+                    Double share = null;
+                    int nameEnd = args.length;
+                    try {
+                        share = Double.parseDouble(args[args.length - 1].replace("%", ""));
+                        nameEnd = args.length - 1;
+                    } catch (NumberFormatException ignored) {
+                    }
+                    Company target = named(sender, joinRange(args, 3, nameEnd));
+                    if (target != null) {
+                        err(sender, manager().taxFarmGrant(player, target, share));
+                    }
+                } else if (args.length >= 4 && args[2].equalsIgnoreCase("revoke")) {
+                    Company target = named(sender, joinFrom(args, 3));
+                    if (target != null) {
+                        err(sender, manager().taxFarmRevoke(player, target));
+                    }
+                } else {
+                    tell(sender, "Usage: /company charter farm grant <company> [share%] | "
+                            + "farm revoke <company> | farm info");
+                }
+            }
+            default -> tell(sender, "Usage: /company charter terms|rent [token]|"
+                    + "renew accept|counter|relocate|farm grant|revoke|info");
+        }
     }
 
     private void debt(CommandSender sender, Player player, String[] args) {
@@ -1971,7 +2057,8 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
         tell(sender, "create <name> · disband confirm · info [company] · list · members · claims · invite <player> · accept · leave · fire <player> · board add|remove <player>");
         tell(sender, "deposit|withdraw <amount> · balance · wage set <amount>");
         tell(sender, "claim · unclaim · sethq · sethome · home · industry set <job> · storage · sell");
-        tell(sender, "tenancy|charter grant|revoke <company> (faction leadership)");
+        tell(sender, "tenancy|charter grant|revoke <company> (faction leadership; charter grant charges the first rent period to the company)");
+        tell(sender, "charter terms [company] · charter rent [token] · charter renew accept|counter|relocate · charter farm grant <company> [share%]|revoke <company>|info (SPEC 30 rent/renewal/tax farm - CEO pays rent and negotiates; token rent only when enabled)");
         tell(sender, "monopoly grant · bless · unholy · vassal · requisition · nationalize · collectivize call|vote (state actions)");
         tell(sender, "pushout call <boardMember>|vote · strike call|settle|fire");
         tell(sender, "debt pay <amount> · debt buyout <company> seize <appointee>|dissolve");
@@ -2016,7 +2103,8 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 // present, on both legs.
                 case "fire" -> out.addAll(memberCompletion(sender, false));
                 case "board" -> out.addAll(List.of("add", "remove"));
-                case "tenancy", "charter" -> out.addAll(List.of("grant", "revoke"));
+                case "tenancy" -> out.addAll(List.of("grant", "revoke"));
+                case "charter" -> out.addAll(List.of("grant", "revoke", "terms", "rent", "renew", "farm"));
                 // Full-audit V-03: monopoly's grant completes like its
                 // tenancy/charter siblings (it was typed blind).
                 case "monopoly" -> out.add("grant");
@@ -2135,8 +2223,19 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                         manager().contracts().values().forEach(ct -> out.add(ct.id().toString().substring(0, 8)));
                     }
                 }
-                case "tenancy", "charter" ->
+                case "tenancy" ->
                         manager().companies().values().forEach(c -> out.add(c.name()));
+                case "charter" -> {
+                    switch (args[1].toLowerCase()) {
+                        case "grant", "revoke", "terms" ->
+                                manager().companies().values().forEach(c -> out.add(c.name()));
+                        case "rent" -> out.add("token");
+                        case "renew" -> out.addAll(List.of("accept", "counter", "relocate"));
+                        case "farm" -> out.addAll(List.of("grant", "revoke", "info"));
+                        default -> {
+                        }
+                    }
+                }
                 case "monopoly" -> {
                     // Full-audit V-03: grant's company-name position.
                     if (args[1].equalsIgnoreCase("grant")) {
@@ -2191,7 +2290,11 @@ public final class CompanyCommand implements CommandExecutor, TabCompleter {
                 }
             }
         } else if (args.length >= 4) {
-            if (args[0].equalsIgnoreCase("market")) {
+            if (args[0].equalsIgnoreCase("charter") && args[1].equalsIgnoreCase("farm")
+                    && (args[2].equalsIgnoreCase("grant") || args[2].equalsIgnoreCase("revoke"))) {
+                // SPEC 30: farm grant/revoke take a company name here.
+                manager().companies().values().forEach(c -> out.add(c.name()));
+            } else if (args[0].equalsIgnoreCase("market")) {
                 switch (args[1].toLowerCase()) {
                     case "buy", "sell" -> out.addAll(List.of("self", "company", "faction", "confirm"));
                     case "control", "boardclaim" -> {

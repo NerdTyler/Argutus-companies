@@ -129,6 +129,8 @@ public final class RecordCodec {
         m.put("created-at", Long.toString(co.createdAt()));
         m.put("tenancy-grants", joinUuid(co.tenancyGrants()));
         m.put("charters", joinUuid(co.charters()));
+        // SPEC 30 additive: absent on old records = charters not yet migrated.
+        m.put("charter-terms", CharterHistoryMath.encodeTerms(co.charterTerms().values()));
         if (co.monopolyFaction() != null) {
             m.put("monopoly.faction", co.monopolyFaction().toString());
             m.put("monopoly.industry", enc(co.monopolyIndustry()));
@@ -207,6 +209,7 @@ public final class RecordCodec {
         co.setIndustryChangedAt(pl(m, "industry-changed-at"));
         co.tenancyGrants().addAll(parseUuids(m.get("tenancy-grants")));
         co.charters().addAll(parseUuids(m.get("charters")));
+        co.charterTerms().putAll(CharterHistoryMath.decodeTerms(m.get("charter-terms")));
         if (pu(m, "monopoly.faction") != null) {
             co.setMonopoly(pu(m, "monopoly.faction"), dec(m.get("monopoly.industry")), pl(m, "monopoly.expires-at"));
         }

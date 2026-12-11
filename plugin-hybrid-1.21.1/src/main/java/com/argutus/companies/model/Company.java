@@ -41,6 +41,10 @@ public final class Company {
     private final Set<UUID> tenancyGrants = new HashSet<>();
     /** Faction ids that granted this company a charter. */
     private final Set<UUID> charters = new HashSet<>();
+    /** SPEC 30 (1.3.28): charter-history terms per chartering faction
+     *  (rent, renewal, violation, tax farm). Additive: a pre-SPEC-30
+     *  charter has no entry until the manager migrates it. */
+    private final Map<UUID, CharterTerms> charterTerms = new HashMap<>();
     private UUID monopolyFaction;
     private String monopolyIndustry;
     private long monopolyExpiresAt;
@@ -232,6 +236,7 @@ public final class Company {
 
     public Set<UUID> tenancyGrants() { return tenancyGrants; }
     public Set<UUID> charters() { return charters; }
+    public Map<UUID, CharterTerms> charterTerms() { return charterTerms; }
     public UUID monopolyFaction() { return monopolyFaction; }
     public String monopolyIndustry() { return monopolyIndustry; }
     public long monopolyExpiresAt() { return monopolyExpiresAt; }
@@ -345,6 +350,8 @@ public final class Company {
         this.tenancyGrants.addAll(src.tenancyGrants);
         this.charters.clear();
         this.charters.addAll(src.charters);
+        this.charterTerms.clear();
+        src.charterTerms.forEach((k, v) -> this.charterTerms.put(k, v.copy()));
         this.monopolyFaction = src.monopolyFaction;
         this.monopolyIndustry = src.monopolyIndustry;
         this.monopolyExpiresAt = src.monopolyExpiresAt;
